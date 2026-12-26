@@ -287,8 +287,6 @@ pub enum Func {
     CurrentSetting,
     /// `current_database()`, `current_catalog`.
     CurrentDatabase,
-    /// `current_schema()`.
-    CurrentSchema,
     /// `array_to_string(array, separator [, null text])`.
     ArrayToString,
     /// `array_upper(array, dimension)`.
@@ -382,7 +380,6 @@ impl Func {
             Func::SessionUser => "session_user",
             Func::CurrentSetting => "current_setting",
             Func::CurrentDatabase => "current_database",
-            Func::CurrentSchema => "current_schema",
             Func::ArrayToString => "array_to_string",
             Func::ArrayUpper => "array_upper",
             Func::ArrayLower => "array_lower",
@@ -1166,7 +1163,7 @@ pub fn setting(name: &str) -> Option<String> {
             "server_encoding" | "client_encoding" => "UTF8",
             "timezone" => "UTC",
             "datestyle" => "ISO, MDY",
-            "search_path" => "\"$user\", public",
+            "search_path" => crate::schemas::DEFAULT_PATH,
             "standard_conforming_strings" | "integer_datetimes" => "on",
             "max_identifier_length" => "63",
             "transaction_isolation" | "default_transaction_isolation" => "repeatable read",
@@ -1749,7 +1746,6 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
             });
         }
         Func::CurrentDatabase => return Ok(Value::Text("nucleus".into())),
-        Func::CurrentSchema => return Ok(Value::Text("public".into())),
         _ => {}
     }
     if args.iter().any(Value::is_null) {

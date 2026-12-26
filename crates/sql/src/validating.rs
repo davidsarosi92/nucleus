@@ -383,7 +383,13 @@ pub fn constrain_watched(
 /// free one.
 pub(crate) fn check_name(t: &Table, name: Option<&str>) -> String {
     name.map_or_else(
-        || format!("{}_check{}", t.name, t.checks.len() + 1),
+        || {
+            format!(
+                "{}_check{}",
+                crate::schemas::plain(&t.name),
+                t.checks.len() + 1
+            )
+        },
         str::to_string,
     )
 }

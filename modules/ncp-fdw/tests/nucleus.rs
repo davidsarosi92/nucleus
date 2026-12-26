@@ -121,6 +121,13 @@ fn another_nucleus() {
         &[],
     )
     .unwrap();
+    for sql in [
+        "CREATE SCHEMA archive",
+        "CREATE TABLE archive.orders (id bigint PRIMARY KEY, note text)",
+        "INSERT INTO archive.orders VALUES (-1, 'old')",
+    ] {
+        c.execute(sql, &[]).unwrap();
+    }
     c.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", &[])
         .unwrap();
     c.execute(EVERY_TYPE, &[]).unwrap();
@@ -155,6 +162,20 @@ fn another_nucleus() {
         .unwrap();
     s.execute("IMPORT FOREIGN SCHEMA public FROM SERVER hq INTO public")
         .unwrap();
+
+    // Another schema of the remote's, its table of a name there is twice.
+    s.execute("CREATE SCHEMA remote").unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA archive FROM SERVER hq INTO remote")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM remote.orders"),
+        vec![vec!["-1", "old"]]
+    );
+    let e = fails(
+        &mut s,
+        "IMPORT FOREIGN SCHEMA nowhere FROM SERVER hq INTO remote",
+    );
+    assert_eq!(e.code, "3F000", "{e}");
 
     // Every row, over 25 batches, its values typed.
     assert_eq!(
@@ -337,7 +358,7 @@ fn another_nucleus() {
     assert_eq!(
         rows(
             &mut s,
-            "SELECT count(*) FROM their_tables WHERE name IN ('orders', 'every')"
+            "SELECT count(*) FROM their_tables WHERE name IN ('orders', 'every') AND schema_name = 'public'"
         ),
         vec![vec!["2"]]
     );

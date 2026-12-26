@@ -54,6 +54,7 @@ use nucleus_sql::ext::foreign::{
     Conjunct, Connector, Context, Location, Options, Order, OrderKey, RemoteTable, Request, Rows,
     SourceColumn, Support,
 };
+use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
 use crate::convert::{data_type, from_remote, quote_ident, to_remote, type_named, type_sql};
@@ -162,6 +163,15 @@ fn table_parts(o: &Options) -> Result<(Option<&str>, &str)> {
         Some((s, n)) => (Some(s), n),
         None => (None, t),
     })
+}
+
+/// Whether the remote server's catalog names schemas (0.5.0 on).
+fn has_schemas(c: &mut Client) -> Result<bool> {
+    let rows = c.rows(schemas::PROBE, &[]).map_err(remote)?;
+    Ok(!matches!(
+        rows.first().and_then(|r| r.first()),
+        Some(Remote::Int(0)) | None
+    ))
 }
 
 /// The remote table, quoted.
@@ -507,11 +517,25 @@ impl Connector for Nucleus {
         // A table's columns by the remote catalog (their nullability with
         // them); anything else's (a catalog view) by a statement's result.
         let mut cols = Vec::new();
-        if schema.is_none_or(|s| s.eq_ignore_ascii_case("public")) {
+        let in_public = schema.is_none_or(|s| s.eq_ignore_ascii_case("public"));
+        let named = has_schemas(&mut client)?;
+        if in_public || named {
+            let only = if !named {
+                String::new()
+            } else {
+                let s = if in_public {
+                    "public"
+                } else {
+                    schema.unwrap_or("public")
+                };
+                format!(" AND schema_name = '{}'", s.replace('\'', "''"))
+            };
             let rows = client
                 .rows(
-                    "SELECT name, type, nullable FROM nc_catalog.columns \
-                     WHERE table_name = $1 ORDER BY position",
+                    &format!(
+                        "SELECT name, type, nullable FROM nc_catalog.columns \
+                         WHERE table_name = $1{only} ORDER BY position"
+                    ),
                     &[Remote::Text(name.to_string())],
                 )
                 .map_err(remote)?;
@@ -541,16 +565,36 @@ impl Connector for Nucleus {
     }
 
     fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
-        if !schema.eq_ignore_ascii_case("public") {
-            return Err(Error::invalid_schema(format!(
-                "schema \"{schema}\" does not exist: a nucleus database's tables are in public"
-            )));
-        }
+        let in_public = schema.eq_ignore_ascii_case("public");
+        let schema = if in_public { "public" } else { schema };
         let mut client = connect(self, cx, o)?;
+        let missing = || {
+            Error::invalid_schema(format!(
+                "schema \"{schema}\" does not exist on the remote server"
+            ))
+        };
+        let only = if has_schemas(&mut client)? {
+            let there = client
+                .rows(
+                    "SELECT name FROM nc_catalog.schemas WHERE name = $1",
+                    &[Remote::Text(schema.to_string())],
+                )
+                .map_err(remote)?;
+            if there.is_empty() {
+                return Err(missing());
+            }
+            format!(" WHERE schema_name = '{}'", schema.replace('\'', "''"))
+        } else if in_public {
+            String::new()
+        } else {
+            return Err(missing());
+        };
         let rows = client
             .rows(
-                "SELECT table_name, name, type, nullable FROM nc_catalog.columns \
-                 ORDER BY table_name, position",
+                &format!(
+                    "SELECT table_name, name, type, nullable FROM nc_catalog.columns{only} \
+                     ORDER BY table_name, position"
+                ),
                 &[],
             )
             .map_err(remote)?;
@@ -564,7 +608,14 @@ impl Connector for Nucleus {
                 out.push(RemoteTable {
                     name: rel.clone(),
                     columns: Vec::new(),
-                    options: vec![("table_name".into(), rel.clone())],
+                    options: if in_public {
+                        vec![("table_name".into(), rel.clone())]
+                    } else {
+                        vec![
+                            ("schema_name".into(), schema.to_string()),
+                            ("table_name".into(), rel.clone()),
+                        ]
+                    },
                 });
             }
             out.last_mut()

@@ -58,7 +58,7 @@ pub const CONSUMERS_INDEX: u32 = u32::MAX - 7;
 pub(crate) const BIGINT_TAG: u8 = 0x02;
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 /// Whether `t` is a stream.
@@ -87,6 +87,7 @@ fn consumer_key(t: &Table, group: &str) -> Vec<u8> {
 
 /// Table `name`, which must be a stream (`42809` otherwise).
 pub(crate) fn of(txn: &dyn KvTxn, name: &str) -> Result<Table> {
+    let name = &crate::schemas::of_exact(name)?;
     let t = catalog::table(txn, name)?;
     if !is_stream(&t) {
         return Err(Error::wrong_object_type(format!(

@@ -274,6 +274,30 @@ fn reads_take_postgrests_forms() {
     assert_eq!(a.json()["details"], "The result contains 0 rows");
 }
 
+/// Tables of other schemas are not served, nor taken for `public`'s —
+/// for a user with a schema of the same name too (§M30 A3).
+#[test]
+fn the_tables_of_public_are_served() {
+    let addr = start();
+    let mut c = client(addr, "nucleus", "nucleus");
+    for sql in [
+        "CREATE USER admin SUPERUSER PASSWORD 'pw'",
+        "CREATE SCHEMA admin",
+        "CREATE TABLE admin.notes (id int PRIMARY KEY, secret text)",
+        "INSERT INTO admin.notes VALUES (1, 'x')",
+        "CREATE TABLE admin.other (id int PRIMARY KEY)",
+        "CREATE TABLE public.notes (id int PRIMARY KEY)",
+        "INSERT INTO public.notes VALUES (7)",
+    ] {
+        c.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(
+        get(addr, "admin", "/rest/notes"),
+        (200, json!([{ "id": 7 }]))
+    );
+    assert_eq!(get(addr, "admin", "/rest/other").0, 404);
+}
+
 #[test]
 fn what_cannot_be_answered_is_said_as_postgrest_says_it() {
     let addr = start();

@@ -30,7 +30,7 @@ pub fn table_scope(table: &Table) -> Scope {
 /// The scope of a table's own columns, the table called `alias` if given
 /// (`INSERT INTO t AS a`).
 pub fn table_scope_as(table: &Table, alias: Option<&str>) -> Scope {
-    let name = alias.unwrap_or(&table.name);
+    let name = alias.unwrap_or(crate::schemas::plain(&table.name));
     Scope {
         cols: table
             .columns
@@ -1703,6 +1703,11 @@ fn returning_as(
     let mut cols = Vec::new();
     for item in items {
         match item {
+            SelectItem::QualifiedWildcard(t) if !scope.has_table(t) => {
+                return Err(Error::undefined_table(format!(
+                    "missing FROM-clause entry for table \"{t}\""
+                )));
+            }
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 for (i, c) in table.columns.iter().enumerate() {
                     exprs.push(Expr::Column(i));
@@ -2022,7 +2027,9 @@ impl Upsert {
                     let i = wt
                         .indexes
                         .iter()
-                        .position(|ix| &ix.name == name && shaped(ix))
+                        .position(|ix| {
+                            ix.name == crate::schemas::beside(&wt.name, name) && shaped(ix)
+                        })
                         .or_else(|| wt.indexes.iter().position(shaped))
                         .ok_or_else(|| {
                             Error::internal(format!(
@@ -2289,11 +2296,12 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
             Ok(out)
         }
         ast::ConflictTarget::Constraint(name) => {
-            if has_key && t.is_key_constraint(name) {
+            let own = &crate::schemas::beside(&t.name, name);
+            if has_key && t.is_key_constraint(own) {
                 return Ok(vec![Arbiter::Key]);
             }
             for i in 0..t.indexes.len() {
-                if t.indexes[i].name == *name && unique_btree(i)? {
+                if t.indexes[i].name == *own && unique_btree(i)? {
                     return Ok(vec![index(i)]);
                 }
             }
@@ -2314,7 +2322,7 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
                     && (table.is_some() || t.column(name).is_none())
                 {
                     let path = match table {
-                        Some(q) => format!("{q}.{name}"),
+                        Some(q) => format!("{q}.{name}").replace(crate::schemas::SEPARATOR, "."),
                         None => name.clone(),
                     };
                     let sql = crate::collection::path_sql(&path)?;

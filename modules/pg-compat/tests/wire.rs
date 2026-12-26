@@ -1153,6 +1153,47 @@ fn sessions_are_seen_and_stopped_by_their_process_ids() {
     assert_eq!(raw.s.read(&mut [0; 1]).unwrap(), 0, "closed after it");
 }
 
+/// The `search_path` a client connects with is the session's, and what
+/// `RESET` and `DISCARD ALL` go back to (§M30 A3).
+#[test]
+fn a_session_starts_with_the_search_path_asked_for() {
+    let addr = start(Config::trust());
+    let connect = |options: &str| {
+        postgres::Client::connect(
+            &format!("host=127.0.0.1 port={} user=nucleus {options}", addr.port()),
+            postgres::NoTls,
+        )
+        .unwrap()
+    };
+    connect("")
+        .batch_execute(
+            "CREATE SCHEMA app; CREATE TABLE app.t (id int); CREATE TABLE t (id int); \
+             INSERT INTO app.t VALUES (1), (2)",
+        )
+        .unwrap();
+    let mut c = connect("options='-c search_path=app'");
+    // (The same text as a prepared statement, under each path.)
+    let count = "SELECT count(*) FROM t";
+    let n = |c: &mut postgres::Client| -> i64 { c.query_one(count, &[]).unwrap().get(0) };
+    assert_eq!(n(&mut c), 2);
+    c.batch_execute("SET search_path TO public").unwrap();
+    assert_eq!(n(&mut c), 0);
+    c.batch_execute("RESET search_path").unwrap();
+    assert_eq!(n(&mut c), 2);
+    c.batch_execute("SET search_path TO public").unwrap();
+    c.batch_execute("DISCARD ALL").unwrap();
+    assert_eq!(n(&mut c), 2);
+    let path: String = c.query_one("SHOW search_path", &[]).unwrap().get(0);
+    assert_eq!(path, "app");
+    let e = c
+        .batch_execute("INSERT INTO app.nope VALUES (1)")
+        .unwrap_err();
+    assert_eq!(
+        e.as_db_error().unwrap().message(),
+        "relation \"app.nope\" does not exist"
+    );
+}
+
 /// A client that asks for a read-only session as it connects has one, or
 /// no session (gh #71).
 #[test]

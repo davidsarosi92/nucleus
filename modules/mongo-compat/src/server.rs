@@ -772,6 +772,8 @@ impl Conn<'_> {
             .and_then(|()| nucleus_server::room_for(self.config, &self.kv, &session))
             .and_then(|()| session.admit(self.context(method)))
             .map_err(|e| from_sql(&e))?;
+        // (Collections are in `public`, whatever schema the user has.)
+        session.start_search_path("public");
         self.check = Some(nucleus_server::ClientCheck::start(
             self.client.clone(),
             session.requests(),
@@ -861,7 +863,7 @@ impl Conn<'_> {
 
     fn list_collections(&mut self, cmd: &Doc, db: &str) -> Reply {
         let names = match self
-            .sql("SELECT name FROM nc_catalog.collections ORDER BY name")
+            .sql("SELECT name FROM nc_catalog.collections WHERE schema_name = 'public' ORDER BY name")
             .map_err(|e| from_sql(&e))?
         {
             Output::Rows { rows, .. } => rows

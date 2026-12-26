@@ -20,6 +20,23 @@ release's notes list what changed in them (`scripts/compat.py release`).
   TARGET]`, `NOT MATCHED BY SOURCE`, conditions, `RETURNING` with
   `merge_action()`; `UPDATE … FROM`, `DELETE … USING`; `SET (a, b) = (x,
   y) | ROW (…) | (SELECT …)`, in `ON CONFLICT DO UPDATE` too.
+- Schemas (§M30 A3): `CREATE SCHEMA`, `ALTER SCHEMA … RENAME TO | OWNER
+  TO`, `DROP SCHEMA … [CASCADE]`, `ALTER TABLE … SET SCHEMA`, names with a
+  schema in every statement, `search_path` (transactional; `SET LOCAL`),
+  `current_schema()`, `current_schemas()`, `USAGE` and `CREATE` on a
+  schema, `GRANT … ON ALL TABLES | SEQUENCES IN SCHEMA`, default
+  privileges per schema.  `schema_name` in the views of `nc_catalog`,
+  `nc_catalog.schemas.owner`.  A release before 0.5.0 opens such a
+  database and works on `public`'s tables; `ncsql`'s `\d`, `\dt`, `\dn`,
+  `\di` and `\fks` name the schema.  A sync shape may read a table of any
+  schema.
+- `USAGE` on schema `public` is asked for: `REVOKE USAGE ON SCHEMA public
+  FROM PUBLIC` was recorded and had no effect.
+- `schema.table.column` and `schema.table.*` name that schema's table
+  alone (`42P01`); the schema was passed over.  `RETURNING t.*` of a table
+  that is not there is refused.
+- Fixed: `nucleus migrate diff` dropped a `serial` column's sequence a
+  second time after its table, so that `down` failed.
 - Drivers for Go (`nucleus-go`: an API of its own and `database/sql`) and
   .NET (`Nucleus.Data`: ADO.NET), each written on nucleus's protocol,
   without dependencies (§M30 B2, B3).

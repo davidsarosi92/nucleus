@@ -51,7 +51,13 @@ pub struct Definition {
 
 /// `name` as an identifier: bare when it reads back as itself (lower
 /// case, not a reserved word), else in double quotes.
+///
+/// A relation's or a type's name as the engine has it is written with its
+/// schema (`app.orders`; `public`'s bare).
 pub fn ident(name: &str) -> String {
+    if let Some((schema, name)) = name.split_once(crate::schemas::SEPARATOR) {
+        return format!("{}.{}", ident(schema), ident(name));
+    }
     let mut chars = name.chars();
     let bare = chars
         .next()
@@ -63,6 +69,12 @@ pub fn ident(name: &str) -> String {
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
+}
+
+/// [`ident`], `public` written too.
+pub fn full_ident(name: &str) -> String {
+    let (schema, name) = crate::schemas::split(name);
+    format!("{}.{}", ident(schema), ident(name))
 }
 
 /// `s` as a string literal.
@@ -158,7 +170,8 @@ pub fn index_sql(t: &Table, ix: &Index) -> String {
     format!(
         "CREATE {}INDEX {} ON {}{} ({parts}){}{}",
         if ix.unique { "UNIQUE " } else { "" },
-        ident(&ix.name),
+        // (An index is in its table's schema: CREATE INDEX takes none.)
+        ident(crate::schemas::plain(&ix.name)),
         ident(&t.name),
         ix.method
             .as_deref()
@@ -243,6 +256,7 @@ fn made_column(t: &Table, c: usize) -> bool {
 pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
     let tables = catalog::tables(txn)?;
     let mut out = Vec::new();
+    let schemas = crate::schemas::all(txn)?;
     let mut def = |kind: &'static str, name: &str, table: Option<&str>, sql: String| {
         out.push(Definition {
             kind,
@@ -251,6 +265,17 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             sql,
         });
     };
+
+    // Schemas first: the rest is in them.  (Their owner is not said, as a
+    // table's is not: who runs the statements is.)
+    for s in &schemas {
+        def(
+            "schema",
+            &s.name,
+            None,
+            format!("CREATE SCHEMA {}", ident(&s.name)),
+        );
+    }
 
     // Models: the columns and stores that use them come after.
     for m in crate::models::all(txn)? {
@@ -598,7 +623,14 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
         if let Some(dead) = tables.iter().find(|d| d.id == spec.dead)
             && dead.name != format!("{}_dead", t.name)
         {
-            options.push(("dead_letter".to_string(), dead.name.clone()));
+            options.push((
+                "dead_letter".to_string(),
+                match dead.name.contains(crate::schemas::SEPARATOR) {
+                    // (With its schema, or as it is.)
+                    true => ident(&dead.name),
+                    false => dead.name.clone(),
+                },
+            ));
         }
         if t.engine != catalog::TableEngine::BTree {
             options.push(("engine".to_string(), t.engine.name().to_string()));

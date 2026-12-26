@@ -112,7 +112,6 @@ const FUNCTIONS: &[(Func, &[&str], RangeInclusive<usize>)] = &[
         &["current_database", "current_catalog"],
         0..=0,
     ),
-    (Func::CurrentSchema, &["current_schema"], 0..=0),
     (Func::ArrayToString, &["array_to_string"], 2..=3),
     (Func::ArrayUpper, &["array_upper"], 2..=2),
     (Func::ArrayLower, &["array_lower"], 2..=2),
@@ -150,6 +149,7 @@ impl Module for Builtin {
             crate::ext::lawful(type_of(ty.array_of().expect("arrays")))?;
         }
         crate::uuid::register(r)?;
+        crate::schemas::register(r)?;
         crate::sequences::register(r)?;
         crate::stream::register(r)?;
         crate::tokens_commit::register(r)?;
@@ -249,8 +249,7 @@ impl ScalarFunction for BuiltinFn {
             | Func::CurrentUser
             | Func::SessionUser
             | Func::CurrentSetting
-            | Func::CurrentDatabase
-            | Func::CurrentSchema => Volatility::Stable,
+            | Func::CurrentDatabase => Volatility::Stable,
             _ => Volatility::Immutable,
         }
     }
@@ -501,7 +500,6 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
         | Func::CurrentUser
         | Func::SessionUser
         | Func::CurrentDatabase
-        | Func::CurrentSchema
         | Func::ArrayToString
         | Func::RegexpReplace => keep(Some(Text)),
         Func::Length | Func::Strpos => keep(Some(Integer)),

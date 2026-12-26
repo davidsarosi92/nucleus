@@ -381,6 +381,8 @@ impl Grpc {
             ));
         }
         if route == Route::Query {
+            // (The caller's own text: its names go by the search_path.)
+            session.note_text(&parsed[0].1);
             let r = self.query(&mut session, &parsed[0].0, &params, out);
             give_back(logins, session, deadline);
             return r;
@@ -456,7 +458,12 @@ impl Grpc {
         deadline: Option<Instant>,
         mut out: Out,
     ) -> Result<(), (Out, Status)> {
-        let first = match run(session, &format!("SUBSCRIBE grpc AS {sql}"), params) {
+        let subscribe = format!("SUBSCRIBE grpc AS {sql}");
+        if columns {
+            // (The caller's own text: its names go by the search_path.)
+            session.note_text(&subscribe);
+        }
+        let first = match run(session, &subscribe, params) {
             Ok(Output::Rows { columns, rows }) => (columns, rows),
             Ok(Output::Command(_)) => {
                 return Err((

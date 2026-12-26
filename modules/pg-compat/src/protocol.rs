@@ -780,7 +780,7 @@ fn serve(
         return Ok(());
     }
     // Asked for as the connection starts, a protection: kept or refused.
-    if let Some(on) = read_only_from_start(&params)
+    if let Some(on) = setting_from_start(&params, "default_transaction_read_only")
         && let Err(e) = session.execute(&format!(
             "SET default_transaction_read_only = '{}'",
             on.replace('\'', "''")
@@ -789,6 +789,10 @@ fn serve(
         send_error(&mut out, &e)?;
         out.flush()?;
         return Ok(());
+    }
+    // (pgjdbc's `currentSchema`, libpq's `options=-csearch_path=…`.)
+    if let Some(path) = setting_from_start(&params, "search_path") {
+        session.start_search_path(&path);
     }
     out.write_all(&Msg::new(b'R').i32(0).finish())?;
     drop(login);
@@ -1733,15 +1737,15 @@ fn format_for(formats: &[i16], i: usize) -> i16 {
     }
 }
 
-/// `default_transaction_read_only` as a startup packet sets it: a
-/// parameter of its own, or in `options` (libpq's `PGOPTIONS`: `-c
-/// name=value`, `-cname=value`, `--name=value`), the last one counting.
-fn read_only_from_start(params: &HashMap<String, String>) -> Option<String> {
-    const NAME: &str = "default_transaction_read_only";
-    if let Some((_, v)) = params.iter().find(|(k, _)| k.eq_ignore_ascii_case(NAME)) {
+/// A setting as a startup packet sets it: a parameter of its own, or in
+/// `options` (libpq's `PGOPTIONS`: `-c name=value`, `-cname=value`,
+/// `--name=value`; a backslash keeps a space), the last one counting.
+fn setting_from_start(params: &HashMap<String, String>, setting: &str) -> Option<String> {
+    if let Some((_, v)) = params.iter().find(|(k, _)| k.eq_ignore_ascii_case(setting)) {
         return Some(v.clone());
     }
-    let mut words = params.get("options")?.split_whitespace();
+    let words = option_words(params.get("options")?);
+    let mut words = words.iter().map(String::as_str);
     let mut last = None;
     while let Some(w) = words.next() {
         let set = match w.strip_prefix("--").or_else(|| w.strip_prefix("-c")) {
@@ -1750,7 +1754,7 @@ fn read_only_from_start(params: &HashMap<String, String>) -> Option<String> {
             None => continue,
         };
         if let Some((name, value)) = set.split_once('=')
-            && name.replace('-', "_").eq_ignore_ascii_case(NAME)
+            && name.replace('-', "_").eq_ignore_ascii_case(setting)
         {
             last = Some(value.to_string());
         }
@@ -1758,9 +1762,47 @@ fn read_only_from_start(params: &HashMap<String, String>) -> Option<String> {
     last
 }
 
+/// `options`' words: split at spaces, `\\ ` a space and `\\\\` a
+/// backslash in one.
+fn option_words(options: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => cur.extend(chars.next()),
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_a_connection_starts_with() {
+        let of = |options: &str| {
+            let params = HashMap::from([("options".to_string(), options.to_string())]);
+            setting_from_start(&params, "search_path")
+        };
+        assert_eq!(of("-csearch_path=app").as_deref(), Some("app"));
+        assert_eq!(
+            of("-c search_path=app,\\ public -c x=1").as_deref(),
+            Some("app, public")
+        );
+        assert_eq!(of("--search-path=a --search_path=b").as_deref(), Some("b"));
+        assert_eq!(of("-c statement_timeout=0"), None);
+    }
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()

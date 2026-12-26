@@ -552,6 +552,7 @@ pub fn run(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                 }
             }
             crate::enums::rename_owner(txn, name, to)?;
+            crate::schemas::rename_owner(txn, name, to)?;
             crate::secrets::rename_owner(txn, name, to)?;
             crate::models::rename_owner(txn, name, to)?;
             crate::foreign::rename_role(txn, name, to)?;
@@ -603,6 +604,11 @@ pub fn run(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                         .into_iter()
                         .filter(|g| g.owner == *name)
                         .map(|g| format!("property graph {}", g.name)),
+                );
+                owned.extend(
+                    crate::schemas::owned_by(&*txn, name)?
+                        .into_iter()
+                        .map(|s| format!("schema {s}")),
                 );
                 owned.extend(crate::foreign::owned_by(&*txn, name)?);
                 owned.extend(crate::privileges::held_by(&*txn, name)?);

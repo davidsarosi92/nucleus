@@ -38,6 +38,17 @@ pub struct ScopeCol {
     pub not_null: bool,
 }
 
+impl ScopeCol {
+    /// Whether `t.column` (or `schema.t.column`) names it, by its table.
+    pub fn of_table(&self, t: &str) -> bool {
+        crate::schemas::column_of(
+            t,
+            self.table.as_deref(),
+            self.origin.as_ref().map(|(o, _)| o.as_str()),
+        )
+    }
+}
+
 /// The columns of a plan's output, by position.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
@@ -49,7 +60,7 @@ impl Scope {
     fn find(&self, table: Option<&str>, name: &str) -> Result<Option<usize>> {
         let mut found = None;
         for (i, c) in self.cols.iter().enumerate() {
-            if c.name == name && table.is_none_or(|t| c.table.as_deref() == Some(t)) {
+            if c.name == name && table.is_none_or(|t| c.of_table(t)) {
                 if found.is_some() {
                     if table.is_none() && c.hidden {
                         continue; // USING columns: the visible copy wins
@@ -64,8 +75,8 @@ impl Scope {
         Ok(found)
     }
 
-    fn has_table(&self, t: &str) -> bool {
-        self.cols.iter().any(|c| c.table.as_deref() == Some(t))
+    pub(crate) fn has_table(&self, t: &str) -> bool {
+        self.cols.iter().any(|c| c.of_table(t))
     }
 }
 
@@ -1539,7 +1550,9 @@ impl<'a> Binder<'a> {
         else {
             unreachable!("a table reference")
         };
-        let qual = alias.clone().unwrap_or_else(|| name.clone());
+        let qual = alias
+            .clone()
+            .unwrap_or_else(|| crate::schemas::plain(name).to_string());
         if schema.is_none() && self.ctes.iter().any(|c| c.name == *name) {
             return Err(Error::feature(
                 "AS OF applies to a table, not to a WITH query",
@@ -1553,7 +1566,7 @@ impl<'a> Binder<'a> {
             ..nucleus_kv::TxnOptions::read_only()
         })?;
         if let Some(c) = &self.checker
-            && schema.as_deref().is_none_or(|s| s == "public")
+            && let name = &crate::schemas::with_schema(schema.as_deref(), name)
             && catalog::get_table(self.txn, name)?.is_some()
             && !c.has_any_column(self.txn, name, crate::privileges::SELECT)?
         {
@@ -1623,7 +1636,9 @@ impl<'a> Binder<'a> {
                 sample,
                 as_of: None,
             } => {
-                let qual = alias.clone().unwrap_or_else(|| name.clone());
+                let qual = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::schemas::plain(name).to_string());
                 let not_a_table = || {
                     Error::wrong_object_type(
                         "TABLESAMPLE clause can only be applied to tables and materialized views",
@@ -1648,9 +1663,9 @@ impl<'a> Binder<'a> {
                 // Views of searched schemas (pg_catalog, with pg-compat)
                 // after the user's tables; others only by schema.
                 // A foreign table (PLAN.md §M24) where no table is.
-                if matches!(schema.as_deref(), None | Some("public"))
-                    && catalog::get_table(self.txn, name)?.is_none()
-                    && let Some(ft) = crate::foreign::table(self.txn, name)?
+                let full = crate::schemas::with_schema(schema.as_deref(), name);
+                if catalog::get_table(self.txn, &full)?.is_none()
+                    && let Some(ft) = crate::foreign::table(self.txn, &full)?
                 {
                     if sample.is_some() {
                         return Err(not_a_table());
@@ -1691,6 +1706,7 @@ impl<'a> Binder<'a> {
                 let user = match schema.as_deref() {
                     None => catalog::get_table(self.txn, name)?,
                     Some("public") => Some(self.table(name)?),
+                    Some(s) if self.registry.schema(s).is_none() => Some(self.table(&full)?),
                     Some(_) => None,
                 };
                 let table = match user {
@@ -2118,7 +2134,7 @@ impl<'a> Binder<'a> {
                         ));
                     }
                     for (i, c) in scope.cols.iter().enumerate() {
-                        if c.hidden || only.is_some_and(|t| c.table.as_deref() != Some(t)) {
+                        if c.hidden || only.is_some_and(|t| !c.of_table(t)) {
                             continue;
                         }
                         self.read_column(c)?;
@@ -3592,7 +3608,7 @@ impl<'a> Binder<'a> {
             let mut v: Vec<&str> = std::iter::once(scope)
                 .chain(self.outer.iter())
                 .flat_map(|s| s.cols.iter())
-                .filter(|c| !c.hidden && of.is_none_or(|t| c.table.as_deref() == Some(t)))
+                .filter(|c| !c.hidden && of.is_none_or(|t| c.of_table(t)))
                 .map(|c| c.name.as_str())
                 .collect();
             v.dedup();
@@ -5085,14 +5101,22 @@ pub fn resolve_type(
 ) -> Result<Option<DataType>> {
     let (schema, found) = match t {
         ast::SqlType::Builtin { schema, ty } => (schema, Some(*ty)),
-        ast::SqlType::Named { schema, name } => match registry.type_named(name) {
-            Some(t) => (schema, Some(t)),
-            None => (
-                schema,
-                crate::enums::get(txn, name)?
-                    .map(|_| DataType::Enum(crate::enums::EnumRef::named(name))),
-            ),
-        },
+        ast::SqlType::Named { schema, name } => {
+            let own = crate::schemas::with_schema(schema.as_deref(), name);
+            let made = |own: &str| -> Result<Option<DataType>> {
+                Ok(crate::enums::get(txn, own)?
+                    .map(|_| DataType::Enum(crate::enums::EnumRef::named(own))))
+            };
+            match schema {
+                Some(s) if s != crate::schemas::PUBLIC && crate::schemas::exists(txn, s)? => {
+                    return made(&own);
+                }
+                _ => match registry.type_named(name) {
+                    Some(t) => (schema, Some(t)),
+                    None => (schema, made(name)?),
+                },
+            }
+        }
     };
     if let Some(s) = schema
         && s != "public"

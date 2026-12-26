@@ -43,6 +43,7 @@ use crate::error::{Error, Result};
 use crate::ext::{
     Arg, ArgInfo, CallContext, Registry, Returns, ScalarFunction, Signature, Volatility,
 };
+use crate::lexer::Token;
 use crate::privileges::{Checker, Kind, SELECT, UPDATE, USAGE};
 use crate::types::{DataType, Value};
 
@@ -466,6 +467,7 @@ pub fn create(
             "relation \"{name}\" already exists"
         )));
     }
+    crate::schemas::holds_new(&*txn, name)?;
     let base = Sequence {
         id: 0,
         name: name.to_string(),
@@ -541,6 +543,7 @@ pub fn alter(
                     "relation \"{to}\" already exists"
                 )));
             }
+            crate::schemas::holds_new(&*txn, to)?;
             txn.delete(&def_key(name))?;
             let s = Sequence {
                 name: to.clone(),
@@ -830,41 +833,30 @@ impl ScalarFunction for SerialSequence {
         Ok(owned(txn, &table.name, Some(column))?
             .first()
             .map_or(Value::Null, |s| {
-                Value::Text(format!("public.{}", crate::definitions::ident(&s.name)))
+                Value::Text(crate::definitions::full_ident(&s.name))
             }))
     }
 }
 
+/// The sequences a default calls by name (`nextval('s')`), and where
+/// each is written: the string literal's bytes.
+fn calls_in(default: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let Ok(toks) = crate::lexer::tokenize_spans(default) else {
+        return Vec::new();
+    };
+    toks.windows(3)
+        .filter_map(|w| match (&w[0].0, &w[1].0, &w[2].0) {
+            (f, Token::Op("("), Token::Str(s)) if f.is("nextval") => {
+                Some((w[2].1.clone(), name_of(s).ok()?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The sequences a default calls by name (`nextval('s')`, as written).
 pub fn called_in(default: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let lower = default.to_ascii_lowercase();
-    let mut at = 0;
-    while let Some(i) = lower[at..].find("nextval(") {
-        let from = at + i + "nextval(".len();
-        at = from;
-        let rest = default[from..].trim_start();
-        let Some(body) = rest.strip_prefix('\'') else {
-            continue;
-        };
-        let mut lit = String::new();
-        let mut chars = body.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    lit.push('\'');
-                    continue;
-                }
-                break;
-            }
-            lit.push(c);
-        }
-        if let Ok(name) = name_of(&lit) {
-            out.push(name);
-        }
-    }
-    out
+    calls_in(default).into_iter().map(|(_, n)| n).collect()
 }
 
 /// The (table, column) defaults calling sequence `name`.
@@ -900,11 +892,13 @@ fn rewrite_defaults(txn: &mut dyn KvTxn, from: &str, to: Option<&str>) -> Result
                 continue;
             }
             c.default = to.map(|to| {
-                d.replace(
-                    &format!("'{}'", from.replace('\'', "''")),
-                    &literal_name(to),
-                )
-                .replace(&literal_name(from), &literal_name(to))
+                let mut out = d.clone();
+                for (at, name) in calls_in(d).into_iter().rev() {
+                    if name == from {
+                        out.replace_range(at, &literal_name(to));
+                    }
+                }
+                out
             });
             changed = true;
         }
@@ -920,52 +914,9 @@ pub fn literal_name(name: &str) -> String {
     format!("'{}'", crate::definitions::ident(name).replace('\'', "''"))
 }
 
-/// The sequence a `regclass`-like text names: `s`, `"S"`, `public.s`.
+/// The sequence a `regclass`-like text names: `s`, `"S"`, `app.s`.
 pub fn name_of(text: &str) -> Result<String> {
-    let t = text.trim();
-    let mut parts = Vec::new();
-    let mut chars = t.chars().peekable();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut was_quoted = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                cur.push('"');
-            }
-            '"' => {
-                quoted = !quoted;
-                was_quoted = true;
-            }
-            '.' if !quoted => {
-                parts.push((std::mem::take(&mut cur), was_quoted));
-                was_quoted = false;
-            }
-            c if quoted => cur.push(c),
-            c => cur.push(c.to_ascii_lowercase()),
-        }
-    }
-    parts.push((cur, was_quoted));
-    let (name, _) = match parts.len() {
-        1 => parts.pop().expect("one"),
-        2 if parts[0].0 == "public" => parts.pop().expect("two"),
-        2 => {
-            return Err(Error::invalid_schema(format!(
-                "schema \"{}\" does not exist",
-                parts[0].0
-            )));
-        }
-        _ => {
-            return Err(Error::invalid_name(format!(
-                "improper relation name (too many dotted names): {t}"
-            )));
-        }
-    };
-    if name.is_empty() {
-        return Err(Error::invalid_name(format!("invalid name syntax: \"{t}\"")));
-    }
-    Ok(name)
+    crate::schemas::of_text(text)
 }
 
 // ------------------------------------------------------------ values
@@ -1370,7 +1321,11 @@ mod tests {
         assert_eq!(name_of("\"S\"").unwrap(), "S");
         assert_eq!(name_of("public.s").unwrap(), "s");
         assert_eq!(name_of("\"a\"\"b\"").unwrap(), "a\"b");
-        assert_eq!(name_of("other.s").unwrap_err().code, "3F000");
+        assert_eq!(
+            name_of("other.s").unwrap(),
+            crate::schemas::qualified("other", "s")
+        );
+        assert_eq!(name_of("a.b.s").unwrap_err().code, "42602");
         assert_eq!(
             called_in("nextval('t_id_seq'::regclass) + nextval('\"X\"')"),
             ["t_id_seq", "X"]

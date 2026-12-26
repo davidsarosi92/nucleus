@@ -85,7 +85,7 @@ fn chunks_follow_their_documents() {
     );
     assert_eq!(
         texts(&mut s, "SELECT * FROM nc_catalog.chunk_tables"),
-        vec!["parts docs body markdown 3 0 NULL"]
+        vec!["parts docs body markdown 3 0 NULL public"]
     );
     // Vectors for the chunks: an embedding column over them.
     s.execute("CREATE MODEL h USING hashing WITH (dimensions = 8)")

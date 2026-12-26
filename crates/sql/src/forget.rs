@@ -163,7 +163,7 @@ pub(crate) fn set(txn: &mut dyn KvTxn, table: &str, columns: &[String]) -> Resul
 }
 
 fn quoted(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 /// Runs `stmt`; its rows, or the count its command tag ends with.

@@ -810,7 +810,7 @@ fn constraint(
             .collect(),
     };
     let parsed = session
-        .parse("SELECT name, definition FROM nc_catalog.constraints WHERE table_name = $1 AND kind IN ('primary key', 'unique')")
+        .parse("SELECT name, definition FROM nc_catalog.constraints WHERE schema_name = 'public' AND table_name = $1 AND kind IN ('primary key', 'unique')")
         .map_err(|e| refused(&e))?;
     let Some((stmt, _)) = parsed.iter().next() else {
         return Err(bad("no constraint read"));

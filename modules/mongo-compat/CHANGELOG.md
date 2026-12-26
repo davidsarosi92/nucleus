@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Collections are those of schema `public`, whatever schemas there are
+  (§M30 A3).
+
 ## 0.1.5 — 2026-12-24 (preview)
 
 - A command is stopped when its client is gone (`Config::client_check`,

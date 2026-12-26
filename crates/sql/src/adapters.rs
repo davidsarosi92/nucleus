@@ -67,7 +67,7 @@ pub fn members(text: &str) -> Result<Vec<(String, Member)>> {
 }
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 fn literal(s: &str) -> String {

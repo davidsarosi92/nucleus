@@ -245,24 +245,63 @@ CREATE COLLECTION fresh WITH (schema = '{\"type\": \"object\"}')",
     );
 }
 
+#[test]
+fn schemas_are_made_first_and_dropped_last() {
+    let (up, down) = assert_both_ways(
+        "CREATE TABLE t (id int PRIMARY KEY)",
+        "CREATE SCHEMA app;\nCREATE TYPE app.mood AS ENUM ('ok');\n\
+         CREATE TABLE t (id int PRIMARY KEY);\n\
+         CREATE TABLE app.t (id serial PRIMARY KEY, m app.mood, r int REFERENCES t)",
+    );
+    assert_eq!(up.statements[0], "CREATE SCHEMA app");
+    assert_eq!(down.statements.last().unwrap(), "DROP SCHEMA app");
+    // The same table in both: changed in place.
+    let (up, _) = assert_both_ways(
+        "CREATE SCHEMA app;\nCREATE TABLE app.t (id int PRIMARY KEY)",
+        "CREATE SCHEMA app;\nCREATE TABLE app.t (id int PRIMARY KEY, v text);\n\
+         CREATE INDEX t_v ON app.t (v)",
+    );
+    assert_eq!(up.statements.len(), 2, "{}", up.script());
+    assert!(!up.script().contains('\u{1F}'));
+}
+
 /// Each script's schema, made from nothing and taken back to nothing.
 #[test]
 fn the_scripts_schemas_from_and_to_nothing() {
+    from_and_to_nothing("");
+}
+
+/// The same, everything in a schema of its own.
+#[test]
+fn the_scripts_schemas_in_a_schema_from_and_to_nothing() {
+    from_and_to_nothing("CREATE SCHEMA IF NOT EXISTS apart; SET search_path TO apart");
+}
+
+fn from_and_to_nothing(first: &str) {
     let mut failures = Vec::new();
     for (name, script) in nucleus_testkit::core_scripts() {
         if !nucleus_testkit::picked(name) {
             continue;
         }
         let kv = db();
-        let mut connect =
-            || -> Box<dyn Connection> { Box::new(Local(Session::new(Arc::clone(&kv)))) };
+        let mut connect = || -> Box<dyn Connection> {
+            let mut s = Session::new(Arc::clone(&kv));
+            if !first.is_empty() {
+                run(&mut s, first);
+            }
+            Box::new(Local(s))
+        };
         run_script(script, name, &mut connect);
         let empty = db();
         let up = between(&*empty, &*kv).unwrap();
         let made = db();
         match apply(&made, &up) {
             Ok(()) if schema(&made) == schema(&kv) => {}
-            Ok(()) => failures.push(format!("{name}: up made another schema")),
+            Ok(()) => {
+                let (a, b) = (schema(&made), schema(&kv));
+                let first = a.iter().zip(&b).find(|(x, y)| x != y);
+                failures.push(format!("{name}: up made another schema: {first:?}"));
+            }
             Err(e) => failures.push(format!("{name}: up: {e}")),
         }
         let down = between(&*kv, &*empty).unwrap();

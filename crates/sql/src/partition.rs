@@ -846,7 +846,7 @@ pub fn apply_retention(
         }
     }
     drop(txn);
-    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let q = |s: &str| crate::definitions::ident(s);
     let mut dropped = 0;
     for (parent, part) in work {
         let sql = format!("ALTER TABLE {} DROP PARTITION {}", q(&parent), q(&part));

@@ -155,6 +155,25 @@ pub(crate) enum Backend {
     Remote(Client),
 }
 
+/// Expressions for the catalog's names ([`Shell::table_names`]).
+struct TableNames {
+    /// Of a view of tables.
+    name: &'static str,
+    /// Of what has a `table_name`.
+    table: &'static str,
+    /// A foreign key's `referenced_table`.
+    referenced: &'static str,
+}
+
+impl TableNames {
+    /// As a server from before schemas has them.
+    const PLAIN: TableNames = TableNames {
+        name: "name",
+        table: "table_name",
+        referenced: "referenced_table",
+    };
+}
+
 thread_local! {
     /// A remote session's time zone, as `SHOW timezone` last told.
     static REMOTE_ZONE: std::cell::RefCell<nucleus_sql::tz::Tz> =
@@ -209,6 +228,19 @@ impl Drop for Stoppable {
 }
 
 impl Backend {
+    /// Whether its catalog names schemas (a server's of 0.5.0 on).
+    pub(crate) fn has_schemas(&mut self) -> bool {
+        match self {
+            Backend::Local { .. } => true,
+            // (Refused — in a block that failed — as its next statement.)
+            Backend::Remote(_) => !matches!(
+                self.execute(nucleus_sql::schemas::PROBE).as_deref(),
+                Ok([Ok(Res::Rows(t))])
+                    if t.rows.first().is_some_and(|r| r[0].as_deref() == Some("0"))
+            ),
+        }
+    }
+
     /// Runs `sql`; stops at the first failing statement.  `Err` only for a
     /// lost connection.
     pub(crate) fn execute(&mut self, sql: &str) -> Result<Vec<std::result::Result<Res, Failure>>> {
@@ -654,6 +686,17 @@ impl Shell {
             arg.as_ref()
                 .map_or(String::new(), |t| format!(" WHERE {col} = {}", quote(t)))
         };
+        let named = if line.starts_with("\\d")
+            || line.starts_with("\\stats")
+            || line.starts_with("\\fks")
+            || line.starts_with("\\tables")
+            || line.starts_with("\\indexes")
+        {
+            self.table_names()
+        } else {
+            TableNames::PLAIN
+        };
+        let (table, referenced) = (named.table, named.referenced);
         let ok = match (cmd, &arg) {
             ("\\q", _) => return Ok(None),
             ("\\?", _) => {
@@ -661,30 +704,33 @@ impl Shell {
                 true
             }
             ("\\d" | "\\dt" | "\\tables", None) => self.show(
-                "SELECT name AS \"table\", columns, indexes, foreign_keys AS \"foreign keys\", \
-                 referenced_by AS \"referenced by\", analyzed_rows AS \"analyzed rows\" \
-                 FROM nc_catalog.tables ORDER BY name",
+                &format!(
+                    "SELECT {} AS \"table\", columns, indexes, foreign_keys AS \"foreign keys\", \
+                     referenced_by AS \"referenced by\", analyzed_rows AS \"analyzed rows\" \
+                     FROM nc_catalog.tables ORDER BY 1",
+                    named.name
+                ),
                 Some("Tables"),
                 out,
             )?,
             ("\\d", Some(t)) => self.describe_table(t, out)?,
             ("\\indexes" | "\\di", _) => self.show(
                 &format!(
-                    "SELECT table_name AS \"table\", name AS index, index_id AS id, columns, \
+                    "SELECT {table} AS \"table\", name AS index, index_id AS id, columns, \
                      is_unique AS \"unique\", is_primary AS \"primary\" FROM nc_catalog.indexes{} \
-                     ORDER BY table_name, index_id",
-                    filter("table_name")
+                     ORDER BY 1, index_id",
+                    filter(table)
                 ),
                 Some("Indexes"),
                 out,
             )?,
             ("\\fks", _) => self.show(
                 &format!(
-                    "SELECT table_name AS \"table\", name, columns, referenced_table AS \"references\", \
+                    "SELECT {table} AS \"table\", name, columns, {referenced} AS \"references\", \
                      referenced_columns AS \"referenced columns\", on_delete AS \"on delete\", \
-                     on_update AS \"on update\" FROM nc_catalog.foreign_keys{} ORDER BY table_name, name",
+                     on_update AS \"on update\" FROM nc_catalog.foreign_keys{} ORDER BY 1, name",
                     arg.as_ref().map_or(String::new(), |t| format!(
-                        " WHERE table_name = {q} OR referenced_table = {q}",
+                        " WHERE {table} = {q} OR {referenced} = {q}",
                         q = quote(t)
                     ))
                 ),
@@ -694,14 +740,19 @@ impl Shell {
             ("\\stats", Some(t)) => self.show(
                 &format!(
                     "SELECT column_name AS \"column\", rows, nulls, distinct_values AS \"distinct\", \
-                     histogram FROM nc_catalog.statistics WHERE table_name = {} ORDER BY column_name",
+                     histogram FROM nc_catalog.statistics WHERE {table} = {} ORDER BY column_name",
                     quote(t)
                 ),
                 Some(&format!("Statistics of \"{t}\" (from ANALYZE)")),
                 out,
             )?,
             ("\\schemas" | "\\dn", _) => {
-                self.show("SELECT name, description FROM nc_catalog.schemas ORDER BY name", Some("Schemas"), out)?
+                let owner = if self.backend.has_schemas() { "owner, " } else { "" };
+                self.show(
+                    &format!("SELECT name, {owner}description FROM nc_catalog.schemas ORDER BY name"),
+                    Some("Schemas"),
+                    out,
+                )?
             }
             ("\\types" | "\\dT", _) => self.show(
                 "SELECT name, category, aliases FROM nc_catalog.types",
@@ -870,12 +921,30 @@ impl Shell {
         Ok(Some(ok))
     }
 
+    /// How the catalog's names are written: with their schema, `app.t`,
+    /// except `public`'s.
+    fn table_names(&mut self) -> TableNames {
+        if !self.backend.has_schemas() {
+            return TableNames::PLAIN;
+        }
+        TableNames {
+            name: "(CASE schema_name WHEN 'public' THEN name ELSE schema_name || '.' || name END)",
+            table: "(CASE schema_name WHEN 'public' THEN table_name ELSE schema_name || '.' || table_name END)",
+            referenced: "(CASE referenced_schema WHEN 'public' THEN referenced_table ELSE referenced_schema || '.' || referenced_table END)",
+        }
+    }
+
     /// `\d table`, from nc_catalog.
     fn describe_table(&mut self, t: &str, out: &mut dyn Write) -> Result<bool> {
         let q = quote(t);
+        let TableNames {
+            name,
+            table,
+            referenced,
+        } = self.table_names();
         let Some(info) = self.fetch(
             &format!(
-                "SELECT table_id, key_prefix, analyzed_rows, has_row_id, comment FROM nc_catalog.tables WHERE name = {q}"
+                "SELECT table_id, key_prefix, analyzed_rows, has_row_id, comment FROM nc_catalog.tables WHERE {name} = {q}"
             ),
             out,
         )?
@@ -895,9 +964,9 @@ impl Shell {
         // §M16.5 S2, S5).
         let kind = match self.fetch(
             &format!(
-                "SELECT (SELECT count(*) FROM nc_catalog.collections WHERE name = {q}), \
-                 (SELECT count(*) FROM nc_catalog.streams WHERE name = {q}), \
-                 (SELECT count(*) FROM nc_catalog.queues WHERE name = {q})"
+                "SELECT (SELECT count(*) FROM nc_catalog.collections WHERE {name} = {q}), \
+                 (SELECT count(*) FROM nc_catalog.streams WHERE {name} = {q}), \
+                 (SELECT count(*) FROM nc_catalog.queues WHERE {name} = {q})"
             ),
             out,
         )? {
@@ -920,7 +989,7 @@ impl Shell {
             &format!(
                 "SELECT name AS \"column\", type, CASE WHEN nullable THEN '' ELSE 'not null' END AS nullable, \
                  default_expr AS \"default\", coalesce(comment, '') AS comment FROM nc_catalog.columns \
-                 WHERE table_name = {q} ORDER BY position"
+                 WHERE {table} = {q} ORDER BY position"
             ),
             out,
         )?
@@ -937,32 +1006,32 @@ impl Shell {
                 format!(
                     "SELECT name, CASE WHEN is_primary THEN 'PRIMARY KEY ' WHEN is_unique THEN 'UNIQUE ' ELSE '' END \
                      || '(' || array_to_string(columns, ', ') || ')' || ', index ' || index_id \
-                     FROM nc_catalog.indexes WHERE table_name = {q} ORDER BY index_id"
+                     FROM nc_catalog.indexes WHERE {table} = {q} ORDER BY index_id"
                 ),
             ),
             (
                 "Foreign keys",
                 format!(
-                    "SELECT name, '(' || array_to_string(columns, ', ') || ') -> ' || referenced_table || ' (' \
+                    "SELECT name, '(' || array_to_string(columns, ', ') || ') -> ' || {referenced} || ' (' \
                      || array_to_string(referenced_columns, ', ') || ')' \
                      || CASE WHEN on_delete <> 'no action' THEN ' on delete ' || on_delete ELSE '' END \
                      || CASE WHEN on_update <> 'no action' THEN ' on update ' || on_update ELSE '' END \
-                     FROM nc_catalog.foreign_keys WHERE table_name = {q} ORDER BY name"
+                     FROM nc_catalog.foreign_keys WHERE {table} = {q} ORDER BY name"
                 ),
             ),
             (
                 "Referenced by",
                 format!(
-                    "SELECT name, table_name || ' (' || array_to_string(columns, ', ') || ') -> (' \
+                    "SELECT name, {table} || ' (' || array_to_string(columns, ', ') || ') -> (' \
                      || array_to_string(referenced_columns, ', ') || ')' \
-                     FROM nc_catalog.foreign_keys WHERE referenced_table = {q} ORDER BY table_name, name"
+                     FROM nc_catalog.foreign_keys WHERE {referenced} = {q} ORDER BY {table}, name"
                 ),
             ),
             (
                 "Checks",
                 format!(
                     "SELECT name, definition FROM nc_catalog.constraints \
-                     WHERE table_name = {q} AND kind = 'check' ORDER BY name"
+                     WHERE {table} = {q} AND kind = 'check' ORDER BY name"
                 ),
             ),
         ];

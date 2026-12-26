@@ -30,12 +30,13 @@
 //! (foreign keys too, even of a table dropped after, so tables that
 //! reference each other drop in any order), then the tables' columns and
 //! constraints that go, then the types and models nothing uses any more;
-//! then models, types and sequences are made (a sequence changed is
+//! then schemas, models, types and sequences are made (a sequence changed is
 //! altered in place, its value kept), tables, the tables' new columns and
 //! changes (an identity column's by `ADD GENERATED`, `SET GENERATED`,
 //! `SET` options, `DROP IDENTITY`), the sequences no default calls any
 //! more dropped, and last what depends on them (indexes, foreign keys,
-//! sequences' owners, comments, settings, policies).
+//! sequences' owners, comments, settings, policies), and the schemas that
+//! go, empty by then.
 
 use std::collections::{HashMap, HashSet};
 
@@ -79,7 +80,9 @@ impl Diff {
 }
 
 /// The kinds columns and tables are made of.
-const BASE: [&str; 6] = ["model", "type", "ordering", "operator", "cast", "sequence"];
+const BASE: [&str; 7] = [
+    "schema", "model", "type", "ordering", "operator", "cast", "sequence",
+];
 /// The kinds that are tables.
 const TABLES: [&str; 8] = [
     "table",
@@ -132,6 +135,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     let (sa, sb) = (seqs(from)?, seqs(to)?);
     let mut out = Diff::default();
     let (mut drops, mut base_drops, mut seq_drops) = (Vec::new(), Vec::new(), Vec::new());
+    let mut schema_drops = Vec::new();
     let (mut removals, mut additions) = (Vec::new(), Vec::new());
     let (mut base, mut tables, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     // Definitions that changed and were dealt with in place.
@@ -221,7 +225,13 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
             }
             None => {}
         }
-        if goes_with_table(d) {
+        // (A `serial` column's sequence too: the table owns it.)
+        let owned_by_gone = d.kind == "sequence"
+            && sa
+                .get(&d.name)
+                .and_then(|s| s.owned_by.as_ref())
+                .is_some_and(|(t, _)| gone.contains(t.as_str()));
+        if goes_with_table(d) || owned_by_gone {
             continue;
         }
         if let Some(s) = drop_sql(d) {
@@ -229,6 +239,9 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
             // changes.
             if d.kind == "sequence" {
                 seq_drops.push(s);
+            } else if d.kind == "schema" {
+                // Once nothing is in it.
+                schema_drops.push(s);
             } else if BASE.contains(&d.kind) {
                 base_drops.push(s);
             } else {
@@ -248,9 +261,21 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     }
     rename_hints(&a, &b, &in_a, &in_b, &mut out.notes);
     out.statements = [
-        drops, removals, base_drops, base, tables, additions, seq_drops, rest,
+        drops,
+        removals,
+        base_drops,
+        base,
+        tables,
+        additions,
+        seq_drops,
+        rest,
+        schema_drops,
     ]
     .concat();
+    // (A name in a note is one to read.)
+    for n in &mut out.notes {
+        *n = crate::schemas::for_people(std::mem::take(n));
+    }
     Ok(out)
 }
 
@@ -267,6 +292,7 @@ fn drop_sql(d: &Definition) -> Option<String> {
     let alter = |what: &str| Some(format!("ALTER TABLE {table} {what}"));
     let name = ident(&d.name);
     match d.kind {
+        "schema" => Some(format!("DROP SCHEMA {name}")),
         "model" => Some(format!("DROP MODEL {name}")),
         "type" => Some(format!("DROP TYPE {name}")),
         "ordering" => d

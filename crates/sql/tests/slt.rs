@@ -10,7 +10,7 @@ use std::sync::Arc;
 use nucleus_kv::{Database, Kv, Options};
 use nucleus_platform::sim::SimPlatform;
 use nucleus_sql::Session;
-use nucleus_testkit::slt::{Connection, Local, LocalBatches, run_script};
+use nucleus_testkit::slt::{Cell, Connection, Local, LocalBatches, SqlError, run_script};
 
 fn db() -> Arc<dyn Kv> {
     Arc::new(
@@ -89,6 +89,65 @@ fn sqllogictest_scripts_on_changing_ranges() {
             "{splits} splits, {merges} merges, {refused} refused"
         );
     }
+}
+
+/// A session whose results name the schema `apart` as `public` is: not.
+struct Apart(Local);
+
+impl Connection for Apart {
+    fn run(&mut self, sql: &str) -> Result<Option<Vec<Vec<Cell>>>, SqlError> {
+        let mut out = self.0.run(sql)?;
+        for cell in out.iter_mut().flatten().flatten().flatten() {
+            assert!(!cell.contains('\u{1F}'), "{sql}: {cell:?}");
+            *cell = cell.replace("apart.", "");
+        }
+        Ok(out)
+    }
+}
+
+/// The scripts again in a schema of their own, found by the session's
+/// `search_path` (PLAN.md §M30 A3): what a script makes and reads there is
+/// what it would be in `public`.
+#[test]
+fn sqllogictest_scripts_in_a_schema() {
+    // (Of the path itself, and one that discards it.)
+    let of_the_path = ["107_read_only", "110_schemas"];
+    let mut failures = Vec::new();
+    for (name, script) in nucleus_testkit::core_scripts() {
+        if !nucleus_testkit::picked(name) || of_the_path.iter().any(|s| name.starts_with(s)) {
+            continue;
+        }
+        let script = script
+            .replace("public.", "")
+            .replace("SCHEMA public", "SCHEMA apart");
+        let db = db();
+        Session::new(Arc::clone(&db))
+            .execute("CREATE SCHEMA apart; GRANT USAGE ON SCHEMA apart TO PUBLIC")
+            .unwrap();
+        let mut connect = || -> Box<dyn Connection> {
+            let mut s = Session::new(Arc::clone(&db));
+            s.execute("SET search_path TO apart").unwrap();
+            Box::new(Apart(Local(s)))
+        };
+        failures.extend(run_script(&script, name, &mut connect));
+    }
+    // What is another's there on purpose: a message and a plan name the
+    // schema; a graph in one needs CREATE on it (in `public` none is).
+    failures.retain(|f| {
+        ![
+            "31_privileges.slt:70:",
+            "39_index_advice.slt:53:",
+            "86_property_graphs.slt:3",
+        ]
+        .iter()
+        .any(|known| f.starts_with(known))
+    });
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 fn scripts_with(batch: Option<usize>) {

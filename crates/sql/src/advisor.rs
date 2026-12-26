@@ -250,7 +250,15 @@ pub fn advise(
         advice.push(Advice {
             table: name.clone(),
             columns: names.clone(),
-            create: format!("CREATE INDEX ON {name} ({})", names.join(", ")),
+            create: format!(
+                "CREATE INDEX ON {} ({})",
+                crate::definitions::ident(&name),
+                names
+                    .iter()
+                    .map(|n| crate::definitions::ident(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             statements: 0,
             calls: 0,
             rows_read: 0.0,

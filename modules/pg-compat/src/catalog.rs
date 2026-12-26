@@ -28,6 +28,7 @@
 //! | foreign key `j` | `t + 800 + j` |
 //! | catalog table `k` | PostgreSQL's (`pg_class` 1259, …: [`catalog_oid`]), else `12000 + k` |
 //! | sequence | `1000000000 + sequence id` |
+//! | made schema | from its name ([`ns_oid`]): another after a rename |
 //!
 //! Unique indexes named `…_key` (the names UNIQUE constraints get) are shown
 //! as constraints.  Everything belongs to one role, `nucleus` (oid 10).
@@ -38,6 +39,7 @@ use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 use nucleus_sql::ext::catalog::{self, Column, ConstraintKind, FkAction, Table};
+use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::sequences::{self, Sequence};
 use nucleus_sql::ext::sessions;
 use nucleus_sql::ext::{
@@ -638,6 +640,66 @@ fn ns_name(ns: i64) -> Option<&'static str> {
     })
 }
 
+/// A schema's oid: PostgreSQL's for `public`; of one that was made, from
+/// its name, past every other object's.
+fn ns_oid(schema: &str) -> i64 {
+    if schema == schemas::PUBLIC {
+        return NS_PUBLIC;
+    }
+    1_100_000_000 + name_hash(schema) % (1 << 29)
+}
+
+/// A schema for `pg_namespace` and `information_schema.schemata`.
+struct Namespace {
+    oid: i64,
+    name: String,
+    owner: String,
+}
+
+/// The schemas: the catalogs', `public`, those made.
+fn namespaces(txn: &dyn KvTxn) -> Result<Vec<Namespace>> {
+    let mut out: Vec<Namespace> = BUILT_IN
+        .into_iter()
+        .map(|ns| Namespace {
+            oid: ns,
+            name: ns_name(ns).expect("known").to_string(),
+            owner: ROLE.to_string(),
+        })
+        .collect();
+    out.extend(schemas::all(txn)?.into_iter().map(|s| Namespace {
+        oid: ns_oid(&s.name),
+        name: s.name,
+        owner: s.owner,
+    }));
+    Ok(out)
+}
+
+/// The namespaces a name without a schema is looked for in, in order:
+/// `pg_catalog`'s, then the `search_path`'s.
+fn path_oids(txn: &dyn KvTxn) -> Result<Vec<i64>> {
+    let mut out = vec![NS_CATALOG];
+    for s in schemas::effective(txn, &schemas::current_path())? {
+        let oid = BUILT_IN
+            .iter()
+            .find(|ns| ns_name(**ns) == Some(s.as_str()))
+            .map_or_else(|| ns_oid(&s), |ns| *ns);
+        if !out.contains(&oid) {
+            out.push(oid);
+        }
+    }
+    Ok(out)
+}
+
+/// The namespaces no one made.
+const BUILT_IN: [i64; 4] = [NS_CATALOG, NS_PUBLIC, NS_INFO, NS_NC];
+
+/// Whether `rel` is what its name alone means, on the path `path`.
+fn visible(rels: &[Rel], path: &[i64], rel: &Rel) -> bool {
+    path.iter()
+        .find(|ns| rels.iter().any(|x| x.ns == **ns && x.name == rel.name))
+        == Some(&rel.ns)
+}
+
 fn def_table(k: usize) -> Table {
     let d = &DEFS[k];
     Table {
@@ -805,10 +867,15 @@ pub fn role_oid(name: &str) -> i64 {
     if name == ROLE {
         return OWNER;
     }
+    16_384 + name_hash(name) % (1 << 30)
+}
+
+/// FNV-1a of a name, not negative.
+fn name_hash(name: &str) -> i64 {
     let h = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     });
-    16_384 + (h % (1 << 30)) as i64
+    (h % (1 << 31)) as i64
 }
 
 /// The oid of a type.
@@ -1103,8 +1170,8 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
     for s in sequences::all(txn)? {
         out.push(Rel {
             oid: seq_oid(&s),
-            name: s.name.clone(),
-            ns: NS_PUBLIC,
+            name: schemas::plain(&s.name).to_string(),
+            ns: ns_oid(schemas::schema_of(&s.name)),
             kind: "S",
             am: 0,
             cols: [("last_value", 20), ("log_cnt", 20), ("is_called", 16)]
@@ -1120,8 +1187,8 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
     for t in tables {
         out.push(Rel {
             oid: rel_oid(t),
-            name: t.name.clone(),
-            ns: NS_PUBLIC,
+            name: schemas::plain(&t.name).to_string(),
+            ns: ns_oid(schemas::schema_of(&t.name)),
             kind: "r",
             am: 2,
             cols: (0..t.columns.len()).map(|c| column_attrs(t, c)).collect(),
@@ -1140,8 +1207,8 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
         for (i, name, cols) in indexes {
             out.push(Rel {
                 oid: index_oid(t, i),
-                name,
-                ns: NS_PUBLIC,
+                name: schemas::plain(&name).to_string(),
+                ns: ns_oid(schemas::schema_of(&t.name)),
                 kind: "i",
                 am: 403,
                 cols: cols.iter().map(|&c| column_attrs(t, c)).collect(),
@@ -1236,7 +1303,7 @@ fn constraints(tables: &[Table]) -> Vec<Con> {
             let base = rel_oid(t);
             let mut con = Con {
                 oid: base + 500,
-                name: c.name,
+                name: schemas::plain(&c.name).to_string(),
                 kind: "p",
                 table: t.clone(),
                 index: index_oid(t, None),
@@ -1280,12 +1347,26 @@ fn constraints(tables: &[Table]) -> Vec<Con> {
         .collect()
 }
 
+/// A name's own part, quoted where it must be.
+fn quoted(name: &str) -> String {
+    schemas::ident(schemas::plain(name))
+}
+
+/// `schema.name`, `public`'s too.
+fn full_name(name: &str) -> String {
+    format!(
+        "{}.{}",
+        schemas::ident(schemas::schema_of(name)),
+        quoted(name)
+    )
+}
+
 fn index_def(t: &Table, i: Option<usize>) -> String {
     let Some(ix) = i.map(|i| &t.indexes[i]) else {
         return format!(
-            "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
-            t.key_constraint(),
-            t.name,
+            "CREATE UNIQUE INDEX {} ON {} USING btree ({})",
+            quoted(&t.key_constraint()),
+            full_name(&t.name),
             quoted_list(t, &t.primary_key)
         );
     };
@@ -1313,10 +1394,10 @@ fn index_def(t: &Table, i: Option<usize>) -> String {
         .as_ref()
         .map_or(String::new(), |p| format!(" WHERE ({})", p.sql));
     format!(
-        "CREATE {}INDEX {} ON public.{} USING {} ({cols}){with}{when}",
+        "CREATE {}INDEX {} ON {} USING {} ({cols}){with}{when}",
         if ix.unique { "UNIQUE " } else { "" },
-        ix.name,
-        t.name,
+        quoted(&ix.name),
+        full_name(&t.name),
         ix.method.as_deref().unwrap_or("btree"),
     )
 }
@@ -1338,11 +1419,11 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
     let mut out = Vec::new();
     match short {
         "pg_namespace" => {
-            for ns in [NS_CATALOG, NS_PUBLIC, NS_INFO, NS_NC] {
+            for ns in namespaces(txn)? {
                 out.push(r(&[
-                    ("oid", int(ns)),
-                    ("nspname", text(ns_name(ns).expect("known"))),
-                    ("nspowner", int(OWNER)),
+                    ("oid", int(ns.oid)),
+                    ("nspname", text(ns.name)),
+                    ("nspowner", int(role_oid(&ns.owner))),
                 ]));
             }
         }
@@ -1602,8 +1683,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     out.push(r(&[
                         ("oid", int(rel_oid(t) + 900 + i as i64)),
                         ("stxrelid", int(rel_oid(t))),
-                        ("stxname", text(st.name.clone())),
-                        ("stxnamespace", int(NS_PUBLIC)),
+                        ("stxname", text(schemas::plain(&st.name))),
+                        ("stxnamespace", int(ns_oid(schemas::schema_of(&t.name)))),
                         ("stxowner", int(t.owner.as_deref().map_or(OWNER, role_oid))),
                         ("stxstattarget", Value::Null),
                         ("stxkeys", attnums(&st.columns)),
@@ -1618,7 +1699,10 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 out.push(r(&[
                     ("oid", int(c.oid)),
                     ("conname", text(c.name)),
-                    ("connamespace", int(NS_PUBLIC)),
+                    (
+                        "connamespace",
+                        int(ns_oid(schemas::schema_of(&c.table.name))),
+                    ),
                     ("contype", text(c.kind)),
                     ("condeferrable", Value::Bool(false)),
                     ("condeferred", Value::Bool(false)),
@@ -1833,8 +1917,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             for s in sequences::all(txn)? {
                 let last = sequences::last_value(txn, &s)?;
                 out.push(r(&[
-                    ("schemaname", text("public")),
-                    ("sequencename", text(s.name.clone())),
+                    ("schemaname", text(schemas::schema_of(&s.name))),
+                    ("sequencename", text(schemas::plain(&s.name))),
                     ("sequenceowner", text(s.owner.clone())),
                     ("data_type", text(sequences::type_word(s.ty))),
                     ("start_value", int(s.start)),
@@ -1856,8 +1940,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 };
                 out.push(r(&[
                     ("sequence_catalog", text("nucleus")),
-                    ("sequence_schema", text("public")),
-                    ("sequence_name", text(s.name.clone())),
+                    ("sequence_schema", text(schemas::schema_of(&s.name))),
+                    ("sequence_name", text(schemas::plain(&s.name))),
                     ("data_type", text(sequences::type_word(s.ty))),
                     ("numeric_precision", int(bits)),
                     ("numeric_precision_radix", int(2)),
@@ -1873,8 +1957,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         "pg_tables" => {
             for t in &tables {
                 out.push(r(&[
-                    ("schemaname", text("public")),
-                    ("tablename", text(t.name.clone())),
+                    ("schemaname", text(schemas::schema_of(&t.name))),
+                    ("tablename", text(schemas::plain(&t.name))),
                     ("tableowner", text(ROLE)),
                     (
                         "hasindexes",
@@ -1899,20 +1983,20 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 for i in list {
                     let name = i.map_or_else(|| t.key_constraint(), |i| t.indexes[i].name.clone());
                     out.push(r(&[
-                        ("schemaname", text("public")),
-                        ("tablename", text(t.name.clone())),
-                        ("indexname", text(name)),
+                        ("schemaname", text(schemas::schema_of(&t.name))),
+                        ("tablename", text(schemas::plain(&t.name))),
+                        ("indexname", text(schemas::plain(&name))),
                         ("indexdef", text(index_def(t, i))),
                     ]));
                 }
             }
         }
         "schemata" => {
-            for ns in [NS_CATALOG, NS_PUBLIC, NS_INFO, NS_NC] {
+            for ns in namespaces(txn)? {
                 out.push(r(&[
                     ("catalog_name", text("nucleus")),
-                    ("schema_name", text(ns_name(ns).expect("known"))),
-                    ("schema_owner", text(ROLE)),
+                    ("schema_name", text(ns.name)),
+                    ("schema_owner", text(ns.owner)),
                 ]));
             }
         }
@@ -1920,8 +2004,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             for t in &tables {
                 out.push(r(&[
                     ("table_catalog", text("nucleus")),
-                    ("table_schema", text("public")),
-                    ("table_name", text(t.name.clone())),
+                    ("table_schema", text(schemas::schema_of(&t.name))),
+                    ("table_name", text(schemas::plain(&t.name))),
                     ("table_type", text("BASE TABLE")),
                     ("is_insertable_into", text("YES")),
                     ("is_typed", text("NO")),
@@ -1959,8 +2043,8 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
                     out.push(r(&[
                         ("table_catalog", text("nucleus")),
-                        ("table_schema", text("public")),
-                        ("table_name", text(t.name.clone())),
+                        ("table_schema", text(schemas::schema_of(&t.name))),
+                        ("table_name", text(schemas::plain(&t.name))),
                         ("column_name", text(col.name.clone())),
                         ("ordinal_position", int(c as i64 + 1)),
                         (
@@ -2016,11 +2100,11 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 };
                 let common = [
                     ("constraint_catalog", text("nucleus")),
-                    ("constraint_schema", text("public")),
+                    ("constraint_schema", text(schemas::schema_of(&c.table.name))),
                     ("constraint_name", text(c.name.clone())),
                     ("table_catalog", text("nucleus")),
-                    ("table_schema", text("public")),
-                    ("table_name", text(c.table.name.clone())),
+                    ("table_schema", text(schemas::schema_of(&c.table.name))),
+                    ("table_name", text(schemas::plain(&c.table.name))),
                 ];
                 if short == "table_constraints" {
                     let mut vals = common.to_vec();
@@ -2052,10 +2136,20 @@ fn relation_by_oid(
     registry: &Registry,
     oid: i64,
 ) -> Result<Option<String>> {
-    Ok(relations(txn, tables, registry)?
+    let rels = relations(txn, tables, registry)?;
+    let Some(rel) = rels.iter().find(|r| r.oid == oid) else {
+        return Ok(None);
+    };
+    // With its schema where the name alone means another, or nothing.
+    let name = schemas::ident(&rel.name);
+    if visible(&rels, &path_oids(txn)?, rel) {
+        return Ok(Some(name));
+    }
+    let schema = namespaces(txn)?
         .into_iter()
-        .find(|r| r.oid == oid)
-        .map(|r| r.name))
+        .find(|n| n.oid == rel.ns)
+        .map_or_else(String::new, |n| schemas::ident(&n.name) + ".");
+    Ok(Some(schema + &name))
 }
 
 /// `'name'::regclass` / `'16384'::regclass`: the relation's oid.
@@ -2064,14 +2158,19 @@ fn regclass_oid(txn: &dyn KvTxn, tables: &[Table], registry: &Registry, s: &str)
     if let Ok(oid) = s.parse::<i64>() {
         return Ok(oid);
     }
-    let unquoted = s.trim_matches('"');
-    let (schema, name) = match unquoted.split_once('.') {
-        Some((a, b)) => (Some(a.trim_matches('"')), b.trim_matches('"')),
-        None => (None, unquoted),
+    let (schema, name) = schemas::parts_of(s)?;
+    let within = match schema {
+        Some(schema) => namespaces(txn)?
+            .into_iter()
+            .filter(|n| n.name == schema)
+            .map(|n| n.oid)
+            .collect(),
+        None => path_oids(txn)?,
     };
-    relations(txn, tables, registry)?
-        .into_iter()
-        .find(|r| r.name == name && schema.is_none_or(|sch| ns_name(r.ns) == Some(sch)))
+    let rels = relations(txn, tables, registry)?;
+    within
+        .iter()
+        .find_map(|ns| rels.iter().find(|r| r.ns == *ns && r.name == name))
         .map(|r| r.oid)
         .ok_or_else(|| Error::undefined_table(format!("relation \"{s}\" does not exist")))
 }
@@ -2285,7 +2384,12 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
             _ => Value::Null,
         },
         PgFn::RegNamespace => match as_int(0) {
-            Some(oid) => Value::Text(ns_name(oid).map_or_else(|| oid.to_string(), str::to_string)),
+            Some(oid) => Value::Text(
+                namespaces(txn)?
+                    .into_iter()
+                    .find(|n| n.oid == oid)
+                    .map_or_else(|| oid.to_string(), |n| schemas::ident(&n.name)),
+            ),
             None => Value::Null,
         },
         PgFn::RegRole | PgFn::GetUserById => match as_int(0) {
@@ -2301,14 +2405,18 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 )
             }
         },
-        // On the search path: public and pg_catalog.
+        // Found by its name alone on the `search_path` (what is no
+        // relation — a type, a function — always).
         PgFn::TableIsVisible => match as_int(0) {
-            Some(oid) => Value::Bool(
-                relations(txn, &catalog::tables(txn)?, registry)?
-                    .iter()
-                    .find(|r| r.oid == oid)
-                    .is_none_or(|r| r.ns == NS_PUBLIC || r.ns == NS_CATALOG),
-            ),
+            Some(oid) => {
+                let rels = relations(txn, &catalog::tables(txn)?, registry)?;
+                let path = path_oids(txn)?;
+                Value::Bool(
+                    rels.iter()
+                        .find(|r| r.oid == oid)
+                        .is_none_or(|r| visible(&rels, &path, r)),
+                )
+            }
             None => Value::Null,
         },
         PgFn::FormatType => match as_int(0) {

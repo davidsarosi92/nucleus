@@ -120,7 +120,7 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
     }
     let [
         TableRef::Table {
-            schema: None,
+            schema,
             name,
             alias,
             columns,
@@ -134,6 +134,7 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
     if !columns.is_empty() {
         return Err(continuous_form("the table's columns not renamed"));
     }
+    let name = &crate::schemas::with_schema(schema.as_deref(), name);
     let source = catalog::table(txn, name)?;
     if source.materialized.is_some()
         || source.partition_of.is_some()
@@ -178,7 +179,9 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
     }
     // Bound in the table's scope: the width and the third argument
     // constants, converted as the query converts them.
-    let qual = alias.clone().unwrap_or_else(|| name.clone());
+    let qual = alias
+        .clone()
+        .unwrap_or_else(|| crate::schemas::plain(name).to_string());
     let scope = crate::binder::Scope {
         cols: source
             .columns

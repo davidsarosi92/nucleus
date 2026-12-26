@@ -1523,6 +1523,7 @@ impl Table {
 
     /// Whether it has a primary key, named `name`.
     pub fn is_key_constraint(&self, name: &str) -> bool {
+        // (The name of its index, so in the table's schema.)
         !self.primary_key.is_empty() && self.key_constraint() == name
     }
 
@@ -2383,6 +2384,7 @@ fn reserved_rowids(kv: &std::sync::Arc<dyn nucleus_kv::Kv>, id: u32, n: u64) -> 
 /// their table of one id at once, one of each engine, may leave the
 /// B+tree one's keys in the LSM tree: the right rows, the other engine.
 pub fn create_table(txn: &mut dyn KvTxn, mut table: Table) -> Result<Table> {
+    crate::schemas::holds_new(&*txn, &table.name)?;
     if get_table(txn, &table.name)?.is_some() || crate::sequences::get(txn, &table.name)?.is_some()
     {
         return Err(Error::duplicate_table(format!(
@@ -2676,9 +2678,10 @@ fn column_list(t: &Table, cols: &[usize]) -> String {
 pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
     let mut out = Vec::new();
     for t in tables {
+        // (A constraint is its table's: its index's schema is not said.)
         let con = |name: String, kind, definition| Constraint {
             table: t,
-            name,
+            name: crate::schemas::plain(&name).to_string(),
             kind,
             definition,
         };
@@ -2712,7 +2715,7 @@ pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
             let mut def = format!(
                 "FOREIGN KEY ({}) REFERENCES {}({})",
                 column_list(t, &fk.columns),
-                parent.name,
+                crate::schemas::shown(&parent.name),
                 column_list(parent, &fk.ref_columns)
             );
             if fk.on_update != FkAction::NoAction {

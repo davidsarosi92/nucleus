@@ -42,7 +42,7 @@ pub(crate) fn by_key(txn: &dyn KvTxn, q: &Query) -> Option<Shaped> {
         return None;
     }
     let TableRef::Table {
-        schema: None,
+        schema,
         name,
         alias,
         sample: None,
@@ -54,6 +54,7 @@ pub(crate) fn by_key(txn: &dyn KvTxn, q: &Query) -> Option<Shaped> {
     };
     let mut eqs = Vec::new();
     equalities(s.filter.as_ref()?, &mut eqs)?;
+    let name = &crate::schemas::with_schema(schema.as_deref(), name);
     let table = crate::catalog::get_table(txn, name).ok()??;
     if table.primary_key.is_empty() || table.partition_by.is_some() || table.partition_of.is_some()
     {
@@ -63,7 +64,7 @@ pub(crate) fn by_key(txn: &dyn KvTxn, q: &Query) -> Option<Shaped> {
     for (qualifier, column, value) in &eqs {
         if qualifier
             .as_ref()
-            .is_some_and(|t| t != alias.as_ref().unwrap_or(name))
+            .is_some_and(|t| t != alias.as_deref().unwrap_or(crate::schemas::plain(name)))
         {
             return None;
         }

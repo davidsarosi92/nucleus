@@ -152,6 +152,12 @@ pub fn tokenize_spans(sql: &str) -> Result<Vec<(Token, std::ops::Range<usize>)>>
                     }
                 }
             }
+            // (What sets a schema off from a name inside the engine.)
+            if s.contains(crate::schemas::SEPARATOR) {
+                return Err(Error::invalid_name(
+                    "an identifier cannot contain the character U+001F",
+                ));
+            }
             out.push((Token::Quoted(s), start));
         } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
         {

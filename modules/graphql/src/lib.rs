@@ -398,7 +398,7 @@ pub fn rows(
     }
 }
 
-/// The schema of the session's database, read from `nc_catalog` with the
+/// The schema of the session's database (its tables in `public`), read from `nc_catalog` with the
 /// session's eyes; `constraints`: with the names of its primary key and
 /// unique constraints (an insert's `on_conflict`; a catalog read more).
 /// Kept in the session's catalog cache while no commit writes the
@@ -443,7 +443,8 @@ fn read_schema_now(
     for r in rows(
         session,
         "SELECT name, primary_key, comment FROM nc_catalog.tables \
-         WHERE name NOT IN (SELECT partition FROM nc_catalog.partitions) ORDER BY table_id",
+         WHERE schema_name = 'public' AND name NOT IN (SELECT partition FROM nc_catalog.partitions \
+         WHERE schema_name = 'public') ORDER BY table_id",
     )? {
         let Some(name) = text(&r[0]) else { continue };
         at.insert(name.clone(), tables.len());
@@ -457,7 +458,7 @@ fn read_schema_now(
     for r in rows(
         session,
         "SELECT table_name, name, type, nullable, comment FROM nc_catalog.columns \
-         ORDER BY table_id, position",
+         WHERE schema_name = 'public' ORDER BY table_id, position",
     )? {
         let (Some(table), Some(name), Some(ty)) = (text(&r[0]), text(&r[1]), text(&r[2])) else {
             continue;
@@ -474,7 +475,8 @@ fn read_schema_now(
     for r in rows(
         session,
         "SELECT table_name, columns, referenced_table, referenced_columns \
-         FROM nc_catalog.foreign_keys ORDER BY table_id, name",
+         FROM nc_catalog.foreign_keys \
+         WHERE schema_name = 'public' AND referenced_schema = 'public' ORDER BY table_id, name",
     )? {
         let (Some(table), Some(to)) = (text(&r[0]), text(&r[2])) else {
             continue;
@@ -491,7 +493,7 @@ fn read_schema_now(
         rows(
             session,
             "SELECT table_name, name FROM nc_catalog.constraints \
-         WHERE kind IN ('primary key', 'unique') ORDER BY table_id, name",
+         WHERE schema_name = 'public' AND kind IN ('primary key', 'unique') ORDER BY table_id, name",
         )?
     } else {
         Vec::new()

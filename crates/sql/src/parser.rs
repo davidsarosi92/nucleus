@@ -7,6 +7,7 @@
 use crate::ast::*;
 use crate::error::{Error, Result};
 use crate::lexer::{Token, tokenize};
+use crate::schemas::{Mention, Names, beside, plain, qualified};
 use crate::types::{DataType, Value};
 
 /// Parses a string of `;`-separated statements.
@@ -42,6 +43,62 @@ pub fn parse_with_text(sql: &str) -> Result<Vec<(Statement, String)>> {
     }
 }
 
+/// Where the statements of `sql` name something without a schema, in
+/// order ([`crate::schemas::resolve`]).
+pub fn mentions(sql: &str) -> Result<Vec<Mention>> {
+    let mut p = Parser::new(sql)?;
+    p.noted = Some(Vec::new());
+    loop {
+        while p.eat_op(";") {}
+        if p.at_end() {
+            break;
+        }
+        p.top_statement()?;
+        if !p.at_end() && !p.eat_op(";") {
+            return Err(p.error("expected ; or end of input"));
+        }
+    }
+    let ends: Vec<usize> = crate::lexer::tokenize_spans(sql)?
+        .into_iter()
+        .map(|(_, r)| r.end)
+        .collect();
+    // (A form tried twice noted its names twice: the last reading holds.)
+    let mut by_place = std::collections::BTreeMap::new();
+    for (token, names) in p.noted.take().unwrap_or_default() {
+        let closes = names == Names::Close;
+        by_place.insert((token, closes), names);
+    }
+    Ok(by_place
+        .into_iter()
+        .map(|((token, _), names)| {
+            let (start, end) = (p.toks[token].1, ends[token]);
+            match names {
+                Names::Open | Names::OpenExact => Mention {
+                    start,
+                    end: start,
+                    names,
+                },
+                Names::Close => Mention {
+                    start: end,
+                    end,
+                    names,
+                },
+                _ => Mention { start, end, names },
+            }
+        })
+        .collect())
+}
+
+/// The name an identifier's text writes (`Orders`, `"Orders"`).
+pub fn identifier(text: &str) -> Result<String> {
+    Parser::new(text)?.ident()
+}
+
+/// The text a string literal's SQL writes.
+pub fn string_value(sql: &str) -> Result<String> {
+    Parser::new(sql)?.string()
+}
+
 /// Parses one statement (a trailing `;` is allowed).
 pub fn parse_one(sql: &str) -> Result<Statement> {
     let mut all = parse(sql)?;
@@ -55,6 +112,7 @@ pub fn parse_one(sql: &str) -> Result<Statement> {
 /// Parses an expression (for stored `DEFAULT` and `CHECK` text).
 pub fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser::new(sql)?;
+    p.stored = true;
     let e = p.expr()?;
     if !p.at_end() {
         return Err(p.error("unexpected input after the expression"));
@@ -200,6 +258,14 @@ struct Parser<'a> {
     /// seconds).  An expression at a position fails or not whatever the
     /// frames around it (deeper ones only fail sooner).
     failed: Vec<(usize, Error)>,
+    /// The tokens naming something without a schema ([`mentions`]), while
+    /// they are asked for.
+    noted: Option<Vec<(usize, Names)>>,
+    /// The `WITH` queries in scope: their names are no tables'.
+    with: Vec<String>,
+    /// An expression kept with its table: `schema.table.column` means the
+    /// table's own column, whatever schema the table is in by now.
+    stored: bool,
 }
 
 /// What a frame saves of the one around it.
@@ -284,6 +350,9 @@ impl<'a> Parser<'a> {
             queries: 0,
             into: None,
             failed: Vec::new(),
+            noted: None,
+            with: Vec::new(),
+            stored: false,
         })
     }
 
@@ -562,11 +631,16 @@ impl<'a> Parser<'a> {
         let items = self.privilege_items()?;
         self.expect_kw("on")?;
         let target = if self.eat_kw("all") {
-            self.expect_kw("tables")?;
+            let kind = if self.eat_kw("sequences") {
+                Kind::Sequence
+            } else {
+                self.expect_kw("tables")?;
+                Kind::Table
+            };
             self.expect_kw("in")?;
             self.expect_kw("schema")?;
             Target {
-                kind: Kind::Table,
+                kind,
                 objects: Vec::new(),
                 all_in_schema: Some(self.ident()?),
             }
@@ -613,7 +687,8 @@ impl<'a> Parser<'a> {
             let mut objects = Vec::new();
             loop {
                 objects.push(match kind {
-                    Kind::Table => self.relation()?,
+                    Kind::Table | Kind::Sequence => self.relation()?,
+                    Kind::Type => self.relation_as(Names::Type)?,
                     _ => self.ident()?,
                 });
                 // A function's argument types: optional (by name).
@@ -884,23 +959,117 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A table to write or define: `name` or `public.name`.
+    /// Notes token `at` as a name without a schema.
+    fn note(&mut self, at: usize, names: Names) {
+        if let Some(n) = &mut self.noted {
+            n.push((at, names));
+        }
+    }
+
+    /// Notes what `function`'s first argument, the tokens from `at` to
+    /// here, names, where it takes a relation by text.
+    fn note_text_name(&mut self, function: &str, at: usize) {
+        let (literal, open) = if crate::schemas::NAMED_BY_TEXT.contains(&function) {
+            (Names::Text, Names::Open)
+        } else if crate::schemas::NAMED_EXACTLY.contains(&function) {
+            (Names::Exact, Names::OpenExact)
+        } else {
+            return;
+        };
+        if self.pos == at + 1 && matches!(self.toks[at].0, Token::Str(_)) {
+            self.note(at, literal);
+        } else {
+            self.note(at, open);
+            self.note(self.pos - 1, Names::Close);
+        }
+    }
+
+    /// A table to write or alter: `name` or `schema.name`, as the engine
+    /// names it ([`crate::schemas`]).
     fn relation(&mut self) -> Result<String> {
+        self.relation_as(Names::Relation)
+    }
+
+    /// The name of what a statement makes: `name` or `schema.name`.
+    fn new_relation(&mut self) -> Result<String> {
+        self.relation_as(Names::New)
+    }
+
+    fn relation_as(&mut self, names: Names) -> Result<String> {
+        let at = self.pos;
         let first = self.ident()?;
         if !self.eat_op(".") {
+            self.note(at, names);
             return Ok(first);
         }
         let name = self.ident()?;
         match first.as_str() {
-            "public" => Ok(name),
             "pg_catalog" | "information_schema" | "nc_catalog" => {
                 Err(Error::insufficient_privilege(format!(
                     "permission denied: \"{first}.{name}\" is a system catalog"
                 )))
             }
-            _ => Err(Error::invalid_schema(format!(
-                "schema \"{first}\" does not exist"
-            ))),
+            _ => Ok(qualified(&first, &name)),
+        }
+    }
+
+    /// The table a column's `schema.table` names, for
+    /// [`crate::schemas::column_of`].
+    fn table_of(&self, schema: &str, table: String) -> String {
+        if self.stored {
+            table
+        } else {
+            format!("{schema}{}{table}", crate::schemas::SEPARATOR)
+        }
+    }
+
+    /// `table.column` or `schema.table.column`.
+    fn relation_column(&mut self) -> Result<(String, String)> {
+        let at = self.pos;
+        let mut parts = vec![self.ident()?];
+        while self.eat_op(".") {
+            parts.push(self.ident()?);
+        }
+        match parts.as_slice() {
+            [t, c] => {
+                self.note(at, Names::Relation);
+                Ok((t.clone(), c.clone()))
+            }
+            [s, t, c] => Ok((qualified(s, t), c.clone())),
+            _ => Err(self.error("expected table.column")),
+        }
+    }
+
+    /// A name that goes in the schema of a table named later: as written,
+    /// with its own schema if it has one.
+    fn own_name(&mut self) -> Result<String> {
+        let first = self.ident()?;
+        if self.eat_op(".") {
+            let name = self.ident()?;
+            return Ok(qualified(&first, &name));
+        }
+        Ok(first)
+    }
+
+    /// The names of `table`'s indexes, keys and sequences among its
+    /// columns and constraints, in its schema.
+    fn beside_table(table: &str, columns: &mut [ColumnSpec], constraints: &mut [TableConstraint]) {
+        let fix = |n: &mut Option<String>| {
+            if let Some(n) = n {
+                *n = beside(table, n);
+            }
+        };
+        for c in columns {
+            fix(&mut c.primary_key_name);
+            fix(&mut c.unique_name);
+            if let Some(Auto::Identity { name, .. }) = &mut c.auto {
+                fix(name);
+            }
+        }
+        for c in constraints {
+            if let TableConstraint::PrimaryKey(n, _) | TableConstraint::Unique(n, _) = c {
+                fix(n);
+            }
         }
     }
 
@@ -1416,6 +1585,12 @@ impl<'a> Parser<'a> {
                     name.push('.');
                     name.push_str(&self.ident()?);
                 }
+                if name == crate::schemas::SEARCH_PATH {
+                    return Ok(Statement::SetPath {
+                        path: None,
+                        local: false,
+                    });
+                }
                 Ok(Statement::Reset(Some(name)))
             }
             "show" => {
@@ -1432,25 +1607,7 @@ impl<'a> Parser<'a> {
                 let (table, column) = if self.eat_kw("table") {
                     (self.relation()?, None)
                 } else if self.eat_kw("column") {
-                    // t.c or public.t.c
-                    let mut parts = vec![self.ident()?];
-                    while self.eat_op(".") {
-                        parts.push(self.ident()?);
-                    }
-                    let column = parts.pop().filter(|_| !parts.is_empty());
-                    let Some(column) = column else {
-                        return Err(self.error("expected table.column"));
-                    };
-                    let table = match parts.as_slice() {
-                        [t] => t.clone(),
-                        [s, t] if s == "public" => t.clone(),
-                        [s, _] => {
-                            return Err(Error::invalid_schema(format!(
-                                "schema \"{s}\" does not exist"
-                            )));
-                        }
-                        _ => return Err(self.error("expected table.column")),
-                    };
+                    let (table, column) = self.relation_column()?;
                     (table, Some(column))
                 } else {
                     return Err(Error::feature("COMMENT ON supports TABLE and COLUMN"));
@@ -1659,7 +1816,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::SetCharacteristics(mode));
         }
-        let _ = self.eat_kw("session") || self.eat_kw("local");
+        let local = !self.eat_kw("session") && self.eat_kw("local");
         if self.eat_kw("role") {
             let _ = self.eat_op("=") || self.eat_kw("to");
             let role = match self.next() {
@@ -1716,6 +1873,9 @@ impl<'a> Parser<'a> {
         if !self.eat_op("=") {
             self.expect_kw("to")?;
         }
+        if name == crate::schemas::SEARCH_PATH {
+            return self.set_search_path(local);
+        }
         let mut words = Vec::new();
         while !self.at_end() && !self.peek_op(";") {
             words.push(match self.next() {
@@ -1728,6 +1888,30 @@ impl<'a> Parser<'a> {
         Ok(Statement::Set {
             name,
             value: words.join(" "),
+        })
+    }
+
+    /// After `SET search_path =`: names, each an identifier or a string
+    /// that is one name (as PostgreSQL's), or `DEFAULT`.
+    fn set_search_path(&mut self, local: bool) -> Result<Statement> {
+        if self.eat_kw("default") {
+            return Ok(Statement::SetPath { path: None, local });
+        }
+        let mut names = Vec::new();
+        loop {
+            names.push(match self.next() {
+                Some(Token::Word(w) | Token::Quoted(w) | Token::Str(w)) => w,
+                _ => return Err(self.error("expected a schema")),
+            });
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        // (`SET search_path = ''`: nothing is searched.)
+        names.retain(|n| !n.is_empty());
+        Ok(Statement::SetPath {
+            path: Some(crate::schemas::path_text(&names)),
+            local,
         })
     }
 
@@ -1851,7 +2035,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kws(&["materialized", "view"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             let columns = if self.peek_op("(") {
                 self.ident_list()?
             } else {
@@ -1877,6 +2061,9 @@ impl<'a> Parser<'a> {
                 with_data,
             });
         }
+        if self.eat_kw("schema") {
+            return self.create_schema();
+        }
         let unique = self.eat_kw("unique");
         if self.eat_kw("index") {
             let concurrently = self.eat_kw("concurrently");
@@ -1884,7 +2071,7 @@ impl<'a> Parser<'a> {
             let name = if self.peek_kw("on") {
                 None
             } else {
-                Some(self.ident()?)
+                Some(self.own_name()?)
             };
             self.expect_kw("on")?;
             let table = self.relation()?;
@@ -1968,7 +2155,7 @@ impl<'a> Parser<'a> {
                 None
             };
             return Ok(Statement::CreateIndex {
-                name,
+                name: name.map(|n| beside(&table, &n)),
                 table,
                 columns,
                 exprs,
@@ -1992,7 +2179,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("statistics") {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.ident()?;
+            let name = self.own_name()?;
             // The kinds (ndistinct, dependencies, mcv): ANALYZE gathers
             // what it gathers for every group.
             if self.peek_op("(") {
@@ -2010,7 +2197,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("from")?;
             let table = self.relation()?;
             return Ok(Statement::CreateStatistics {
-                name,
+                name: beside(&table, &name),
                 table,
                 columns,
                 if_not_exists,
@@ -2052,7 +2239,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kws(&["foreign", "table"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             let mut columns = Vec::new();
             if self.eat_op("(") && !self.eat_op(")") {
                 loop {
@@ -2108,7 +2295,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("sequence") {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             let options = self.sequence_options(false)?;
             return Ok(Statement::CreateSequence {
                 name,
@@ -2189,7 +2376,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("type") {
-            let name = self.ident()?;
+            let name = self.new_relation()?;
             self.expect_kw("as")?;
             self.expect_kw("enum")?;
             self.expect_op("(")?;
@@ -2207,7 +2394,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("changefeed") {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             self.expect_kw("on")?;
             let table = self.relation()?;
             let options = self.table_options()?;
@@ -2224,7 +2411,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("stream")?;
             }
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             let mut columns = Vec::new();
             let mut constraints = Vec::new();
             if self.eat_op("(") {
@@ -2246,6 +2433,7 @@ impl<'a> Parser<'a> {
                 self.expect_op(")")?;
             }
             let options = self.table_options()?;
+            Self::beside_table(&name, &mut columns, &mut constraints);
             if queue {
                 return Ok(Statement::CreateQueue {
                     name,
@@ -2265,7 +2453,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("collection") {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             let options = self.table_options()?;
             return Ok(Statement::CreateCollection {
                 name,
@@ -2275,7 +2463,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kws(&["memory", "store"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let name = self.relation()?;
+            let name = self.new_relation()?;
             self.expect_kw("using")?;
             let model = self.ident()?;
             let options = self.table_options()?;
@@ -2288,7 +2476,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw("table")?;
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-        let name = self.relation()?;
+        let name = self.new_relation()?;
         if self.eat_kws(&["chunks", "of"]) {
             let source = self.relation()?;
             self.expect_op("(")?;
@@ -2412,6 +2600,7 @@ impl<'a> Parser<'a> {
             None
         };
         let options = self.table_options()?;
+        Self::beside_table(&name, &mut columns, &mut constraints);
         Ok(Statement::CreateTable {
             name,
             columns,
@@ -2625,7 +2814,7 @@ impl<'a> Parser<'a> {
     /// After `REFERENCES`: `table [(columns)] [MATCH SIMPLE] [ON DELETE a]
     /// [ON UPDATE a] [NOT DEFERRABLE] [INITIALLY IMMEDIATE]`.
     fn references(&mut self) -> Result<References> {
-        let table = self.relation()?;
+        let table = self.relation_as(Names::Referenced)?;
         let columns = if self.peek_op("(") {
             self.ident_list()?
         } else {
@@ -2685,7 +2874,7 @@ impl<'a> Parser<'a> {
     fn data_type(&mut self) -> Result<(SqlType, TypeMod)> {
         // `schema.` before a type name (the binder checks the schema).
         let mut schema = None;
-        if let Some(Token::Word(w)) = self.peek()
+        if let Some(Token::Word(w) | Token::Quoted(w)) = self.peek()
             && self.peek_at(1) == Some(&Token::Op("."))
         {
             schema = Some(w.clone());
@@ -2710,6 +2899,9 @@ impl<'a> Parser<'a> {
         {
             // Not a built-in name: one the registry may know.
             let name = w.clone();
+            if schema.is_none() {
+                self.note(self.pos, Names::Type);
+            }
             self.pos += 1;
             // One modifier (`vector(3)`), which the type checks.
             let mut typmod = TypeMod::default();
@@ -2952,8 +3144,60 @@ impl<'a> Parser<'a> {
         Err(self.error("expected VALUE or FROM ENV"))
     }
 
+    /// After `CREATE SCHEMA`: `[IF NOT EXISTS] [name] [AUTHORIZATION
+    /// role]`, the role's name the schema's when none is given.
+    fn create_schema(&mut self) -> Result<Statement> {
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = if self.peek_kw("authorization") {
+            None
+        } else {
+            Some(self.ident()?)
+        };
+        let owner = if self.eat_kw("authorization") {
+            Some(match self.ident()? {
+                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
+                    crate::access::current().user.clone()
+                }
+                r => r,
+            })
+        } else {
+            None
+        };
+        if ["create", "grant"].iter().any(|k| self.peek_kw(k)) {
+            return Err(Error::feature(
+                "CREATE SCHEMA with the objects in it is not supported: write them as statements of their own",
+            ));
+        }
+        let name = match (name, &owner) {
+            (Some(n), _) => n,
+            (None, Some(o)) => o.clone(),
+            (None, None) => return Err(self.error("expected a name")),
+        };
+        Ok(Statement::CreateSchema {
+            name,
+            owner,
+            if_not_exists,
+        })
+    }
+
     fn drop(&mut self) -> Result<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("schema") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.ident()?];
+            while self.eat_op(",") {
+                names.push(self.ident()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropSchema {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_kw("server") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let mut names = vec![self.ident()?];
@@ -3059,7 +3303,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("index") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             return Ok(Statement::DropIndex {
-                name: self.ident()?,
+                name: self.relation_as(Names::Index)?,
                 if_exists,
             });
         }
@@ -3073,7 +3317,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("statistics") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             return Ok(Statement::DropStatistics {
-                name: self.ident()?,
+                name: self.relation_as(Names::Statistics)?,
                 if_exists,
             });
         }
@@ -3134,7 +3378,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("type") {
             let if_exists = self.eat_kws(&["if", "exists"]);
-            let name = self.ident()?;
+            let name = self.relation_as(Names::Type)?;
             if self.eat_kw("cascade") {
                 return Err(Error::feature("DROP TYPE … CASCADE is not supported"));
             }
@@ -3161,7 +3405,12 @@ impl<'a> Parser<'a> {
     /// `ALTER TYPE name ADD | ALTER ORDERING o BY mapping`, `… DROP
     /// ORDERING [IF EXISTS] o [CASCADE | RESTRICT]`.
     fn alter_type(&mut self) -> Result<Statement> {
-        let type_name = self.ident()?;
+        let type_name = self.relation_as(Names::Type)?;
+        if self.eat_kws(&["set", "schema"]) {
+            return Err(Error::feature(
+                "ALTER TYPE … SET SCHEMA is not supported: a type stays in its schema",
+            ));
+        }
         let verb = self.ident()?;
         // An enum's labels.
         if verb == "add" && self.eat_kw("value") {
@@ -3343,9 +3592,7 @@ impl<'a> Parser<'a> {
                 if self.eat_kw("none") {
                     O::OwnedBy(None)
                 } else {
-                    let table = self.ident()?;
-                    self.expect_op(".")?;
-                    O::OwnedBy(Some((table, self.ident()?)))
+                    O::OwnedBy(Some(self.relation_column()?))
                 }
             } else {
                 break;
@@ -3369,7 +3616,7 @@ impl<'a> Parser<'a> {
         if self.eat_op("(") {
             loop {
                 if self.eat_kws(&["sequence", "name"]) {
-                    name = Some(self.ident()?);
+                    name = Some(self.own_name()?);
                     continue;
                 }
                 let more = self.sequence_options(false)?;
@@ -3459,6 +3706,24 @@ impl<'a> Parser<'a> {
 
     fn alter(&mut self) -> Result<Statement> {
         self.expect_kw("alter")?;
+        if self.eat_kw("schema") {
+            let name = self.ident()?;
+            if self.eat_kws(&["rename", "to"]) {
+                return Ok(Statement::RenameSchema {
+                    name,
+                    to: self.ident()?,
+                });
+            }
+            self.expect_kw("owner")?;
+            self.expect_kw("to")?;
+            let owner = match self.ident()? {
+                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
+                    crate::access::current().user.clone()
+                }
+                r => r,
+            };
+            return Ok(Statement::SchemaOwner { name, owner });
+        }
         if self.eat_kw("server") {
             let name = self.ident()?;
             if self.eat_kw("version") {
@@ -3485,7 +3750,9 @@ impl<'a> Parser<'a> {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let name = self.relation()?;
             let action = if self.eat_kws(&["rename", "to"]) {
-                crate::sequences::AlterSequence::Rename(self.ident()?)
+                crate::sequences::AlterSequence::Rename(beside(&name, &self.ident()?))
+            } else if self.eat_kws(&["set", "schema"]) {
+                crate::sequences::AlterSequence::Rename(qualified(&self.ident()?, plain(&name)))
             } else {
                 let options = self.sequence_options(true)?;
                 if options.is_empty() {
@@ -3546,7 +3813,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("collection") {
             let name = self.relation()?;
             let action = if self.eat_kws(&["rename", "to"]) {
-                AlterCollection::Rename(self.ident()?)
+                AlterCollection::Rename(beside(&name, &self.ident()?))
             } else if self.eat_kw("reset") {
                 self.expect_op("(")?;
                 let key = self.ident()?;
@@ -3616,14 +3883,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if self.eat_kws(&["in", "schema"]) {
-                let s = self.ident()?;
-                if s != "public" {
-                    return Err(Error::invalid_schema(format!(
-                        "schema \"{s}\" does not exist"
-                    )));
-                }
-            }
+            let schemas = if self.eat_kws(&["in", "schema"]) {
+                self.name_list()?
+            } else {
+                Vec::new()
+            };
             let revoke = self.eat_kw("revoke");
             if !revoke {
                 self.expect_kw("grant")?;
@@ -3646,6 +3910,7 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::AlterDefaultPrivileges {
                 for_role,
+                schemas,
                 privileges,
                 grantees,
                 grant_option,
@@ -3667,12 +3932,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("index") {
             let if_exists = self.eat_kws(&["if", "exists"]);
-            let name = self.relation()?;
+            let name = self.relation_as(Names::Index)?;
             self.expect_kw("rename")?;
             self.expect_kw("to")?;
+            let to = beside(&name, &self.ident()?);
             return Ok(Statement::RenameIndex {
                 name,
-                to: self.ident()?,
+                to,
                 if_exists,
             });
         }
@@ -3680,7 +3946,7 @@ impl<'a> Parser<'a> {
         let table = self.relation()?;
         if self.eat_kw("rename") {
             let change = if self.eat_kw("to") {
-                TableChange::Rename(self.ident()?)
+                TableChange::Rename(beside(&table, &self.ident()?))
             } else if self.eat_kw("constraint") {
                 let from = self.ident()?;
                 self.expect_kw("to")?;
@@ -3698,6 +3964,12 @@ impl<'a> Parser<'a> {
                 }
             };
             return Ok(Statement::AlterTable { table, change });
+        }
+        if self.eat_kws(&["set", "schema"]) {
+            return Ok(Statement::AlterTable {
+                table,
+                change: TableChange::SetSchema(self.ident()?),
+            });
         }
         let unsplit = self.eat_kw("unsplit");
         if unsplit || self.eat_kw("split") {
@@ -3909,7 +4181,10 @@ impl<'a> Parser<'a> {
                     },
                 });
             }
-            if let Some(change) = self.identity_change()? {
+            if let Some(mut change) = self.identity_change()? {
+                if let IdentityChange::Add(Auto::Identity { name: Some(n), .. }) = &mut change {
+                    *n = beside(&table, n);
+                }
                 return Ok(Statement::AlterTable {
                     table,
                     change: TableChange::Identity { column, change },
@@ -3964,16 +4239,17 @@ impl<'a> Parser<'a> {
             .iter()
             .any(|k| self.peek_kw(k))
         {
-            return Ok(Statement::AddConstraint {
-                table,
-                constraint: self.table_constraint()?,
-            });
+            let mut constraint = self.table_constraint()?;
+            Self::beside_table(&table, &mut [], std::slice::from_mut(&mut constraint));
+            return Ok(Statement::AddConstraint { table, constraint });
         }
         self.eat_kw("column");
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let mut column = self.column_spec()?;
+        Self::beside_table(&table, std::slice::from_mut(&mut column), &mut []);
         Ok(Statement::AddColumn {
             table,
-            column: self.column_spec()?,
+            column,
             if_not_exists,
         })
     }
@@ -4617,6 +4893,10 @@ impl<'a> Parser<'a> {
         let mut ctes = Vec::new();
         loop {
             let name = self.ident()?;
+            // (A recursive one reads itself; any, those before it.)
+            if recursive {
+                self.with.push(name.clone());
+            }
             let columns = self.column_aliases()?;
             let key = if self.eat_kws(&["using", "key"]) {
                 Some(self.cte_key()?)
@@ -4661,6 +4941,12 @@ impl<'a> Parser<'a> {
                     cycle,
                     key,
                 }));
+            }
+            if !recursive && let Some(c) = ctes.last() {
+                self.with.push(match c {
+                    StatementCte::Query(c) => c.name.clone(),
+                    StatementCte::Modifying { name, .. } => name.clone(),
+                });
             }
             if !self.eat_op(",") {
                 return Ok((recursive, ctes));
@@ -4759,6 +5045,7 @@ impl<'a> Parser<'a> {
     /// [`Statement::WithStatement`].
     fn with_statement(&mut self) -> Result<Statement> {
         let start = self.pos;
+        let with = self.with.len();
         self.expect_kw("with")?;
         // Its queries are inside the statement's (`SELECT … INTO` is not
         // theirs).
@@ -4787,6 +5074,7 @@ impl<'a> Parser<'a> {
         if !modifying && !dml {
             // A query: parsed again, as one.
             self.pos = start;
+            self.with.truncate(with);
             return self.query_statement();
         }
         let body = if dml {
@@ -4799,6 +5087,7 @@ impl<'a> Parser<'a> {
                 }
             }
         };
+        self.with.truncate(with);
         Ok(Statement::WithStatement {
             recursive,
             ctes,
@@ -4854,7 +5143,9 @@ impl<'a> Parser<'a> {
     fn query(&mut self) -> Result<Query> {
         let frame = self.enter(QUERY_WEIGHT)?;
         self.queries += 1;
+        let with = self.with.len();
         let r = self.query_body();
+        self.with.truncate(with);
         self.queries -= 1;
         self.leave(frame, r)
     }
@@ -4902,7 +5193,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("of") {
                 loop {
-                    self.relation()?;
+                    self.ident()?;
                     if !self.eat_op(",") {
                         break;
                     }
@@ -4937,7 +5228,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.eat_kw("table");
-        self.into = Some(self.relation()?);
+        self.into = Some(self.new_relation()?);
         Ok(())
     }
 
@@ -5134,8 +5425,11 @@ impl<'a> Parser<'a> {
     /// name, then options `name => value`.
     fn graph_call(&mut self, function: String) -> Result<TableRef> {
         let graph = match self.peek() {
-            Some(Token::Str(_)) => self.string()?,
-            _ => self.ident()?,
+            Some(Token::Str(_)) => {
+                self.note(self.pos, Names::Exact);
+                crate::schemas::of_exact(&self.string()?)?
+            }
+            _ => self.relation()?,
         };
         let mut args = Vec::new();
         while self.eat_op(",") {
@@ -5251,6 +5545,18 @@ impl<'a> Parser<'a> {
                 let t = self.ident()?;
                 self.pos += 2;
                 items.push(SelectItem::QualifiedWildcard(t));
+            } else if matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
+                && matches!(self.peek_at(1), Some(Token::Op(".")))
+                && matches!(self.peek_at(2), Some(Token::Word(_) | Token::Quoted(_)))
+                && matches!(self.peek_at(3), Some(Token::Op(".")))
+                && matches!(self.peek_at(4), Some(Token::Op("*")))
+            {
+                // schema.table.*, the table as `schema.table.column` names it.
+                let schema = self.ident()?;
+                self.pos += 1;
+                let t = self.ident()?;
+                self.pos += 2;
+                items.push(SelectItem::QualifiedWildcard(self.table_of(&schema, t)));
             } else {
                 let expr = self.expr()?;
                 let alias = self.alias()?;
@@ -5389,6 +5695,7 @@ impl<'a> Parser<'a> {
             });
         }
         let mut schema = None;
+        let at = self.pos;
         let mut name = self.ident()?;
         if self.eat_op(".") {
             schema = Some(name);
@@ -5429,7 +5736,11 @@ impl<'a> Parser<'a> {
                     } else if !named.is_empty() {
                         return Err(self.error("a positional argument cannot follow a named one"));
                     } else {
+                        let at = self.pos;
                         args.push(self.expr()?);
+                        if args.len() == 1 {
+                            self.note_text_name(&name, at);
+                        }
                     }
                     if !self.eat_op(",") {
                         break;
@@ -5452,6 +5763,9 @@ impl<'a> Parser<'a> {
                 columns,
                 named,
             });
+        }
+        if schema.is_none() && !self.with.contains(&name) {
+            self.note(at, Names::Relation);
         }
         // `t AS OF …` / `t FOR SYSTEM_TIME AS OF …` before an alias.
         let as_of = if self.peek_kw("as")
@@ -5508,7 +5822,7 @@ impl<'a> Parser<'a> {
     /// After `CREATE PROPERTY GRAPH`: `name VERTEX TABLES (…) [EDGE
     /// TABLES (…)]` (`NODE` and `RELATIONSHIP` too, as the standard has).
     fn create_graph(&mut self) -> Result<Statement> {
-        let name = self.relation()?;
+        let name = self.new_relation()?;
         let mut vertices = Vec::new();
         let mut edges = Vec::new();
         if self.eat_kws(&["vertex", "tables"]) || self.eat_kws(&["node", "tables"]) {
@@ -6209,6 +6523,7 @@ impl<'a> Parser<'a> {
                 }
                 "current_date" | "current_timestamp" | "localtimestamp" | "localtime"
                 | "current_user" | "session_user" | "current_catalog" | "current_role" | "user"
+                | "current_schema"
                     if !self.peek_op("(") =>
                 {
                     Expr::Function {
@@ -6499,7 +6814,9 @@ impl<'a> Parser<'a> {
                 star = true;
             } else if !self.peek_op(")") {
                 distinct = self.eat_kw("distinct");
+                let at = self.pos;
                 args.push(self.expr()?);
+                self.note_text_name(&first, at);
                 while self.eat_op(",") {
                     args.push(self.expr()?);
                 }
@@ -6582,7 +6899,7 @@ impl<'a> Parser<'a> {
             if self.eat_op(".") {
                 let column = self.ident()?;
                 return Ok(Expr::Column {
-                    table: Some(name),
+                    table: Some(self.table_of(&first, name)),
                     name: column,
                 });
             }

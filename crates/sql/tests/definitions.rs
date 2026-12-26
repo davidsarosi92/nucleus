@@ -188,6 +188,32 @@ fn a_schema_of_every_kind_replays() {
     );
 }
 
+/// The same schema made in a schema of its own, by `search_path`: its
+/// definitions name it, and replay by the usual path.
+#[test]
+fn a_schema_of_every_kind_replays_in_a_named_schema() {
+    let mut s = Session::new(db());
+    run(&mut s, "CREATE SCHEMA \"My app\"");
+    run(&mut s, "SET search_path TO \"My app\"");
+    for stmt in SCHEMA.split(";\n").filter(|x| !x.trim().is_empty()) {
+        run(&mut s, stmt);
+    }
+    let defs = definitions(&mut s);
+    if std::env::var_os("SHOW").is_some() {
+        for d in &defs {
+            println!("{};", d[3]);
+        }
+    }
+    assert_eq!(defs[0][3], "CREATE SCHEMA \"My app\"");
+    assert_replays(&defs);
+    let mut plain = Session::new(db());
+    for stmt in SCHEMA.split(";\n").filter(|x| !x.trim().is_empty()) {
+        run(&mut plain, stmt);
+    }
+    // One more than in `public`: the schema.
+    assert_eq!(defs.len(), definitions(&mut plain).len() + 1);
+}
+
 /// The schema each of the test kit's scripts leaves, replayed.
 #[test]
 fn the_scripts_schemas_replay() {

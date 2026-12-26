@@ -114,6 +114,17 @@ pub mod foreign {
     };
 }
 
+/// Schemas as modules see them ([`crate::schemas`]): those made, the parts
+/// of a relation's name as the catalog gives it (`Table::name`), and what
+/// a `search_path` finds.
+pub mod schemas {
+    pub use crate::definitions::ident;
+    pub use crate::schemas::{
+        PROBE, PUBLIC, SEARCH_PATH, Schema, all, current_path, effective, of_text, parts_of, plain,
+        qualified, schema_of, shown,
+    };
+}
+
 /// The sequences as modules see them, read-only ([`crate::sequences`]):
 /// their definitions and the values last handed out.
 pub mod sequences {

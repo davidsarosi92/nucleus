@@ -22,7 +22,7 @@ use nucleus_kv::{KvTxn, TxnOptions};
 
 use super::{
     TRIES, delete, document, elements, int, j_array, j_int, j_null, j_object, j_str, local_clock,
-    member, seen, shape_query, text, tick, upsert, values,
+    member, seen, shape_query, table_members, table_name, text, tick, upsert, values,
 };
 use crate::catalog::Table;
 use crate::definitions::ident;
@@ -315,6 +315,7 @@ fn mark(txn: &mut dyn KvTxn, name: &str, synced: bool) -> Result<()> {
 /// `SYNC SHAPE name AS query`.
 pub(crate) fn shape(cx: &Context<'_>, name: &str, query: &str) -> Result<Output> {
     let (_, table) = shape_query(query)?;
+    super::of_a_table(cx, &table)?;
     in_txn(cx, |txn| {
         let all = shapes(&*txn)?;
         if let Some(o) = all.iter().find(|o| o.table == table && o.name != name) {
@@ -417,15 +418,16 @@ pub(crate) fn request(cx: &Context<'_>, wait_ms: u64) -> Result<Output> {
     let mut ws = Vec::with_capacity(writes.len());
     for e in &writes {
         let opt = |b: &Option<Vec<u8>>| b.clone().unwrap_or_else(j_null);
-        ws.push(j_object(vec![
+        let mut pairs = table_members(&e.table);
+        pairs.extend([
             ("seq", j_int(e.seq as i64)),
-            ("table", j_str(&e.table)),
             ("op", j_str(&e.op)),
             ("key", e.key.clone()),
             ("after", opt(&e.after)),
             ("before", opt(&e.before)),
             ("clock", j_int(e.clock)),
-        ])?);
+        ]);
+        ws.push(j_object(pairs)?);
     }
     let wait = if writes.is_empty() { wait_ms } else { 0 };
     let doc = j_object(vec![
@@ -462,7 +464,7 @@ fn key_row(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Row> {
 /// server's columns, when they differ and nothing of it is pending) and
 /// marked as a shape's.
 fn table_for(cx: &Context<'_>, txn: &mut dyn KvTxn, answer: &[u8], pending: bool) -> Result<Table> {
-    let name = text(answer, "table")?
+    let name = table_name(answer)?
         .ok_or_else(|| Error::invalid_parameter("SYNC APPLY: a shape names its \"table\""))?;
     let mut cols = Vec::new();
     for c in elements(member(answer, "columns")?)? {
@@ -497,6 +499,10 @@ fn table_for(cx: &Context<'_>, txn: &mut dyn KvTxn, answer: &[u8], pending: bool
         found => {
             if found.is_some() {
                 run_sql(cx, txn, &format!("DROP TABLE {}", ident(&name)), &[])?;
+            }
+            let schema = crate::schemas::schema_of(&name);
+            if !crate::schemas::exists(&*txn, schema)? {
+                crate::schemas::create(txn, cx.reg, schema, None, true)?;
             }
             let mut defs: Vec<String> = cols
                 .iter()
@@ -578,7 +584,7 @@ fn apply_in(
                 ),
                 &[
                     Value::Int(seq as i64),
-                    Value::Text(e.table.clone()),
+                    Value::Text(crate::schemas::shown(&e.table)),
                     Value::Text(e.op.clone()),
                     crate::json::value(e.key.clone()),
                     json(&e.after),
@@ -608,14 +614,14 @@ fn apply_in(
         let Some(mut k) = kept.iter().find(|k| k.name == name).cloned() else {
             continue;
         };
-        let table_name = text(sa, "table")?.unwrap_or_default();
-        let waiting = outbox.iter().any(|e| e.table == table_name);
+        let table = table_name(sa)?.unwrap_or_default();
+        let waiting = outbox.iter().any(|e| e.table == table);
         let t = table_for(cx, txn, sa, waiting)?;
         // A row an answered write's result sets is set below, from the
         // same snapshot: its change is not applied twice.
         let mut resulted = HashSet::new();
         for r in &results {
-            if text(r, "table")?.as_deref() == Some(table_name.as_str())
+            if table_name(r)?.as_deref() == Some(table.as_str())
                 && let Some(key) = member(r, "key")?
             {
                 resulted.insert(key_row(&*txn, &t, key)?);
@@ -676,7 +682,7 @@ fn apply_in(
     }
     // Each answered write's row, as the server holds it.
     for r in &results {
-        let table = text(r, "table")?.unwrap_or_default();
+        let table = table_name(r)?.unwrap_or_default();
         let t = match tables.iter().find(|t| t.name == table) {
             Some(t) => t.clone(),
             None => match crate::catalog::get_table(&*txn, &table)? {

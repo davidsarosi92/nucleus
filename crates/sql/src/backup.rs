@@ -2359,7 +2359,7 @@ fn rebuild(
             std::iter::once(t.name.as_str()).chain(t.partition_of.as_ref().map(|(p, _)| p.as_str()))
         })
         .collect();
-    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let quoted = |s: &str| crate::definitions::ident(s);
     for t in tables.iter().filter(|t| t.partition_of.is_none()) {
         for fk in &t.foreign_keys {
             if follows(fk) || !lost_names.contains(fk.table.as_str()) {

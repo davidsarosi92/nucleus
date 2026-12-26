@@ -117,6 +117,23 @@ pub(crate) fn text(b: &[u8], key: &str) -> Result<Option<String>> {
     }
 }
 
+/// The table a shape, a write or a result is of: `"table"`, in `"schema"`
+/// (`public` without one, as every table was before there were others).
+pub(crate) fn table_name(b: &[u8]) -> Result<Option<String>> {
+    let schema = text(b, "schema")?;
+    Ok(text(b, "table")?.map(|t| crate::schemas::with_schema(schema.as_deref(), &t)))
+}
+
+/// Table `name`'s members in the exchange, as [`table_name`] reads them.
+pub(crate) fn table_members(name: &str) -> Vec<(&'static str, Vec<u8>)> {
+    let (schema, table) = crate::schemas::split(name);
+    let mut out = vec![("table", j_str(table))];
+    if schema != crate::schemas::PUBLIC {
+        out.push(("schema", j_str(schema)));
+    }
+    out
+}
+
 /// A member that is a whole number.
 pub(crate) fn int(b: &[u8], key: &str) -> Result<Option<i64>> {
     match text(b, key)? {
@@ -250,7 +267,7 @@ pub(crate) fn shape_query(text: &str) -> Result<(Statement, String)> {
                 columns,
                 ..
             },
-        ] if columns.is_empty() && schema.as_deref().is_none_or(|s| s == "public") => name.clone(),
+        ] if columns.is_empty() => crate::schemas::with_schema(schema.as_deref(), name),
         _ => return refuse("reads one table"),
     };
     for item in &sel.items {
@@ -320,6 +337,15 @@ fn key_positions(t: &Table, columns: &[OutColumn]) -> Result<Vec<usize>> {
         .collect()
 }
 
+/// Refuses a shape of a catalog's view or another module's schema.
+pub(crate) fn of_a_table(cx: &Context<'_>, table: &str) -> Result<()> {
+    let schema = crate::schemas::schema_of(table);
+    if schema != crate::schemas::PUBLIC && cx.reg.schema(schema).is_some() {
+        return Err(Error::feature("a sync shape reads one table"));
+    }
+    Ok(())
+}
+
 /// Shape `s` now (`now`, the snapshot answered at) and its changes since
 /// the device's position.
 fn answer_shape(
@@ -328,6 +354,7 @@ fn answer_shape(
     now: &mut dyn KvTxn,
     keep: bool,
 ) -> Result<ShapeAnswer> {
+    of_a_table(cx, &s.table)?;
     let Some(t) = crate::catalog::get_table(&*now, &s.table)? else {
         return Err(Error::undefined_table(format!(
             "relation \"{}\" does not exist",
@@ -651,14 +678,15 @@ fn answer(
             .iter()
             .map(|(d, r)| j_array(&[j_int(*d), row_object(&a.columns, r)?]))
             .collect::<Result<_>>()?;
-        out.push(j_object(vec![
-            ("name", j_str(&a.name)),
-            ("table", j_str(&a.table)),
+        let mut pairs = vec![("name", j_str(&a.name))];
+        pairs.extend(table_members(&a.table));
+        pairs.extend([
             ("reset", j_bool(a.reset)),
             ("columns", j_array(&columns)?),
             ("key", j_array(&key)?),
             ("changes", j_array(&changes)?),
-        ])?);
+        ]);
+        out.push(j_object(pairs)?);
     }
     let position = i64::try_from(u64::from(at)).unwrap_or(i64::MAX);
     let doc = j_object(vec![
@@ -909,7 +937,7 @@ fn writes(b: &[u8]) -> Result<Vec<Write>> {
                 "SYNC: a request's writes are in the order of their \"seq\"",
             ));
         }
-        let table = text(w, "table")?
+        let table = table_name(w)?
             .ok_or_else(|| Error::invalid_parameter("SYNC: a write names its \"table\""))?;
         let op = match text(w, "op")?.as_deref() {
             Some("insert") => Op::Insert,
@@ -1492,10 +1520,10 @@ fn results(
         };
         let mut pairs = vec![
             ("seq", j_int(i64::try_from(w.seq).unwrap_or(i64::MAX))),
-            ("table", j_str(&w.table)),
             ("key", w.key.clone()),
             ("row", row),
         ];
+        pairs.extend(table_members(&w.table));
         match &o.refused {
             None => pairs.push(("outcome", j_str("applied"))),
             Some((code, message)) => {

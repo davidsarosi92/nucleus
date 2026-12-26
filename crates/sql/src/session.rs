@@ -30,6 +30,7 @@ use crate::expr::Ctx;
 use crate::ext::Registry;
 use crate::optimizer::optimize;
 use crate::parser::{parse, parse_expr};
+use crate::schemas::{self, beside, plain};
 use crate::types::{DataType, Row, Value};
 
 /// A statement's parameter types and result columns.
@@ -258,7 +259,21 @@ fn deliver(stmt: &Statement, out: Output, sink: &mut dyn Sink) -> Result<String>
     let tag = command_tag(stmt, &out);
     if let Output::Rows { columns, rows } = out {
         sink.columns(&columns)?;
-        for row in rows {
+        // A plan's lines, a lint's findings: a relation as people write it
+        // (a query's rows are data, as they are).
+        let ours = matches!(
+            stmt,
+            Statement::Explain(..)
+                | Statement::Lint(_)
+                | Statement::Describe(_)
+                | Statement::Summarize(_)
+        );
+        for mut row in rows {
+            if ours {
+                for v in &mut row {
+                    crate::ncatalog::show(v);
+                }
+            }
             if sink.row(row)?.is_break() {
                 break;
             }
@@ -315,6 +330,19 @@ struct Block {
     /// The remote transactions its reads and writes of foreign tables
     /// hold (PLAN.md §M24.5 Y4), rolled back when it is dropped.
     foreign: crate::foreign::Held,
+    /// Its `search_path`, which is the transaction's.
+    path: BlockPath,
+}
+
+/// A session's `search_path` in a transaction block (`None`: the default).
+#[derive(Default)]
+struct BlockPath {
+    /// Before the block: what a rollback goes back to.
+    before: Option<String>,
+    /// What a commit leaves (`SET LOCAL` changes only the present one).
+    after: Option<String>,
+    /// The present one and `after` at each savepoint.
+    saved: Vec<(Option<String>, Option<String>)>,
 }
 
 /// The session setting whose time (or `commit n`) every statement and
@@ -379,6 +407,12 @@ pub struct Session {
     requests: Arc<crate::cancel::Requests>,
     /// When its last statements ran (µs), for a rate ceiling.
     recent: std::collections::VecDeque<i64>,
+    /// The next statement's text as its names were resolved along the
+    /// `search_path`, where that changed it: what the index advisor plans.
+    planned_text: Option<String>,
+    /// The `search_path` the client asked for as it connected
+    /// ([`Session::start_search_path`]): what `RESET` goes back to.
+    start_path: Option<String>,
     /// The next statement's text, for the audit log ([`Session::note_text`]).
     text: Option<String>,
     /// Whether its statements go to the audit log (not a session of the
@@ -516,6 +550,30 @@ fn writes_apart(stmt: &Statement) -> bool {
     )
 }
 
+/// Whether a statement may name a relation or a type: not one about the
+/// session or its transaction.
+fn names_relations(stmt: &Statement) -> bool {
+    !matches!(
+        stmt,
+        Statement::Begin(_)
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackTo(_)
+            | Statement::Release(_)
+            | Statement::SetTransaction(_)
+            | Statement::SetCharacteristics(_)
+            | Statement::Set { .. }
+            | Statement::SetPath { .. }
+            | Statement::Reset(_)
+            | Statement::DiscardAll
+            | Statement::SetRole(_)
+            | Statement::Show(_)
+            | Statement::Changes { .. }
+            | Statement::Unsubscribe(_)
+    )
+}
+
 /// Whether a statement only reads (a query, `EXPLAIN`, `SHOW`, `ANALYZE
 /// QUERY`, `SUMMARIZE`).
 pub fn read_only(stmt: &Statement) -> bool {
@@ -557,6 +615,8 @@ impl Session {
             requests: Default::default(),
             recent: std::collections::VecDeque::new(),
             text: None,
+            planned_text: None,
+            start_path: None,
             audited: true,
             catalog: Default::default(),
             catalog_who: Arc::new(crate::access::Who::system()),
@@ -672,6 +732,7 @@ impl Session {
             ));
         }
         self.settings.clear();
+        self.set_path(None);
         self.default_isolation = IsolationLevel::Snapshot;
         self.default_read_only = false;
         self.who = self.login.clone();
@@ -1175,6 +1236,12 @@ impl Session {
             let last = self.last_commit;
             crate::tokens_commit::with_last(last, || {
                 self.with_catalog(|s| {
+                    // Its names without a schema looked up along the
+                    // session's path, once, before anything reads them.
+                    let resolved = s.resolved(stmt, None)?;
+                    let (resolved, planned) = resolved.unzip();
+                    s.planned_text = planned;
+                    let stmt = resolved.as_ref().unwrap_or(stmt);
                     s.run_statement(stmt, params, sink)
                         .and_then(|out| deliver(stmt, out, sink))
                         .map_err(crate::hint::complete)
@@ -1186,6 +1253,70 @@ impl Session {
             self.requests.statement_ends(self.status(), now);
         }
         r
+    }
+
+    /// Sets the `search_path` the client asked for as it connected (its
+    /// text, as `SET` takes it): the session's, and what `RESET
+    /// search_path` and `DISCARD ALL` go back to.
+    pub fn start_search_path(&mut self, path: &str) {
+        let names = schemas::path_names(path);
+        self.start_path = Some(schemas::path_text(&names));
+        self.set_path(None);
+    }
+
+    /// The session's `search_path` from now on (`None`: the one it
+    /// started with, else the default).
+    fn set_path(&mut self, path: Option<String>) {
+        match path.or_else(|| self.start_path.clone()) {
+            Some(p) => self.settings.insert(schemas::SEARCH_PATH.into(), p),
+            None => self.settings.remove(schemas::SEARCH_PATH),
+        };
+    }
+
+    /// `stmt` with every name it writes without a schema given the one the
+    /// session's `search_path` finds it in ([`crate::schemas::resolve`]) —
+    /// `None` when it stays as it is: with the usual path and no schema
+    /// named after the user, a bare name is `public`'s.  `text` is the
+    /// statement's, or the one noted ([`Session::note_text`]).
+    fn resolved(
+        &self,
+        stmt: &Statement,
+        text: Option<&str>,
+    ) -> Result<Option<(Statement, String)>> {
+        if !names_relations(stmt) {
+            return Ok(None);
+        }
+        let path = self.settings.get(schemas::SEARCH_PATH).map(String::as_str);
+        let own;
+        let txn: &dyn KvTxn = match &self.block {
+            // (Its error is the block's: nothing runs in it any more.)
+            Some(b) if b.failed => return Ok(None),
+            Some(b) if b.txn.is_some() => b.txn.as_deref().expect("checked"),
+            _ => {
+                own = self.kv.begin(TxnOptions::read_only())?;
+                own.as_ref()
+            }
+        };
+        if !schemas::matters(txn, path, &self.who.user)? {
+            return Ok(None);
+        }
+        let Some(text) = text.or(self.text.as_deref()) else {
+            // (A front end's own statement, of names it knows.)
+            return Ok(None);
+        };
+        // (The text last noted may be another statement's: a front end that
+        // runs its own notes none.)
+        if crate::parser::parse_one(text).ok().as_ref() != Some(stmt) {
+            return Ok(None);
+        }
+        let path = path.unwrap_or(schemas::DEFAULT_PATH);
+        let sql = crate::access::with_who(&self.who, || {
+            schemas::resolve(txn, &self.registry, text, path)
+        })?;
+        match sql {
+            Some(sql) => Ok(Some((crate::parser::parse_one(&sql)?, sql))),
+            None => Ok(None),
+        }
     }
 
     /// The session's requests: a front end begins one for each its client
@@ -1289,6 +1420,11 @@ impl Session {
                         dropped: false,
                         savepoints: Vec::new(),
                         foreign: crate::foreign::Held::default(),
+                        path: BlockPath {
+                            before: self.settings.get(schemas::SEARCH_PATH).cloned(),
+                            after: self.settings.get(schemas::SEARCH_PATH).cloned(),
+                            saved: Vec::new(),
+                        },
                     });
                 }
                 Ok(Output::Command("BEGIN".into()))
@@ -1297,6 +1433,8 @@ impl Session {
                 let Some(mut block) = self.block.take() else {
                     return Ok(Output::Command("COMMIT".into()));
                 };
+                let path = std::mem::take(&mut block.path);
+                self.set_path(path.before);
                 if block.failed {
                     return Ok(Output::Command("ROLLBACK".into()));
                 }
@@ -1318,11 +1456,15 @@ impl Session {
                     }
                     self.after_statement(true);
                 }
+                self.set_path(path.after);
                 Ok(Output::Command("COMMIT".into()))
             }
             Statement::Rollback => {
-                if let Some(Block { txn: Some(t), .. }) = self.block.take() {
-                    t.rollback();
+                if let Some(block) = self.block.take() {
+                    self.set_path(block.path.before);
+                    if let Some(t) = block.txn {
+                        t.rollback();
+                    }
                 }
                 Ok(Output::Command("ROLLBACK".into()))
             }
@@ -1348,6 +1490,8 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.push(name.clone());
+                let now = self.settings.get(schemas::SEARCH_PATH).cloned();
+                block.path.saved.push((now, block.path.after.clone()));
                 Ok(Output::Command("SAVEPOINT".into()))
             }
             Statement::RollbackTo(name) => {
@@ -1378,7 +1522,12 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.truncate(at + 1);
+                block.path.saved.truncate(at + 1);
                 block.failed = false;
+                if let Some((now, after)) = block.path.saved.last().cloned() {
+                    block.path.after = after;
+                    self.set_path(now);
+                }
                 Ok(Output::Command("ROLLBACK".into()))
             }
             Statement::Release(name) => {
@@ -1408,6 +1557,7 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.truncate(at);
+                block.path.saved.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
             }
             Statement::SetTableOptions { table, options } => {
@@ -1770,6 +1920,16 @@ impl Session {
                 }
                 Ok(Output::Command("SET".into()))
             }
+            Statement::SetPath { path, local } => {
+                match &mut self.block {
+                    Some(b) if !local => b.path.after = path.clone(),
+                    // (`SET LOCAL` outside a block is over as it ends.)
+                    None if *local => return Ok(Output::Command("SET".into())),
+                    _ => {}
+                }
+                self.set_path(path.clone());
+                Ok(Output::Command("SET".into()))
+            }
             Statement::Set { name, value } if name == DEFAULT_READ_ONLY => {
                 self.set_default_read_only(
                     !value.eq_ignore_ascii_case("default") && switch(name, value)?,
@@ -1872,6 +2032,10 @@ impl Session {
                     }
                     None => {
                         self.settings.clear();
+                        self.set_path(None);
+                        if let Some(b) = &mut self.block {
+                            b.path.after = None;
+                        }
                         self.default_isolation = IsolationLevel::Snapshot;
                         self.default_read_only = false;
                     }
@@ -1896,6 +2060,11 @@ impl Session {
                     READ_ONLY => on_off(self.reads_only()).into(),
                     DEFAULT_READ_ONLY => on_off(self.default_read_only).into(),
                     "server_version" => "16.0 (nucleus)".into(),
+                    schemas::SEARCH_PATH => self
+                        .settings
+                        .get(schemas::SEARCH_PATH)
+                        .cloned()
+                        .unwrap_or_else(|| schemas::DEFAULT_PATH.into()),
                     "server_encoding" | "client_encoding" => "UTF8".into(),
                     "timezone" => self
                         .settings
@@ -2011,6 +2180,7 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<Output> {
         let text = self.text.take();
+        let planned = self.planned_text.take();
         if !self.audited {
             // A session of the database's own (a probe): neither audited
             // nor in the statement statistics.
@@ -2127,7 +2297,7 @@ impl Session {
         crate::statements::record(
             &self.kv,
             crate::statements::Run {
-                text,
+                text: planned.as_deref().unwrap_or(text),
                 normalized: &normalized,
                 user: &crate::access::current().user,
                 elapsed,
@@ -2301,6 +2471,7 @@ impl Session {
                 | Statement::SetTransaction(_)
                 | Statement::SetCharacteristics(_)
                 | Statement::Set { .. }
+| Statement::SetPath { .. }
                 | Statement::Reset(_)
                 | Statement::DiscardAll
                 | Statement::SetRole(_)
@@ -2606,7 +2777,11 @@ impl Session {
         // (a time evaluated now).
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let kv = Arc::clone(&self.kv);
-        self.with_catalog(|s| crate::datetime::with_now(now, &kv, || s.describe_here(stmt, text)))
+        self.with_catalog(|s| {
+            let resolved = s.resolved(stmt, text)?;
+            let stmt = resolved.as_ref().map_or(stmt, |(stmt, _)| stmt);
+            crate::datetime::with_now(now, &kv, || s.describe_here(stmt, text))
+        })
     }
 
     fn describe_here(
@@ -3247,6 +3422,77 @@ pub fn execute(
     let out = out?;
     done?;
     Ok(out)
+}
+
+/// `DROP SCHEMA … CASCADE`: everything in `schema` dropped, each as its
+/// own statement drops it (so what depends on it elsewhere goes by the
+/// same rules, and each must be the role's to drop).
+fn empty_schema(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    schema: &str,
+    sink: &mut dyn Sink,
+) -> Result<()> {
+    let (cascade, if_exists) = (true, true);
+    // What makes other tables (a queue its dead letters', a table its
+    // feeds and partitions) takes them along: what is left is read again.
+    let rank = |t: &Table| match () {
+        _ if crate::queue::is_queue(t) => 0,
+        _ if t.materialized.is_some() => 1,
+        _ if t.partition_of.is_some() => 3,
+        _ => 2,
+    };
+    for (kind, name) in schemas::contents(&*txn, schema)? {
+        if kind == "property graph" {
+            crate::graphs::drop(txn, &name, true)?;
+        }
+    }
+    let mut tables: Vec<Table> = catalog::tables(&*txn)?
+        .into_iter()
+        .filter(|t| schemas::schema_of(&t.name) == schema)
+        .collect();
+    tables.sort_by_key(rank);
+    for t in tables {
+        if catalog::get_table(&*txn, &t.name)?.is_none() {
+            continue;
+        }
+        let names = vec![t.name.clone()];
+        let stmt = if crate::queue::is_queue(&t) {
+            Statement::DropQueue { names, if_exists }
+        } else if t.materialized.is_some() {
+            Statement::DropMaterializedView {
+                names,
+                if_exists,
+                cascade,
+            }
+        } else if crate::stream::is_stream(&t) {
+            match t.stream.as_ref().and_then(|s| s.source) {
+                Some(_) => Statement::DropChangefeed { names, if_exists },
+                None => Statement::DropStream { names, if_exists },
+            }
+        } else {
+            Statement::DropTable {
+                names,
+                if_exists,
+                cascade,
+            }
+        };
+        execute_statement(txn, reg, &stmt, &[], sink)?;
+    }
+    for (kind, name) in schemas::contents(&*txn, schema)? {
+        match kind {
+            "foreign table" => crate::foreign::drop_table(txn, &name, true)?,
+            "sequence" => crate::sequences::drop(txn, &[name], true, true)?,
+            "type" => crate::enums::drop(txn, &name, true)?,
+            _ => {
+                return Err(Error::dependent_objects(format!(
+                    "cannot drop schema {schema}: {kind} {} is still in it",
+                    schemas::shown(&name)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn execute_statement(
@@ -4262,7 +4508,10 @@ pub(crate) fn execute_statement(
                 for mut part in crate::partition::partitions(&*txn, &t)? {
                     let mut px = t.indexes[i].clone();
                     px.id = part.next_index_id;
-                    px.name = format!("{name}_{}", part.name);
+                    px.name = beside(
+                        &part.name,
+                        &format!("{}_{}", plain(name), plain(&part.name)),
+                    );
                     part.indexes.push(px);
                     part.next_index_id += 1;
                     let j = part.indexes.len() - 1;
@@ -4510,13 +4759,35 @@ pub(crate) fn execute_statement(
             into,
             options,
         } => {
-            if into != "public" {
-                return Err(Error::invalid_schema(format!(
-                    "schema \"{into}\" does not exist"
-                )));
-            }
-            crate::foreign::import_schema(txn, reg, remote, server, filter, options)?;
+            crate::foreign::import_schema(txn, reg, remote, server, filter, into, options)?;
             Output::Command("IMPORT FOREIGN SCHEMA".into())
+        }
+        Statement::CreateSchema {
+            name,
+            owner,
+            if_not_exists,
+        } => {
+            schemas::create(txn, reg, name, owner.as_deref(), *if_not_exists)?;
+            Output::Command("CREATE SCHEMA".into())
+        }
+        Statement::DropSchema {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            for name in schemas::to_drop(&*txn, names, *if_exists, *cascade)? {
+                empty_schema(txn, reg, &name, sink)?;
+                schemas::drop_record(txn, &name)?;
+            }
+            Output::Command("DROP SCHEMA".into())
+        }
+        Statement::RenameSchema { name, to } => {
+            crate::alter::rename_schema(txn, reg, name, to)?;
+            Output::Command("ALTER SCHEMA".into())
+        }
+        Statement::SchemaOwner { name, owner } => {
+            schemas::set_owner(txn, name, owner)?;
+            Output::Command("ALTER SCHEMA".into())
         }
         Statement::CreateSequence {
             name,
@@ -4639,6 +4910,7 @@ pub(crate) fn execute_statement(
         }
         Statement::AlterDefaultPrivileges {
             for_role,
+            schemas,
             privileges,
             grantees,
             grant_option,
@@ -4647,6 +4919,7 @@ pub(crate) fn execute_statement(
             crate::privileges::alter_defaults(
                 txn,
                 for_role.as_deref(),
+                schemas,
                 *privileges,
                 grantees,
                 *grant_option,
@@ -4836,6 +5109,7 @@ pub(crate) fn execute_statement(
         | Statement::SetTransaction(_)
         | Statement::SetCharacteristics(_)
         | Statement::Set { .. }
+        | Statement::SetPath { .. }
         | Statement::Show(_) => {
             return Err(Error::internal("session statement reached the executor"));
         }
@@ -5216,7 +5490,11 @@ fn add_column(
         crate::sequences::make_auto(txn, table, &column.name, kind, ty, a)?;
     }
     for (given, check) in &column.checks {
-        let n = check_name(&t.checks, given, format!("{table}_{}_check", column.name));
+        let n = check_name(
+            &t.checks,
+            given,
+            format!("{}_{}_check", plain(table), column.name),
+        );
         t.checks.push((n, check.clone()));
     }
     catalog::note_stored_types(txn, &t.columns)?;
@@ -5488,7 +5766,7 @@ fn attach_partition(
     for ix in &parent.indexes {
         let mut ix = ix.clone();
         ix.id = t.next_index_id;
-        ix.name = format!("{}_{name}", ix.name);
+        ix.name = beside(name, &format!("{}_{}", plain(&ix.name), plain(name)));
         t.next_index_id += 1;
         t.indexes.push(ix);
         dml::backfill_index(txn, reg, &t, t.indexes.len() - 1)?;
@@ -5684,7 +5962,7 @@ fn create_partition(
     // (Its own key: `<name>_pkey`, as its indexes have names of their own.)
     child.primary_key_name = None;
     for ix in &mut child.indexes {
-        ix.name = format!("{}_{name}", ix.name);
+        ix.name = beside(name, &format!("{}_{}", plain(&ix.name), plain(name)));
     }
     child.referenced_by = Vec::new();
     let fks = std::mem::take(&mut child.foreign_keys);
@@ -5862,7 +6140,7 @@ pub(crate) fn create_table(
             ));
         }
         for (given, c) in &s.checks {
-            let n = check_name(&checks, given, format!("{name}_{}_check", s.name));
+            let n = check_name(&checks, given, format!("{}_{}_check", plain(name), s.name));
             checks.push((n, c.clone()));
         }
     }
@@ -5893,7 +6171,7 @@ pub(crate) fn create_table(
             TableConstraint::Check(n, text) => {
                 checks.push((
                     n.clone()
-                        .unwrap_or_else(|| format!("{name}_check{}", checks.len() + 1)),
+                        .unwrap_or_else(|| format!("{}_check{}", plain(name), checks.len() + 1)),
                     text.clone(),
                 ));
             }
@@ -6719,7 +6997,11 @@ fn drop_constraint(txn: &mut dyn KvTxn, table: &str, name: &str, if_exists: bool
         crate::fk::detach(txn, &mut t, i)?;
     } else if let Some(i) = t.checks.iter().position(|(n, _)| n == name) {
         t.checks.remove(i);
-    } else if let Some(i) = t.indexes.iter().position(|ix| ix.name == name && ix.unique) {
+    } else if let Some(i) = t
+        .indexes
+        .iter()
+        .position(|ix| ix.name == beside(table, name) && ix.unique)
+    {
         if let Some((child, fk)) = crate::fk::index_users(&*txn, &t, i)?.first() {
             return Err(Error::dependent_objects(format!(
                 "cannot drop constraint {name} on table {table} because constraint {fk} on table {child} requires it"
@@ -6727,7 +7009,7 @@ fn drop_constraint(txn: &mut dyn KvTxn, table: &str, name: &str, if_exists: bool
         }
         let id = t.indexes.remove(i).id;
         return crate::online_index::drop_entries_later(txn, &mut t, id);
-    } else if t.is_key_constraint(name) {
+    } else if t.is_key_constraint(&beside(table, name)) {
         return Err(Error::feature("dropping a primary key is not supported"));
     } else if if_exists {
         return Ok(());

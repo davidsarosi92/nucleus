@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `IMPORT FOREIGN SCHEMA` of any schema of a server of 0.5.0 on, not
+  `public` alone (§M30 A3).
+
 ## 0.1.2 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

@@ -68,7 +68,7 @@ impl Sides {
     ) -> Result<Self> {
         let source = binder.from(from)?;
         let mut scope = dml::table_scope_as(t, alias);
-        let name = alias.unwrap_or(&t.name);
+        let name = alias.unwrap_or(crate::schemas::plain(&t.name));
         if source
             .scope
             .cols
@@ -456,7 +456,7 @@ fn returning(
                 let before = out.len();
                 out.extend(
                     (0..scope.cols.len())
-                        .filter(|&c| scope.cols[c].table.as_deref() == Some(q))
+                        .filter(|&c| scope.cols[c].of_table(q))
                         .map(whole),
                 );
                 if out.len() == before {

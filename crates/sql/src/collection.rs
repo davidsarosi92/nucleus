@@ -44,7 +44,7 @@ pub const FILL: &str = "CASE WHEN doc ? '_id' THEN doc \
      ELSE doc || json_build_object('_id', uuidv7()::text) END";
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 fn literal(s: &str) -> String {
@@ -146,7 +146,10 @@ pub(crate) fn alter(
         AlterCollection::Rename(to) => run(
             txn,
             reg,
-            &format!("ALTER TABLE {t} RENAME TO {}", quote(to)),
+            &format!(
+                "ALTER TABLE {t} RENAME TO {}",
+                quote(crate::schemas::plain(to))
+            ),
         ),
         AlterCollection::ResetSchema => run(
             txn,

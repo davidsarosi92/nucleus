@@ -1,0 +1,626 @@
+# Schemas (PLAN.md §M30 A3): CREATE SCHEMA, qualified names, search_path —
+# as PostgreSQL 18 answers them (scripts/slt-pg.py check --session).
+
+statement ok
+CREATE SCHEMA app
+
+statement error 42P06
+CREATE SCHEMA app
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS app
+
+statement error 42939
+CREATE SCHEMA pg_mine
+
+statement error 42P06
+CREATE SCHEMA public
+
+statement ok
+CREATE SCHEMA "Odd name"
+
+# The same name in two schemas.
+statement ok
+CREATE TABLE orders (id int PRIMARY KEY, item text UNIQUE, qty int CHECK (qty > 0))
+
+statement ok
+CREATE TABLE app.orders (id int PRIMARY KEY, item text UNIQUE, qty int CHECK (qty > 0), note text DEFAULT 'app')
+
+statement error 42P07
+CREATE TABLE app.orders (id int)
+
+statement error 3F000
+CREATE TABLE nowhere.orders (id int)
+
+statement error 42P01
+SELECT * FROM nowhere.orders
+
+statement error 42P01
+SELECT * FROM app.nothing
+
+statement ok
+INSERT INTO orders VALUES (1, 'public', 1)
+
+statement ok
+INSERT INTO app.orders VALUES (1, 'nail', 5), (2, 'bolt', 7)
+
+query IT rowsort
+SELECT id, item FROM orders
+----
+1 public
+
+query ITIT rowsort
+SELECT * FROM app.orders
+----
+1 nail 5 app
+2 bolt 7 app
+
+# A table's columns are called by its plain name.
+query IT rowsort
+SELECT orders.id, orders.item FROM app.orders WHERE orders.qty > 5
+----
+2 bolt
+
+query ITT rowsort
+SELECT a.id, a.item, p.item FROM app.orders a JOIN public.orders p ON p.id = a.id
+----
+1 nail public
+
+query ITT
+SELECT a.id, a.note, o.item FROM app.orders AS a, orders AS o WHERE a.id = o.id
+----
+1 app public
+
+statement error 23505
+INSERT INTO app.orders VALUES (1, 'x', 1)
+
+statement error 23505
+INSERT INTO app.orders VALUES (3, 'nail', 1)
+
+statement error 23514
+INSERT INTO app.orders VALUES (3, 'x', 0)
+
+query II
+INSERT INTO app.orders VALUES (1, 'nail', 1) ON CONFLICT (id) DO UPDATE SET qty = orders.qty + excluded.qty RETURNING id, qty
+----
+1 6
+
+query II
+INSERT INTO app.orders VALUES (1, 'nail', 1) ON CONFLICT ON CONSTRAINT orders_pkey DO UPDATE SET qty = orders.qty + 10 RETURNING id, qty
+----
+1 16
+
+query II
+UPDATE app.orders SET qty = 100 WHERE orders.id = 2 RETURNING id, orders.qty
+----
+2 100
+
+query I
+DELETE FROM app.orders o USING public.orders p WHERE o.id = p.id RETURNING o.id
+----
+1
+
+query I
+SELECT count(*) FROM app.orders
+----
+1
+
+# Mixed-case names, and names with dots in them.
+statement ok
+CREATE TABLE "Odd name"."My.table" ("Id" int PRIMARY KEY, v int)
+
+statement ok
+INSERT INTO "Odd name"."My.table" VALUES (1, 2)
+
+query II
+SELECT "My.table"."Id", v FROM "Odd name"."My.table"
+----
+1 2
+
+# The path.
+query T
+SELECT current_schema()
+----
+public
+
+query T
+SHOW search_path
+----
+"$user", public
+
+query T
+SELECT current_schemas(false)
+----
+{public}
+
+query T
+SELECT current_schemas(true)
+----
+{pg_catalog,public}
+
+statement ok
+SET search_path TO app, public
+
+query T
+SHOW search_path
+----
+app, public
+
+query T
+SELECT current_schema
+----
+app
+
+query T
+SELECT current_setting('search_path')
+----
+app, public
+
+query T
+SELECT current_schemas(false)
+----
+{app,public}
+
+query IT
+SELECT id, item FROM orders
+----
+2 bolt
+
+query IT
+SELECT id, item FROM public.orders
+----
+1 public
+
+statement ok
+CREATE TABLE lines (id serial PRIMARY KEY, order_id int REFERENCES orders (id) ON DELETE CASCADE, n int)
+
+statement ok
+INSERT INTO lines (order_id, n) VALUES (2, 1), (2, 2)
+
+statement error 23503
+INSERT INTO lines (order_id, n) VALUES (1, 1)
+
+query III rowsort
+SELECT * FROM app.lines
+----
+1 2 1
+2 2 2
+
+statement error 42P01
+SELECT * FROM public.lines
+
+query T
+SELECT pg_get_serial_sequence('lines', 'id')
+----
+app.lines_id_seq
+
+query I
+SELECT nextval('lines_id_seq')
+----
+4
+
+query I
+SELECT currval('app.lines_id_seq')
+----
+4
+
+# A CTE's name is no table's.
+query I
+WITH orders AS (SELECT 42 AS id) SELECT id FROM orders
+----
+42
+
+query I
+WITH orders AS (SELECT * FROM orders) SELECT count(*) FROM orders
+----
+1
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT sum(n) FROM t
+----
+6
+
+# Subqueries, IN, EXISTS, set operations.
+query I
+SELECT count(*) FROM lines l WHERE EXISTS (SELECT 1 FROM orders o WHERE o.id = l.order_id)
+----
+2
+
+query T rowsort
+SELECT item FROM orders UNION ALL SELECT item FROM public.orders
+----
+bolt
+public
+
+# Indexes are in their table's schema.
+statement ok
+CREATE INDEX lines_n ON lines (n)
+
+statement ok
+CREATE INDEX lines_n ON public.orders (qty)
+
+statement error 42P07
+CREATE INDEX lines_n ON lines (order_id)
+
+statement ok
+DROP INDEX lines_n
+
+statement error 42704
+DROP INDEX app.lines_n
+
+statement ok
+DROP INDEX public.lines_n
+
+statement ok
+ALTER TABLE lines ADD COLUMN extra int DEFAULT 3
+
+query II
+SELECT id, extra FROM lines ORDER BY id LIMIT 1
+----
+1 3
+
+statement ok
+ALTER TABLE lines ADD CONSTRAINT few CHECK (n < 100)
+
+statement error 23514
+INSERT INTO lines (order_id, n) VALUES (2, 100)
+
+statement ok
+ALTER TABLE lines DROP CONSTRAINT few
+
+# A stored reference keeps its schema whatever the path becomes.
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT order_id, sum(n) AS n FROM lines GROUP BY order_id
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TABLE people (id int GENERATED ALWAYS AS IDENTITY, m mood DEFAULT 'ok')
+
+statement ok
+SET search_path TO public
+
+statement error 42P01
+SELECT * FROM lines
+
+statement ok
+INSERT INTO app.lines (order_id, n) VALUES (2, 10)
+
+statement ok
+REFRESH MATERIALIZED VIEW app.totals
+
+query II
+SELECT * FROM app.totals
+----
+2 13
+
+statement ok
+INSERT INTO app.people DEFAULT VALUES
+
+query IT
+SELECT id, m FROM app.people
+----
+1 ok
+
+statement error 42704
+CREATE TABLE bad (m mood)
+
+query T
+SELECT 'happy'::app.mood
+----
+happy
+
+query B
+SELECT m > 'sad'::app.mood FROM app.people
+----
+true
+
+# An empty path finds nothing, and makes nothing.
+statement ok
+SET search_path TO ''
+
+statement error 42P01
+SELECT * FROM orders
+
+statement error 3F000
+CREATE TABLE t (id int)
+
+query I
+SELECT count(*) FROM public.orders
+----
+1
+
+statement ok
+RESET search_path
+
+query T
+SHOW search_path
+----
+"$user", public
+
+# A schema that is not there is passed over.
+statement ok
+SET search_path TO nowhere, app
+
+query T
+SELECT current_schema()
+----
+app
+
+query I
+SELECT count(*) FROM orders
+----
+1
+
+statement ok
+SET search_path TO nowhere
+
+query T
+SELECT current_schema()
+----
+NULL
+
+statement ok
+RESET search_path
+
+# It is the transaction's.
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL search_path TO app
+
+query I
+SELECT count(*) FROM lines
+----
+3
+
+statement ok
+COMMIT
+
+query T
+SHOW search_path
+----
+"$user", public
+
+statement ok
+BEGIN
+
+statement ok
+SET search_path TO app
+
+statement ok
+SAVEPOINT s
+
+statement ok
+SET search_path TO public
+
+statement ok
+ROLLBACK TO s
+
+query T
+SHOW search_path
+----
+app
+
+statement ok
+ROLLBACK
+
+query T
+SHOW search_path
+----
+"$user", public
+
+# Moving and renaming.
+statement ok
+CREATE TABLE item (id serial PRIMARY KEY, code text UNIQUE)
+
+statement ok
+CREATE INDEX item_code ON item (lower(code))
+
+statement ok
+INSERT INTO item (code) VALUES ('A')
+
+statement ok
+CREATE TABLE part (id int PRIMARY KEY, item_id int REFERENCES item)
+
+statement ok
+INSERT INTO part VALUES (1, 1)
+
+statement ok
+ALTER TABLE item SET SCHEMA app
+
+statement error 42P01
+SELECT * FROM item
+
+query IT
+INSERT INTO app.item (code) VALUES ('B') RETURNING *
+----
+2 B
+
+query T
+SELECT pg_get_serial_sequence('app.item', 'id')
+----
+app.item_id_seq
+
+statement error 23503
+INSERT INTO part VALUES (2, 9)
+
+statement ok
+INSERT INTO part VALUES (2, 2)
+
+statement error 23503
+DELETE FROM app.item WHERE id = 2
+
+statement ok
+DROP INDEX app.item_code
+
+statement error 3F000
+ALTER TABLE part SET SCHEMA nowhere
+
+statement error 42P07
+ALTER TABLE orders SET SCHEMA app
+
+statement ok
+ALTER TABLE app.item RENAME TO things
+
+query I
+SELECT count(*) FROM app.things
+----
+2
+
+statement ok
+CREATE SEQUENCE app.counter START 5
+
+query I
+SELECT nextval('app.counter')
+----
+5
+
+statement ok
+ALTER SEQUENCE app.counter RESTART WITH 50
+
+query I
+SELECT nextval('app.counter')
+----
+50
+
+statement ok
+ALTER SEQUENCE app.counter SET SCHEMA public
+
+query I
+SELECT nextval('counter')
+----
+51
+
+statement ok
+TRUNCATE app.lines
+
+query I
+SELECT count(*) FROM app.lines
+----
+0
+
+# Renaming and dropping a schema.
+statement ok
+CREATE SCHEMA temp_one
+
+statement ok
+CREATE TABLE temp_one.a (id serial PRIMARY KEY, up int REFERENCES temp_one.a)
+
+statement ok
+INSERT INTO temp_one.a (up) VALUES (NULL), (1)
+
+statement ok
+ALTER SCHEMA temp_one RENAME TO temp_two
+
+statement error 42P01
+SELECT * FROM temp_one.a
+
+query II
+INSERT INTO temp_two.a (up) VALUES (2) RETURNING id, up
+----
+3 2
+
+statement error 42P06
+ALTER SCHEMA temp_two RENAME TO app
+
+statement error 3F000
+ALTER SCHEMA temp_one RENAME TO x
+
+statement error 2BP01
+DROP SCHEMA temp_two
+
+statement ok
+CREATE TABLE outside (id int PRIMARY KEY, a_id int REFERENCES temp_two.a)
+
+statement ok
+DROP SCHEMA temp_two CASCADE
+
+statement ok
+INSERT INTO outside VALUES (1, 77)
+
+statement error 3F000
+DROP SCHEMA temp_two
+
+statement ok
+DROP SCHEMA IF EXISTS temp_two
+
+statement ok
+DROP SCHEMA app, "Odd name" CASCADE
+
+statement error 42P01
+SELECT * FROM app.orders
+
+query I
+SELECT count(*) FROM orders
+----
+1
+
+# A column's schema counts: `schema.table.column` is that table's.
+
+statement ok
+CREATE SCHEMA qa
+
+statement ok
+CREATE SCHEMA qb
+
+statement ok
+CREATE TABLE qa.t (id int, a text)
+
+statement ok
+CREATE TABLE qb.t (id int, b text)
+
+statement ok
+INSERT INTO qa.t VALUES (1, 'x'), (2, 'y')
+
+statement ok
+INSERT INTO qb.t VALUES (2, 'z')
+
+query ITIT
+SELECT qa.t.*, qb.t.* FROM qa.t, qb.t WHERE qa.t.id = qb.t.id
+----
+2 y 2 z
+
+query T
+SELECT qb.t.b FROM qa.t JOIN qb.t ON qb.t.id = qa.t.id
+----
+z
+
+statement error 42P01
+SELECT qb.t.id FROM qa.t
+
+statement error 42P01
+SELECT qb.t.* FROM qa.t
+
+statement error 42P01
+SELECT qa.t.id FROM qa.t x
+
+statement error 42P01
+DELETE FROM qa.t WHERE qb.t.id = 1
+
+query IT
+UPDATE qa.t SET a = 'w' WHERE qa.t.id = 1 RETURNING qa.t.*
+----
+1 w
+
+query I
+SELECT qa.t.id FROM qa.t WHERE EXISTS (SELECT 1 FROM qb.t WHERE qb.t.id = qa.t.id)
+----
+2
+
+statement error 42P01
+DELETE FROM qa.t RETURNING nope.*
+
+statement ok
+CREATE TABLE qa.k (id int CHECK (qa.k.id > 0))
+
+statement ok
+ALTER TABLE qa.k SET SCHEMA qb
+
+statement error 23514
+INSERT INTO qb.k VALUES (-1)
+
+statement ok
+DROP SCHEMA qa, qb CASCADE

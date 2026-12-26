@@ -4687,6 +4687,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 1D <name>` | a property graph: its owner, vertex and edge tables, keys, ends, labels and properties (§M14.34 G4) |
 | `00 1E <name>` | a sequence: its id, owner, type, increment, bounds, start, cache, cycle, `OWNED BY` and version (issue #23) |
 | `00 1F <id u64>` | a sequence's reservation: the furthest value it may have handed out, and whether one was; `00 1F` alone the next sequence id |
+| `00 2B <name>` | a schema: its owner (§8.54) |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
@@ -6771,10 +6772,21 @@ is refused (`2BP01`).
 
 nucleus's own catalog is **`nc_catalog`**: read-only views made from the
 catalog when scanned (D13), registered by the built-in module (§8.12).
+A view of things that are in a schema has `schema_name` as its last
+column, not repeated below (§8.54).
+
+> **New in 0.5.0.** `schema_name` in `tables`, `partitions`, `segments`,
+> `columns`, `indexes`, `constraints`, `foreign_keys` (and
+> `referenced_schema`), `foreign_tables`, `foreign_columns`,
+> `statistics`, `statistics_objects`, `column_groups`, `dependencies`,
+> `enums`, `definitions`, `index_advice`, `policies`, `sequences`,
+> `chunk_tables`, `collections`, `streams`, `queues`, `consumers`,
+> `sync_outbox`, `embedding_jobs`, `property_graphs`, `ranges` and
+> `grants`; `nc_catalog.schemas.owner`.
 
 | Table | Rows |
 |-------|------|
-| `nc_catalog.schemas` | `name`, `description` (the session registry's schemas) |
+| `nc_catalog.schemas` | `name`, `description`, `owner` (nucleus's own, a module's, and those made, §8.54; `owner` NULL but for these) |
 | `nc_catalog.tables` | `table_id`, `name`, `columns`, `primary_key` (names), `has_row_id`, `indexes`, `checks`, `foreign_keys`, `referenced_by`, `key_prefix` (hex), `analyzed_rows`, `owner`, `row_security`, `force_row_security`, `comment`, `storage` (§8.15), `engine` (`btree` or `lsm`, §4.6) |
 | `nc_catalog.storages` | `name` (the table storages registered, §8.15) |
 | `nc_catalog.text_analyzers` | `name` (the text analyzers registered, §8.19) |
@@ -11313,6 +11325,10 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
 --              "changes": [[-1, {"id": 2, …}], [1, {"id": 1, "done": true, …}]]}]}
 ```
 
+> **New in 0.5.0.** A shape may read a table of another schema than
+> `public`: the answer, a write and a result then have `"schema"` beside
+> `"table"`, and the device makes the schema.
+
 - **A shape** is `SELECT columns FROM t [WHERE …]`. It reads one table
   that has a primary key, and selects its columns unrenamed (or `*`),
   the key's among them. It has no `DISTINCT`, grouping, windows,
@@ -11984,8 +12000,8 @@ the hint naming the server's schema.  Attaching and reading need the
 server's `USAGE`; `DETACH [IF EXISTS] name` is its maker's (or an
 administrator's); `DROP SERVER` keeps an attached server (`2BP01`)
 unless `CASCADE`.  The names of nucleus's own schemas (`public`,
-`pg_catalog`, `information_schema`, `nc_catalog`, `recurring`) are not
-attachment names (`3F000`).  `nc_catalog.attached` lists them (name,
+`pg_catalog`, `information_schema`, `nc_catalog`, `recurring`) and those
+made (§8.54) are not attachment names (`3F000`).  `nc_catalog.attached` lists them (name,
 server, schema, owner, options).  An attached table is read, sent to and
 planned as a foreign table is (its conditions, aggregates and joins
 sent; no statistics until imported and `ANALYZE`d).
@@ -12398,7 +12414,8 @@ pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 certificate, `no-verify` encrypts only — the drivers' words),
 `connect_timeout`, `fetch_size` (10000); `user` and `secret`;
 `schema_name` and `table_name` (or `table 'name'`); any other is refused
-(`22023`).  `IMPORT FOREIGN SCHEMA public` reads the remote
+(`22023`).  `IMPORT FOREIGN SCHEMA s` (`public`, or, from a
+server of 0.5.0 on, any) reads the remote
 `nc_catalog.columns` (an enum column comes as text); a table made
 without columns asks the catalog (a catalog view, by its result's
 columns).  Each read
@@ -12444,6 +12461,102 @@ without its query or a user and password before its host (which may hold
 a key), a server's address; twenty, then how many more.  `audit_sources`
 (prefixes, comma-separated) records every statement that reads under
 one, as `audit_tables` does for tables.
+
+### 8.54 Schemas (`schemas`, §M30 A3)
+
+> **New in 0.5.0.** `CREATE`, `ALTER` and `DROP SCHEMA`, `ALTER TABLE …
+> SET SCHEMA`, names with a schema in every statement, `search_path`,
+> `USAGE` and `CREATE` on a schema.
+
+A schema is a namespace within a database: `app.orders` and
+`billing.orders` are two tables.  Every database has `public`, where a
+name without a schema goes unless `search_path` says otherwise.
+
+```sql
+CREATE SCHEMA app;                          -- [IF NOT EXISTS] [AUTHORIZATION role]
+CREATE TABLE app.orders (id bigint PRIMARY KEY, total numeric);
+SET search_path TO app, public;
+SELECT * FROM orders;                       -- app.orders
+ALTER TABLE orders SET SCHEMA public;       -- its indexes and owned sequences too
+ALTER SCHEMA app RENAME TO shop;
+ALTER SCHEMA shop OWNER TO ann;
+DROP SCHEMA shop CASCADE;                   -- RESTRICT, the default: 2BP01 unless empty
+```
+
+**What is in one**: tables of every shape (partitions, streams, queues,
+collections, memory stores, chunk tables, materialized views, foreign
+tables), sequences, indexes, enum types, property graphs, `CREATE
+STATISTICS`.  An index and a constraint are in their table's schema.
+Models, roles, secrets and servers are the database's, in no schema.  A
+statement names any of them `schema.name`; a function that takes a name
+as text (`nextval('app.s')`, `stream_wait('app.events', …)`) too.
+
+**`search_path`** (`SET [LOCAL] search_path TO a, b`, `RESET`, `SHOW`;
+`"$user", public` by default, `$user` being the schema named as the
+current role) says where a name without a schema is looked for, in order,
+and its first schema that exists is where something new is made
+(`current_schema()`, `current_schemas(implicit)`).  A schema on it that is
+not there, or that the role may not use, is passed over; with none left,
+making something is `3F000`.  It is part of the transaction: `ROLLBACK`
+and `ROLLBACK TO` take a `SET` back, `SET LOCAL` ends with the block.  A
+PostgreSQL client may ask for it as it connects (`currentSchema` in a JDBC
+URL, `options=-csearch_path=app`), and `RESET` and `DISCARD ALL` then go
+back to that.
+
+**Names are resolved once**, as a statement begins: each name it writes
+without a schema is given the one the path finds it in, and what runs —
+and what is stored: foreign keys, defaults, policies, materialized views,
+a prepared or live query's plan — names its schema.  Nothing stored
+depends on a later `search_path`; the same text run under another path is
+another statement.  A session with the usual path whose user has no
+schema of the same name pays one look into the catalog cache.
+
+**Privileges**: `USAGE` on a schema to reach what is in it — beside the
+object's own privilege — and `CREATE` to make something there (`GRANT …
+ON SCHEMA app TO ann`); its owner has both.  A schema is made by who has
+`CREATE` on the database.  `PUBLIC` has `USAGE` on `public`, and it is
+asked for now.  `GRANT … ON ALL TABLES | SEQUENCES IN SCHEMA app`, `ALTER
+DEFAULT PRIVILEGES IN SCHEMA app GRANT …`.  A role that owns a schema is
+not dropped (`2BP01`).
+
+> **Changed in 0.5.0.** `REVOKE USAGE ON SCHEMA public FROM PUBLIC` takes
+> effect; it was recorded and not asked for.
+
+**Reserved** (`42939`): names that begin with `pg_`, `nc_catalog`,
+`information_schema`, `recurring`; the name of an attached server is
+taken (`42P06`).  `public` cannot be dropped, renamed or given away.
+
+**In the catalog**: `nc_catalog.schemas` has every schema and its owner;
+each view of things that are in a schema has `schema_name` as its last
+column (`nc_catalog.foreign_keys` also `referenced_schema`), its other
+names without a schema, and a text — a definition, a plan, an error —
+writes `app.orders`.  `ncsql`'s `\dt`, `\d app.orders` and `\dn` show
+them, `psql`'s and `information_schema` as PostgreSQL's do.
+
+**GraphQL, REST, gRPC's table services, `nucleus codegen` and MongoDB's
+protocol** serve the tables of `public`.  SQL sent through any of them,
+and MCP's tools, reach every schema.
+
+A column may be written with its table's schema (`app.orders.id`,
+`app.orders.*`): it is that table's alone, so two tables of one name join
+without aliases.
+
+> **Changed in 0.5.0.** The schema before `table.column` is checked
+> (`42P01` for another's); it was passed over.  `RETURNING t.*` of a table
+> that is not there is refused too.
+
+**Refused for now** (`0A000`): `CREATE SCHEMA` with objects in the same
+statement, `ALTER TYPE … SET SCHEMA`, and `ALTER SCHEMA … RENAME` while an
+enum type, a foreign table or a property graph is in it.
+
+**How it is kept.**  Inside, a relation's name is one text: `orders` for
+`public`'s — so nothing stored before schemas changes by a byte — and
+`app`, U+001F, `orders` for another's; no name may contain U+001F
+(`42602`).  A schema's record is `00 2B <name>`: its owner.  A release
+before 0.5.0 opens such a database, reads and writes `public`'s tables as
+ever, and sees the others under names that hold that character, which no
+statement of its can write by accident; its checks (a foreign key from
+one of them) hold.  It knows no `USAGE`, and lists no made schema.
 
 ## 9. Server (`nucleus-server`)
 
@@ -12552,10 +12665,10 @@ time); a table's owner is its maker (`nc_catalog.tables.owner`, table
 record version 7).
 
 **Privileges** (`privileges.rs`): `GRANT privilege [(columns)], … | ALL
-ON [TABLE] t, … | ALL TABLES IN SCHEMA public | SCHEMA s | FUNCTION f
+ON [TABLE] t, … | ALL TABLES | SEQUENCES IN SCHEMA s | SCHEMA s | FUNCTION f
 [(args)] | TYPE t | DATABASE nucleus TO role | PUBLIC, … [WITH GRANT
 OPTION]`, `REVOKE [GRANT OPTION FOR] … FROM …` (on a table also from its
-columns), `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA public] GRANT
+columns), `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT
 | REVOKE … ON TABLES …`.  Each object has an ACL — written out on its
 first `GRANT` or `REVOKE`, until then its kind's default: the owner has
 everything; `PUBLIC` may `EXECUTE` functions, use types and schema

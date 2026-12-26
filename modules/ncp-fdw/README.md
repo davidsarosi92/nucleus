@@ -59,7 +59,7 @@ CREATE FOREIGN TABLE big_orders SERVER hq OPTIONS (table_name 'orders');
   nullability); anything else (`nc_catalog.tables`, say) by a statement's
   result columns.
   `IMPORT FOREIGN SCHEMA public` imports every table; an enum column is
-  imported as text.
+  imported as text.  Any other schema of a server of 0.5.0 on, too.
 - **Errors** keep the remote SQLSTATE (both ends are nucleus); a failed
   connection is `08006`.
 - **Every wait bounded** by the statement's time left

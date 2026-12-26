@@ -357,7 +357,7 @@ pub(crate) fn create(
         crate::models::count_tokens(&*txn, m, &["a"])?;
     }
     // The table, as SQL: the documents' key, the chunk's columns.
-    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let q = |s: &str| crate::definitions::ident(s);
     let mut defs = Vec::new();
     let mut keys = Vec::new();
     for &k in &src.primary_key {
@@ -381,7 +381,7 @@ pub(crate) fn create(
     {
         defs.push(format!("{} {ty} NOT NULL", q(n)));
     }
-    let fk = format!("{name}_document_fkey");
+    let fk = format!("{}_document_fkey", crate::schemas::plain(name));
     let key = keys.join(", ");
     let sql = format!(
         "CREATE TABLE {} ({}, PRIMARY KEY ({key}, position), CONSTRAINT {} FOREIGN KEY ({key}) REFERENCES {} ({}) ON DELETE CASCADE ON UPDATE CASCADE)",

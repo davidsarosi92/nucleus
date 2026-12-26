@@ -20,7 +20,7 @@ pub struct Error {
 impl Error {
     /// The same error with `hint`.
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
+        self.hint = Some(crate::schemas::for_people(hint.into()));
         self
     }
 }
@@ -34,7 +34,11 @@ macro_rules! codes {
             $(
                 #[doc = concat!("An error with SQLSTATE ", $code, ".")]
                 pub fn $fn(message: impl Into<String>) -> Self {
-                    Self { code: $code, message: message.into(), hint: None }
+                    Self {
+                        code: $code,
+                        message: crate::schemas::for_people(message.into()),
+                        hint: None,
+                    }
                 }
             )*
         }
@@ -114,6 +118,8 @@ codes! {
     undefined_database => "3D000",
     duplicate_database => "42P04",
     invalid_name => "42602",
+    reserved_name => "42939",
+    duplicate_schema => "42P06",
     snapshot_too_old => "72000",
     sync_conflict => "23N01",
     internal => "XX000",

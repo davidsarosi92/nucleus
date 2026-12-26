@@ -350,6 +350,7 @@ pub fn create(txn: &mut dyn KvTxn, def: &CreateGraph) -> Result<()> {
             def.name
         )));
     }
+    crate::schemas::holds_new(&*txn, &def.name)?;
     let mut elements: Vec<Element> = Vec::new();
     for (d, edge) in def
         .vertices
@@ -402,7 +403,10 @@ fn element(
     before: &[Element],
 ) -> Result<Element> {
     let table = catalog::table(txn, &d.table)?;
-    let alias = d.alias.clone().unwrap_or_else(|| d.table.clone());
+    let alias = d
+        .alias
+        .clone()
+        .unwrap_or_else(|| crate::schemas::plain(&d.table).to_string());
     let column = |c: &str| -> Result<String> {
         table.column(c).map(|_| c.to_string()).ok_or_else(|| {
             Error::undefined_column(format!(
@@ -594,7 +598,7 @@ pub fn definition(g: &Graph) -> String {
     let list = |v: &[String]| v.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
     let element = |e: &Element| {
         let mut s = ident(&e.table);
-        if e.alias != e.table {
+        if e.alias != crate::schemas::plain(&e.table) {
             s.push_str(&format!(" AS {}", ident(&e.alias)));
         }
         s.push_str(&format!(" KEY ({})", list(&e.key)));

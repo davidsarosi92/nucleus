@@ -41,6 +41,7 @@ use crate::ext::Registry;
 use crate::lexer::{Token, tokenize_spans};
 use crate::policies::{self, Policy};
 use crate::privileges::{self, Kind};
+use crate::schemas;
 
 /// `ALTER TABLE table change`.
 pub(crate) fn alter_table(
@@ -51,7 +52,9 @@ pub(crate) fn alter_table(
 ) -> Result<()> {
     // A property graph's definition names its tables and columns.
     match change {
-        TableChange::Rename(_) => crate::graphs::check_unused(&*txn, table, None)?,
+        TableChange::Rename(_) | TableChange::SetSchema(_) => {
+            crate::graphs::check_unused(&*txn, table, None)?
+        }
         TableChange::RenameColumn { from, .. } => {
             crate::graphs::check_unused(&*txn, table, Some(from))?
         }
@@ -67,6 +70,7 @@ pub(crate) fn alter_table(
             // The sequences its columns own follow.
             crate::sequences::follow_rename(txn, table, None, to)
         }
+        TableChange::SetSchema(schema) => set_schema(txn, reg, table, schema),
         TableChange::RenameConstraint { from, to } => rename_constraint(txn, table, from, to),
         TableChange::RenameColumn { from, to } => {
             for t in family(&*txn, table, "rename a column of")? {
@@ -281,21 +285,30 @@ fn is_column(
     match i.checked_sub(1).map(|p| &toks[p].0) {
         Some(Token::Op("::")) => false,
         Some(t) if t.is("as") => false,
-        Some(Token::Op(".")) => i >= 2 && name_of(&toks[i - 2].0) == Some(table),
+        Some(Token::Op(".")) => {
+            i >= 2 && name_of(&toks[i - 2].0) == Some(crate::schemas::plain(table))
+        }
         _ => true,
     }
 }
 
-/// Whether token `i` names table `table`: a qualifier (`t.c`), or what
-/// `FROM` or `JOIN` reads.
+/// Whether token `i` names table `table`: a qualifier (`t.c`), what
+/// `FROM` or `JOIN` reads, or the name after its schema (`s.t`).  A table
+/// of another schema than `public` is read only with it.
 fn is_table(toks: &[(Token, std::ops::Range<usize>)], i: usize, table: &str) -> bool {
-    if name_of(&toks[i].0) != Some(table) {
+    let (schema, name) = crate::schemas::split(table);
+    if name_of(&toks[i].0) != Some(name) {
         return false;
     }
     let after_dot = i > 0 && matches!(toks[i - 1].0, Token::Op("."));
+    if after_dot {
+        return i >= 2
+            && name_of(&toks[i - 2].0) == Some(schema)
+            && !(i >= 3 && matches!(toks[i - 3].0, Token::Op(".")));
+    }
     let qualifies = matches!(toks.get(i + 1).map(|t| &t.0), Some(Token::Op(".")));
     let read = i > 0 && (toks[i - 1].0.is("from") || toks[i - 1].0.is("join"));
-    !after_dot && (qualifies || read)
+    qualifies || (read && schema == crate::schemas::PUBLIC)
 }
 
 /// `sql` with column `from` of `table` renamed `to`.
@@ -305,7 +318,31 @@ fn rename_column_in(sql: &str, table: &str, from: &str, to: &str) -> Result<Stri
 
 /// `sql` with table `from` renamed `to`.
 fn rename_table_in(sql: &str, from: &str, to: &str) -> Result<String> {
-    replace(sql, to, |toks, i| is_table(toks, i, from))
+    use crate::schemas::{plain, schema_of};
+    let toks = tokenize_spans(sql)?;
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for i in 0..toks.len() {
+        if !is_table(&toks, i, from) {
+            continue;
+        }
+        // Written with its schema, or alone; what `FROM` reads takes the
+        // new one's, a qualifier only the new name.
+        let with_schema = i >= 2
+            && matches!(toks[i - 1].0, Token::Op("."))
+            && name_of(&toks[i - 2].0) == Some(schema_of(from));
+        let first = if with_schema { i - 2 } else { i };
+        let qualifies = matches!(toks.get(i + 1).map(|t| &t.0), Some(Token::Op(".")));
+        out.push_str(&sql[at..toks[first].1.start]);
+        out.push_str(&if qualifies && !with_schema {
+            crate::definitions::ident(plain(to))
+        } else {
+            crate::definitions::ident(to)
+        });
+        at = toks[i].1.end;
+    }
+    out.push_str(&sql[at..]);
+    Ok(out)
 }
 
 /// Whether `sql` may name column `column` of `table`.
@@ -460,6 +497,14 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
         {
             *parent = to.to_string();
         }
+        if let Some(m) = &mut o.materialized {
+            m.query = rename_table_in(&m.query, from, to)?;
+            if let Some(c) = &mut m.continuous
+                && c.source == from
+            {
+                c.source = to.to_string();
+            }
+        }
         if o != before {
             catalog::update_table(txn, &o)?;
         }
@@ -479,6 +524,96 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
         }
     }
     crate::tokens::rename_table(txn, from, to)
+}
+
+/// `ALTER TABLE table SET SCHEMA schema`: with its indexes, its
+/// statistics, the sequences its columns own and a queue's dead letters.
+fn set_schema(txn: &mut dyn KvTxn, reg: &Registry, table: &str, schema: &str) -> Result<()> {
+    let to = schemas::qualified(schema, schemas::plain(table));
+    let t = catalog::table(&*txn, table)?;
+    if to == t.name {
+        return Err(Error::duplicate_table(format!(
+            "table \"{}\" is already in schema \"{schema}\"",
+            schemas::plain(table)
+        )));
+    }
+    schemas::holds_new(&*txn, &to)?;
+    if crate::sequences::get(&*txn, &to)?.is_some() || crate::foreign::table(&*txn, &to)?.is_some()
+    {
+        return Err(Error::duplicate_table(format!(
+            "relation \"{to}\" already exists"
+        )));
+    }
+    rename_table(txn, reg, table, &to)?;
+    crate::sequences::follow_rename(txn, table, None, &to)?;
+    let mut t = catalog::table(&*txn, &to)?;
+    let moved = |name: &str| schemas::qualified(schema, schemas::plain(name));
+    let taken = |name: &str| Error::duplicate_table(format!("relation \"{name}\" already exists"));
+    let mut names: Vec<&mut String> = t.indexes.iter_mut().map(|i| &mut i.name).collect();
+    names.extend(t.primary_key_name.as_mut());
+    for name in names {
+        let new = moved(name);
+        if new != *name && catalog::index_name_taken(&*txn, &new)? {
+            return Err(taken(&new));
+        }
+        *name = new;
+    }
+    for st in &mut t.statistics {
+        let new = moved(&st.name);
+        if new != st.name && catalog::find_statistic(&*txn, &new)?.is_some() {
+            return Err(taken(&new));
+        }
+        st.name = new;
+    }
+    catalog::update_table(txn, &t)?;
+    for s in crate::sequences::owned(&*txn, &to, None)? {
+        let rename = crate::sequences::AlterSequence::Rename(moved(&s.name));
+        crate::sequences::alter(txn, &s.name, &rename, false)?;
+    }
+    if let Some(q) = &t.queue
+        && let Some(dead) = catalog::tables(&*txn)?.into_iter().find(|d| d.id == q.dead)
+        && schemas::schema_of(&dead.name) == schemas::schema_of(table)
+    {
+        set_schema(txn, reg, &dead.name, schema)?;
+    }
+    Ok(())
+}
+
+/// `ALTER SCHEMA from RENAME TO to`: its tables and sequences moved to a
+/// schema of the new name, the old one's record gone.
+pub(crate) fn rename_schema(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    for (kind, name) in schemas::contents(&*txn, from)? {
+        // (Columns hold a type's name; a graph its tables'.)
+        if matches!(kind, "type" | "foreign table" | "property graph") {
+            return Err(Error::feature(format!(
+                "cannot rename schema \"{from}\": it has {kind} {}, which cannot be renamed yet",
+                schemas::shown(&name)
+            )));
+        }
+    }
+    schemas::rename_record(txn, reg, from, to)?;
+    for t in catalog::tables(&*txn)? {
+        // (A queue's dead letters went with it.)
+        if schemas::schema_of(&t.name) == from && catalog::get_table(&*txn, &t.name)?.is_some() {
+            crate::graphs::check_unused(&*txn, &t.name, None)?;
+            set_schema(txn, reg, &t.name, to)?;
+        }
+    }
+    for s in crate::sequences::all(&*txn)? {
+        if schemas::schema_of(&s.name) == from {
+            let rename = crate::sequences::AlterSequence::Rename(schemas::qualified(
+                to,
+                schemas::plain(&s.name),
+            ));
+            crate::sequences::alter(txn, &s.name, &rename, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// `ALTER TABLE t RENAME COLUMN from TO to`, on one table.
@@ -552,10 +687,12 @@ fn rename_column(
 /// or a unique index.
 fn rename_constraint(txn: &mut dyn KvTxn, table: &str, from: &str, to: &str) -> Result<()> {
     let mut t = catalog::table(&*txn, table)?;
+    // An index's (a key's, a UNIQUE's) is in the table's schema.
+    let own = |name: &str| crate::schemas::beside(table, name);
     let taken = t.checks.iter().any(|(n, _)| n == to)
         || t.foreign_keys.iter().any(|f| f.name == to)
-        || t.indexes.iter().any(|i| i.name == to)
-        || t.is_key_constraint(to);
+        || t.indexes.iter().any(|i| i.name == own(to))
+        || t.is_key_constraint(&own(to));
     if taken {
         return Err(Error::duplicate_object(format!(
             "constraint \"{to}\" for relation \"{table}\" already exists"
@@ -587,11 +724,11 @@ fn rename_constraint(txn: &mut dyn KvTxn, table: &str, from: &str, to: &str) -> 
         }
         return catalog::update_table(txn, &t);
     }
-    if t.is_key_constraint(from) {
-        return rename_key(txn, t, to);
+    if t.is_key_constraint(&own(from)) {
+        return rename_key(txn, t, &own(to));
     }
-    if t.indexes.iter().any(|i| i.name == from && i.unique) {
-        return rename_index(txn, from, to, false);
+    if t.indexes.iter().any(|i| i.name == own(from) && i.unique) {
+        return rename_index(txn, &own(from), &own(to), false);
     }
     Err(Error::undefined_object(format!(
         "constraint \"{from}\" of relation \"{table}\" does not exist"

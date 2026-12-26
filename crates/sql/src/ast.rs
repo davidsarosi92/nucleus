@@ -713,6 +713,39 @@ pub enum Statement {
         /// `OPTIONS (…)`: each table's.
         options: Vec<(String, String)>,
     },
+    /// `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION owner]`
+    /// (PLAN.md §M30 A3).
+    CreateSchema {
+        /// Its name.
+        name: String,
+        /// Its owner (its maker without `AUTHORIZATION`).
+        owner: Option<String>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+    },
+    /// `DROP SCHEMA [IF EXISTS] name, … [CASCADE | RESTRICT]`.
+    DropSchema {
+        /// The schemas.
+        names: Vec<String>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// `CASCADE`: what is in them goes too.
+        cascade: bool,
+    },
+    /// `ALTER SCHEMA name RENAME TO new`.
+    RenameSchema {
+        /// The schema.
+        name: String,
+        /// Its new name.
+        to: String,
+    },
+    /// `ALTER SCHEMA name OWNER TO role`.
+    SchemaOwner {
+        /// The schema.
+        name: String,
+        /// Its new owner.
+        owner: String,
+    },
     /// `CREATE SEQUENCE [IF NOT EXISTS] name options` (issue #23).
     CreateSequence {
         /// Its name.
@@ -805,11 +838,13 @@ pub enum Statement {
         /// A `REVOKE`.
         revoke: bool,
     },
-    /// `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA public] GRANT |
+    /// `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s, …] GRANT |
     /// REVOKE … ON TABLES …`.
     AlterDefaultPrivileges {
         /// `FOR ROLE r` (`None`: the current role).
         for_role: Option<String>,
+        /// `IN SCHEMA s, …` (none: in every schema).
+        schemas: Vec<String>,
         /// The privileges (`None`: `ALL`).
         privileges: Option<u32>,
         /// Roles, or `public`.
@@ -1037,6 +1072,15 @@ pub enum Statement {
         name: String,
         /// Value, as text.
         value: String,
+    },
+    /// `SET [LOCAL] search_path = …`, `RESET search_path` — the
+    /// transaction's, as in PostgreSQL: a rollback undoes it.
+    SetPath {
+        /// The path as [`crate::schemas::path_text`] writes it; `None`: the
+        /// default.
+        path: Option<String>,
+        /// `LOCAL`: until the transaction ends.
+        local: bool,
     },
     /// `RESET name`, `RESET ALL` (`None`).
     Reset(Option<String>),
@@ -2570,6 +2614,9 @@ pub enum TableChange {
         /// `UNSPLIT`.
         unsplit: bool,
     },
+    /// `SET SCHEMA s`: the table, its indexes and the sequences its
+    /// columns own.
+    SetSchema(String),
     /// `RENAME [COLUMN] a TO b`.
     RenameColumn {
         /// The column.
@@ -2668,9 +2715,10 @@ fn set_tables(s: &SetExpr, out: &mut Vec<String>) {
 
 fn ref_tables(t: &TableRef, out: &mut Vec<String>) {
     match t {
-        TableRef::Table { name, .. } => {
-            if !out.contains(name) {
-                out.push(name.clone());
+        TableRef::Table { schema, name, .. } => {
+            let name = crate::schemas::with_schema(schema.as_deref(), name);
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
         TableRef::Subquery { query, .. } => query_tables(query, out),

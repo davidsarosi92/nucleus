@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The table services are those of the tables in `public`; `Query` and
+  `Subscribe` reach every schema, by the user's `search_path` (§M30 A3).
+
 ## 0.1.3 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

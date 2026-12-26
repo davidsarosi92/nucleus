@@ -240,6 +240,7 @@ pub fn create(
     name: &str,
     labels: &[String],
 ) -> Result<()> {
+    crate::schemas::holds_new(&*txn, name)?;
     if reg.type_named(name).is_some() || get(&*txn, name)?.is_some() {
         return Err(Error::duplicate_object(format!(
             "type \"{name}\" already exists"

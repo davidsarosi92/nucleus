@@ -66,9 +66,21 @@ struct Schema {
 }
 
 fn read(b: &mut Backend, only: Option<&[String]>) -> Result<Schema> {
+    // (Those of `public`: a server from before 0.5.0 has no others, and
+    // does not say.)
+    let (and, only_public) = match b.has_schemas() {
+        true => (
+            " AND schema_name = 'public'",
+            " WHERE schema_name = 'public'",
+        ),
+        false => ("", ""),
+    };
     let names: Vec<String> = rows(
         b,
-        "SELECT name FROM nc_catalog.tables WHERE name NOT IN (SELECT partition FROM nc_catalog.partitions) ORDER BY name",
+        &format!(
+            "SELECT name FROM nc_catalog.tables WHERE name NOT IN \
+             (SELECT partition FROM nc_catalog.partitions{only_public}){and} ORDER BY name"
+        ),
     )?
     .into_iter()
     .filter_map(|r| r[0].clone())
@@ -80,7 +92,10 @@ fn read(b: &mut Backend, only: Option<&[String]>) -> Result<Schema> {
     }
     let cols = rows(
         b,
-        "SELECT table_name, name, type, nullable FROM nc_catalog.columns ORDER BY table_name, position",
+        &format!(
+            "SELECT table_name, name, type, nullable FROM nc_catalog.columns{only_public} \
+             ORDER BY table_name, position"
+        ),
     )?;
     let mut tables = Vec::new();
     for name in names {
@@ -858,7 +873,14 @@ fn write(out: Option<String>, text: String) -> Result<()> {
 /// describes them), as `.proto` text.
 fn proto(b: &mut Backend, only: Option<&[String]>) -> Result<String> {
     use nucleus_grpc::tables;
-    let rows = rows(b, tables::SCHEMA_SQL)?
+    let sql = if b.has_schemas() {
+        tables::SCHEMA_SQL.to_string()
+    } else {
+        tables::SCHEMA_SQL
+            .replace("t.schema_name = 'public' AND ", "")
+            .replace(" WHERE schema_name = 'public'", "")
+    };
+    let rows = rows(b, &sql)?
         .into_iter()
         .map(|r| std::array::from_fn(|i| r.get(i).cloned().flatten()))
         .collect();

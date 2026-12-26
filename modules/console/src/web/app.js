@@ -183,16 +183,27 @@
 
   async function loadTables() {
     const r = await backend.query(
-      "SELECT name, analyzed_rows FROM nc_catalog.tables ORDER BY name;" +
-      "SELECT table_name, name, type, in_primary_key FROM nc_catalog.columns ORDER BY table_name, position", 10000);
+      "SELECT name, analyzed_rows, schema_name FROM nc_catalog.tables ORDER BY schema_name <> 'public', schema_name, name;" +
+      "SELECT table_name, name, type, in_primary_key, schema_name FROM nc_catalog.columns ORDER BY schema_name, table_name, position", 10000);
     if (!r.ok || r.results.length < 2) {
       known = [];
       tables.replaceChildren(h("div", { class: "empty" }, r.error ? r.error.message : "No tables."));
       return;
     }
     const cols = {};
-    for (const [t, name, type, key] of r.results[1].rows) (cols[t] = cols[t] || []).push({ name, type, key: key === "t" });
-    known = r.results[0].rows.map(([name, rows]) => ({ name, rows, cols: cols[name] || [] }));
+    // (A table of a schema besides `public` is shown, and written, with it.)
+    const word = (n) => /^[a-z_][a-z0-9_]*$/.test(n) ? n : '"' + n.replace(/"/g, '""') + '"';
+    const full = (schema, name) => schema === "public" ? name : schema + "." + name;
+    for (const [t, name, type, key, s] of r.results[1].rows) {
+      const k = JSON.stringify([s, t]);
+      (cols[k] = cols[k] || []).push({ name, type, key: key === "t" });
+    }
+    known = r.results[0].rows.map(([name, rows, s]) => ({
+      name: full(s, name),
+      sql: s === "public" ? word(name) : word(s) + "." + word(name),
+      rows,
+      cols: cols[JSON.stringify([s, name])] || [],
+    }));
     drawTables();
   }
 
@@ -207,7 +218,7 @@
     }
     tables.replaceChildren(...shown.map((t) => {
       const isOpen = open.has(t.name);
-      const quoted = /^[a-z_][a-z0-9_]*$/.test(t.name) ? t.name : '"' + t.name.replace(/"/g, '""') + '"';
+      const quoted = t.sql;
       return h("div", { class: "table" },
         h("div", { class: "name", onclick: () => { isOpen ? open.delete(t.name) : open.add(t.name); drawTables(); } },
           h("span", {}, isOpen ? "▾" : "▸"), h("span", {}, t.name),

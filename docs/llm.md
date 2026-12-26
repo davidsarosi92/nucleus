@@ -223,6 +223,13 @@ it), `ALTER [COLUMN] c SET DEFAULT … | DROP DEFAULT | SET NOT NULL | DROP
 NOT NULL`; `ALTER INDEX i RENAME TO j`.  A rename keeps what names the
 table or column (foreign keys, checks, generated columns, index
 expressions, policies, grants).
+
+**Schemas:** `CREATE SCHEMA app`; then `app.orders` in any statement, or
+`SET search_path TO app, public` for names without one.  `ALTER TABLE t
+SET SCHEMA app`, `ALTER SCHEMA a RENAME TO b`, `DROP SCHEMA app CASCADE`.
+A role needs `USAGE` on a schema (`GRANT USAGE ON SCHEMA app TO r`)
+beside the table's privilege, and `CREATE` to make tables in it.  The
+views of `nc_catalog` have `schema_name`.
 The whole schema as SQL: `SELECT definition FROM nc_catalog.definitions
 ORDER BY position` (or `nucleus dump --schema <dir>`) — each object's
 creating statement, as it is now.  Schema changes as versioned files:

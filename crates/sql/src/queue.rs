@@ -65,7 +65,7 @@ pub const OWN: [&str; 6] = [
 pub const DEAD_OWN: [&str; 4] = ["task_id", "attempts", "error", "priority"];
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 /// Whether `t` is a queue.
@@ -160,7 +160,12 @@ pub(crate) fn create(
             continue;
         }
         match k.as_str() {
-            "dead_letter" => dead = v.clone(),
+            "dead_letter" => {
+                dead = match v.contains(['.', '"']) {
+                    true => crate::schemas::of_text(v)?,
+                    false => crate::schemas::beside(name, v),
+                }
+            }
             "engine" => rest.push((k.clone(), v.clone())),
             _ => {
                 return Err(Error::invalid_parameter(format!(

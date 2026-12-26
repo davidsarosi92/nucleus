@@ -90,7 +90,7 @@ fn lit(s: &str) -> String {
 }
 
 fn ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 fn parsed(text: &str, what: &str) -> Result<T> {

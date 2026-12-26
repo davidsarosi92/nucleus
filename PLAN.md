@@ -22940,6 +22940,35 @@ has the feature), DOCS, changelog.
 - **A3 — schemas.**  `CREATE SCHEMA`, qualified names, `search_path`,
   `USAGE` and `CREATE` on a schema, the catalog's and `pg-compat`'s
   columns telling the truth.
+  ✅ 2026-12-26 (DOCS §8.54): `schemas`.  Decisions:
+  - *A name is one text inside:* `t` for `public`'s, so nothing stored
+    changes by a byte and no gate is needed; schema, U+001F, name for
+    another's.  The other way — a schema id beside each name — would have
+    touched every record and every one of the ~200 places that look a
+    table up.  Where a name leaves the engine (`Error`, the catalog's
+    views, a plan's text) it is written `schema.name`, in one place each.
+  - *The path is applied to the statement's text,* not its tree: the
+    parser notes the place of each name (`Mention`), `resolve` writes the
+    schema in and the result is parsed.  A tree walk would need every
+    statement's every name kept right by hand; the parser is the one place
+    that knows them all, and texts are what is stored, planned by and
+    cached by, so the path is part of every key without a word about it.
+    Only a session whose path can matter pays for it.
+  - *A name found nowhere* is given a schema nobody can make, so it is
+    refused where it is used, with that statement's own error, and shown
+    as it was written.
+  - *An older release* (0.4.8 tried): reads and writes `public`, sees the
+    rest under names with a control character, corrupts nothing.
+  Found on the way, by running every script of the kit again inside a
+  schema: names the engine makes up (a partition's index, a check, a dead
+  letter queue, a graph's alias) were built on the whole name; and beside
+  schemas, `migrate diff`'s `down` dropped a `serial` column's sequence
+  twice; `b.t.id` was answered with `a.t`'s column (a column's schema
+  was passed over: now `column_of` asks it).  Not done: `CREATE SCHEMA`
+  with elements, `ALTER TYPE … SET SCHEMA`, renaming a schema that
+  has an enum, a foreign table or a property graph (`0A000`); the drivers'
+  metadata (JDBC, ADO.NET, Django, Hibernate, Dart) list the tables of all
+  schemas by name alone.
 - **A4 — foreign keys** `NOT VALID` / `VALIDATE CONSTRAINT`, and
   `DEFERRABLE`, checked at the commit (`SET CONSTRAINTS`).
 - **A5 — row-level `FOR UPDATE`, then `SKIP LOCKED`.**  Today a locking

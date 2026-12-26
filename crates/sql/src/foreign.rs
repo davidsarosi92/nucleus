@@ -1559,6 +1559,7 @@ pub fn create_table(
             "relation \"{name}\" already exists"
         )));
     }
+    crate::schemas::holds_new(&*txn, name)?;
     let s = existing_server(&*txn, server_name)?;
     privileges::Checker::new().require(
         &*txn,
@@ -1693,7 +1694,7 @@ pub fn analyze(
 }
 
 /// Names an attachment cannot take: the schemas of nucleus's own.
-const RESERVED_SCHEMAS: [&str; 5] = [
+pub(crate) const RESERVED_SCHEMAS: [&str; 5] = [
     "public",
     "pg_catalog",
     "information_schema",
@@ -1736,6 +1737,11 @@ pub fn attach(
     if RESERVED_SCHEMAS.contains(&name) {
         return Err(Error::invalid_schema(format!(
             "\"{name}\" is a schema of nucleus's own: attach under another name"
+        )));
+    }
+    if crate::schemas::get(&*txn, name)?.is_some() {
+        return Err(Error::duplicate_schema(format!(
+            "schema \"{name}\" already exists: attach under another name"
         )));
     }
     if attached(&*txn, name)?.is_some() {
@@ -1888,8 +1894,10 @@ pub fn import_schema(
     remote: &str,
     server_name: &str,
     filter: &ImportFilter,
+    into: &str,
     options: &[(String, String)],
 ) -> Result<Vec<String>> {
+    crate::schemas::holds_new(&*txn, &crate::schemas::qualified(into, ""))?;
     let s = existing_server(&*txn, server_name)?;
     privileges::Checker::new().require(
         &*txn,
@@ -1926,10 +1934,10 @@ pub fn import_schema(
         if !wanted {
             continue;
         }
-        if object_exists(&*txn, &rt.name)? {
+        let name = crate::schemas::qualified(into, &rt.name);
+        if object_exists(&*txn, &name)? {
             return Err(Error::duplicate_table(format!(
-                "relation \"{}\" already exists",
-                rt.name
+                "relation \"{name}\" already exists"
             )));
         }
         let mut topts = rt.options.clone();
@@ -1939,7 +1947,7 @@ pub fn import_schema(
             }
         }
         let t = ForeignTable {
-            name: rt.name.clone(),
+            name,
             server: server_name.to_string(),
             owner: user.clone(),
             columns: rt.columns,

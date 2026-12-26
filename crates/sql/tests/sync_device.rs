@@ -70,6 +70,39 @@ fn devices() -> (Session, Session) {
     (server, device)
 }
 
+/// A table in a schema: the exchange names it with its schema, and the
+/// device makes both.
+#[test]
+fn a_table_in_a_schema_syncs() {
+    let (mut s, mut d) = devices();
+    run(
+        &mut s,
+        "CREATE SCHEMA app; CREATE TABLE app.todos (id int PRIMARY KEY, title text); \
+         CREATE TABLE todos (id int PRIMARY KEY); INSERT INTO todos VALUES (77); \
+         INSERT INTO app.todos VALUES (1, 'milk')",
+    );
+    run(&mut d, "SYNC SHAPE mine AS SELECT * FROM app.todos");
+    let req = one(&mut d, "SYNC REQUEST", &[]);
+    assert!(!req.render().contains("u001f"), "{}", req.render());
+    let ans = one(&mut s, "SYNC $1", &[Value::Text(req.render())]);
+    assert!(!ans.render().contains("u001f"), "{}", ans.render());
+    apply(&mut d, Value::Text(ans.render()));
+    assert_eq!(texts(&mut d, "SELECT * FROM app.todos"), ["1 milk"]);
+    run(&mut d, "INSERT INTO app.todos VALUES (2, 'eggs')");
+    run(
+        &mut s,
+        "UPDATE app.todos SET title = 'oat milk' WHERE id = 1",
+    );
+    round(&mut d, &mut s);
+    for x in [&mut s, &mut d] {
+        assert_eq!(
+            texts(x, "SELECT * FROM app.todos ORDER BY id"),
+            ["1 oat milk", "2 eggs"]
+        );
+    }
+    assert_eq!(texts(&mut s, "SELECT * FROM todos"), ["77"]);
+}
+
 #[test]
 fn a_device_holds_its_shape_and_its_writes_reach_the_server() {
     let (mut s, mut d) = devices();

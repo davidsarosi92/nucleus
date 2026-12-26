@@ -1,0 +1,139 @@
+# Schemas as PostgreSQL's catalogs tell them (PLAN.md §M30 A3).
+
+statement ok
+CREATE SCHEMA slt_app
+
+statement ok
+CREATE TABLE slt_app.t (id int PRIMARY KEY, v text, CONSTRAINT v_long CHECK (v <> 'x'))
+
+statement ok
+CREATE TABLE slt_t2 (id int PRIMARY KEY, t int CONSTRAINT to_app REFERENCES slt_app.t)
+
+statement ok
+CREATE TABLE slt_app.slt_t2 (id int PRIMARY KEY)
+
+statement ok
+CREATE INDEX t_v ON slt_app.t (v)
+
+statement ok
+CREATE SEQUENCE slt_app.s
+
+query T
+SELECT nspname FROM pg_namespace WHERE nspname LIKE 'slt%'
+----
+slt_app
+
+query TTT
+SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'slt_app' ORDER BY 2
+----
+slt_app s S
+slt_app slt_t2 r
+slt_app slt_t2_pkey i
+slt_app t r
+slt_app t_pkey i
+slt_app t_v i
+
+query TT
+SELECT schemaname, tablename FROM pg_tables WHERE tablename LIKE 'slt%' OR schemaname LIKE 'slt%' ORDER BY 1, 2
+----
+public slt_t2
+slt_app slt_t2
+slt_app t
+
+query TTTT
+SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'slt_app' ORDER BY 3
+----
+slt_app slt_t2 slt_t2_pkey CREATE UNIQUE INDEX slt_t2_pkey ON slt_app.slt_t2 USING btree (id)
+slt_app t t_pkey CREATE UNIQUE INDEX t_pkey ON slt_app.t USING btree (id)
+slt_app t t_v CREATE INDEX t_v ON slt_app.t USING btree (v)
+
+query TT
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = 'slt_app' ORDER BY 2
+----
+slt_app slt_t2
+slt_app t
+
+query TTT
+SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = 'slt_app' ORDER BY 2, ordinal_position
+----
+slt_app slt_t2 id
+slt_app t id
+slt_app t v
+
+query TTTT
+SELECT constraint_schema, table_schema, table_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'slt_app' AND constraint_name NOT LIKE '%not_null' ORDER BY 3, 4
+----
+slt_app slt_app slt_t2 PRIMARY KEY
+slt_app slt_app t CHECK
+slt_app slt_app t PRIMARY KEY
+
+query T
+SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'slt%'
+----
+slt_app
+
+query TT
+SELECT n.nspname, conname FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = 'slt_app' AND contype <> 'n' ORDER BY 2
+----
+slt_app slt_t2_pkey
+slt_app t_pkey
+slt_app v_long
+
+query T
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'to_app'
+----
+FOREIGN KEY (t) REFERENCES slt_app.t(id)
+
+query TT
+SELECT oid::regclass, relname FROM pg_class WHERE relname IN ('t', 'slt_t2') ORDER BY relnamespace <> 2200, relname
+----
+slt_t2 slt_t2
+slt_app.slt_t2 slt_t2
+slt_app.t t
+
+query BB
+SELECT pg_table_is_visible('slt_app.t'::regclass), pg_table_is_visible('slt_t2'::regclass)
+----
+false true
+
+statement error 42P01
+SELECT 't'::regclass
+
+statement ok
+SET search_path TO slt_app, public
+
+query TT
+SELECT oid::regclass, relname FROM pg_class WHERE relname IN ('t', 'slt_t2') ORDER BY relnamespace <> 2200, relname
+----
+public.slt_t2 slt_t2
+slt_t2 slt_t2
+t t
+
+query BB
+SELECT pg_table_is_visible('t'::regclass), pg_table_is_visible('public.slt_t2'::regclass)
+----
+true false
+
+query T
+SELECT relname FROM pg_class WHERE oid = 't'::regclass
+----
+t
+
+statement ok
+SET search_path TO DEFAULT
+
+query T
+SELECT relnamespace::regnamespace::text FROM pg_class WHERE relname = 't_v'
+----
+slt_app
+
+statement ok
+DROP TABLE slt_t2
+
+statement ok
+DROP SCHEMA slt_app CASCADE
+
+query I
+SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'slt_app'
+----
+0

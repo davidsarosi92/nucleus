@@ -58,7 +58,7 @@ const TA: DataType = DataType::Array(&DataType::Text);
 const F: DataType = DataType::Float;
 
 const DEFS: &[(&str, &[(&str, DataType)])] = &[
-    ("schemas", &[("name", T), ("description", T)]),
+    ("schemas", &[("name", T), ("description", T), ("owner", T)]),
     (
         "tables",
         &[
@@ -724,6 +724,113 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
     ),
 ];
 
+/// The views whose rows are about something in a schema, and the columns
+/// that name it or what is beside it (its index, its table): these show
+/// plain names, their schema in a last column, `schema_name`.  A relation
+/// any other column or text names is shown with its schema (`app.orders`;
+/// `public`'s without).
+const IN_SCHEMAS: &[(&str, &[&str])] = &[
+    ("tables", &["name"]),
+    ("partitions", &["table_name", "partition"]),
+    ("segments", &["table_name"]),
+    ("policies", &["table_name"]),
+    ("definitions", &["name", "table_name"]),
+    ("ranges", &["table_name"]),
+    ("index_advice", &["table_name"]),
+    ("foreign_tables", &["name"]),
+    ("foreign_columns", &["table_name"]),
+    ("sequences", &["name"]),
+    ("chunk_tables", &["table_name"]),
+    ("collections", &["name"]),
+    ("streams", &["name"]),
+    ("queues", &["name"]),
+    ("consumers", &["stream"]),
+    ("sync_outbox", &["table_name"]),
+    ("embedding_jobs", &["table_name"]),
+    ("columns", &["table_name"]),
+    ("indexes", &["table_name", "name"]),
+    ("constraints", &["table_name", "name"]),
+    ("foreign_keys", &["table_name"]),
+    ("statistics", &["table_name"]),
+    ("statistics_objects", &["table_name", "name"]),
+    ("column_groups", &["table_name"]),
+    ("dependencies", &["table_name"]),
+    ("enums", &["type"]),
+    ("property_graphs", &["name"]),
+    ("grants", &["object"]),
+];
+
+/// The view whose rows name another relation too, in columns of its own.
+const FOREIGN_KEYS: &str = "foreign_keys";
+
+/// `rows` of `view` as they are shown: see [`IN_SCHEMAS`].
+fn with_schemas(view: &str, columns: &[(&str, DataType)], rows: &mut [Row]) {
+    use crate::schemas::split;
+    let at = |name: &str| columns.iter().position(|(n, _)| *n == name);
+    let own: Vec<usize> = IN_SCHEMAS
+        .iter()
+        .find(|(v, _)| *v == view)
+        .map(|(_, cols)| cols.iter().filter_map(|c| at(c)).collect())
+        .unwrap_or_default();
+    let referenced = (view == FOREIGN_KEYS)
+        .then(|| at("referenced_table"))
+        .flatten();
+    // The schema of a name, taken off it.
+    let take = |v: &mut Value| match v {
+        Value::Text(t) => {
+            let (schema, name) = split(t);
+            let (schema, name) = (schema.to_string(), name.to_string());
+            *t = name;
+            Value::Text(schema)
+        }
+        _ => Value::Null,
+    };
+    for row in rows {
+        // (A schema, a model, a server or a cast is in none.)
+        let kind = match view {
+            "definitions" => Some(&row[1]),
+            "grants" => Some(&row[0]),
+            _ => None,
+        };
+        let outside = matches!(kind, Some(Value::Text(k)) if matches!(
+            k.as_str(),
+            "schema" | "model" | "ordering" | "operator" | "cast" | "secret" | "function"
+                | "foreign server" | "database"
+        ));
+        let mut schema = Value::Null;
+        for &c in &own {
+            // (An empty catalog field stays so.)
+            let whole = row[c].clone();
+            let s = take(&mut row[c]);
+            if schema == Value::Null && !outside {
+                schema = s;
+            } else if s != Value::Null && s != schema {
+                // (A partition in another schema than its table's.)
+                row[c] = whole;
+            }
+        }
+        let other = referenced.map(|c| take(&mut row[c]));
+        for v in row.iter_mut() {
+            show(v);
+        }
+        if !own.is_empty() {
+            row.push(schema);
+        }
+        row.extend(other);
+    }
+}
+
+/// Every engine's name in `v`'s texts as people write it.
+pub(crate) fn show(v: &mut Value) {
+    match v {
+        Value::Text(t) if t.contains(crate::schemas::SEPARATOR) => {
+            *t = crate::schemas::for_people(std::mem::take(t));
+        }
+        Value::Array(items) => items.iter_mut().for_each(show),
+        _ => {}
+    }
+}
+
 /// An `nc_catalog` view.
 struct NcView {
     name: &'static str,
@@ -740,14 +847,24 @@ impl CatalogView for NcView {
     }
 
     fn columns(&self) -> Vec<(String, DataType)> {
-        self.columns
+        let mut out: Vec<(String, DataType)> = self
+            .columns
             .iter()
             .map(|(n, t)| ((*n).to_string(), *t))
-            .collect()
+            .collect();
+        if IN_SCHEMAS.iter().any(|(v, _)| *v == self.name) {
+            out.push(("schema_name".into(), T));
+        }
+        if self.name == FOREIGN_KEYS {
+            out.push(("referenced_schema".into(), T));
+        }
+        out
     }
 
     fn rows(&self, cx: &CallContext<'_>) -> Result<Vec<Row>> {
-        rows(self.name, cx.txn(), cx.registry())
+        let mut out = rows(self.name, cx.txn(), cx.registry())?;
+        with_schemas(self.name, self.columns, &mut out);
+        Ok(out)
     }
 }
 
@@ -767,6 +884,9 @@ pub fn type_text(c: &Column) -> String {
         (DataType::Ext(t), Some(n), _) => format!("{}({n})", t.name()),
         (DataType::Timestamp, ..) => "timestamp".into(),
         (DataType::TimestampTz, ..) => "timestamptz".into(),
+        (t, ..) if t.name().contains(crate::schemas::SEPARATOR) => {
+            crate::definitions::ident(t.name())
+        }
         (t, ..) => t.name().into(),
     }
 }
@@ -807,7 +927,14 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
     match name {
         "schemas" => {
             for s in registry.schemas() {
-                out.push(vec![text(s.name.clone()), text(s.description.clone())]);
+                out.push(vec![
+                    text(s.name.clone()),
+                    text(s.description.clone()),
+                    Value::Null,
+                ]);
+            }
+            for s in crate::schemas::all(txn)? {
+                out.push(vec![text(s.name), text(""), text(s.owner)]);
             }
         }
         "tables" => {

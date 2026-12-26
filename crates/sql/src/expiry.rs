@@ -78,7 +78,7 @@ fn expire_rows(kv: &Arc<dyn Kv>, reg: &Registry, table: Option<&str>, now: i64) 
         if table.is_some_and(|n| n != t.name) {
             continue;
         }
-        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let q = |s: &str| crate::definitions::ident(s);
         let column = &t.columns[c];
         // The cutoff in the column's own type.
         let cutoff = match column.ty {

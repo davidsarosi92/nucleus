@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tables in another schema than `public` are listed with it (§M30 A3).
+
 ## 0.1.5 — 2026-12-24 (preview)
 
 - A session ended from another one (`nc_end_session`) is let go at once,

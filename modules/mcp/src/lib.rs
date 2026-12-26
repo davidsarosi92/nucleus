@@ -189,6 +189,37 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// Not `0` where the database's catalog names schemas (from 0.5.0 on), and
+/// no error where it does not: `owner` is then the outer query's.
+const SCHEMAS: &str = "SELECT (SELECT count(*) FROM nc_catalog.schemas WHERE owner IS DISTINCT FROM '') \
+     AS n FROM (SELECT '' AS owner) AS none";
+
+/// How the catalog's names are read, a table's schema with it (`app.t`)
+/// unless that is `public`.
+#[derive(Clone, Copy)]
+struct Names {
+    /// Of a view of tables.
+    name: &'static str,
+    /// Of what has a `table_name`.
+    table: &'static str,
+    /// A foreign key's `referenced_table`.
+    referenced: &'static str,
+}
+
+const PLAIN: Names = Names {
+    name: "name",
+    table: "table_name",
+    referenced: "referenced_table",
+};
+
+const WITH_SCHEMAS: Names = Names {
+    name: "(CASE schema_name WHEN 'public' THEN name ELSE schema_name || '.' || name END)",
+    table: "(CASE schema_name WHEN 'public' THEN table_name \
+            ELSE schema_name || '.' || table_name END)",
+    referenced: "(CASE referenced_schema WHEN 'public' THEN referenced_table \
+                 ELSE referenced_schema || '.' || referenced_table END)",
+};
+
 /// The answer to a message that is not JSON.
 pub fn parse_error(e: &serde_json::Error) -> Json {
     error(Json::Null, -32700, &format!("parse error: {e}"))
@@ -199,6 +230,8 @@ pub struct Server<'a> {
     db: &'a mut dyn Database,
     options: Options,
     prepared: bool,
+    /// Once asked for ([`Server::names`]).
+    names: Option<Names>,
 }
 
 /// Why a tool call failed: the database's error, or the call's.
@@ -222,6 +255,7 @@ impl<'a> Server<'a> {
             db,
             options,
             prepared: false,
+            names: None,
         }
     }
 
@@ -623,12 +657,49 @@ impl<'a> Server<'a> {
         Ok(objects(answers))
     }
 
+    /// How this database's catalog names tables.
+    fn names(&mut self) -> Result<Names, Failure> {
+        if let Some(n) = self.names {
+            return Ok(n);
+        }
+        let found = self.objects(SCHEMAS)?;
+        let none = found
+            .first()
+            .and_then(|o| o.get("n"))
+            .is_none_or(|n| n.as_i64() == Some(0) || n.as_str() == Some("0"));
+        let n = if none { PLAIN } else { WITH_SCHEMAS };
+        self.names = Some(n);
+        Ok(n)
+    }
+
+    /// The table a tool was given (`t`, or `schema.t`), for a statement.
+    fn table_ref(&mut self, table: &str) -> Result<String, Failure> {
+        let Some((schema, name)) = table.split_once('.') else {
+            return Ok(ident(table));
+        };
+        // (A name may have a dot of its own.)
+        let named = self.names()?.name;
+        let own = self.objects(&format!(
+            "SELECT name FROM nc_catalog.tables WHERE {named} = name AND name = {}",
+            literal(table)
+        ))?;
+        Ok(if own.is_empty() {
+            format!("{}.{}", ident(schema), ident(name))
+        } else {
+            ident(table)
+        })
+    }
+
     /// A foreign table's description (PLAN.md §M24 X11): its server, its
     /// connector, its columns — read where it is, at a query's cost.
     fn foreign_table(&mut self, table: &str) -> Result<Option<Json>, Failure> {
         let t = literal(table);
+        let Names {
+            name, table: of, ..
+        } = self.names()?;
         let mut found = self.objects(&format!(
-            "SELECT name, server, wrapper, owner FROM nc_catalog.foreign_tables WHERE name = {t}"
+            "SELECT {name} AS name, server, wrapper, owner FROM nc_catalog.foreign_tables \
+             WHERE {name} = {t}"
         ))?;
         if found.is_empty() {
             return Ok(None);
@@ -639,7 +710,7 @@ impl<'a> Server<'a> {
             "columns".into(),
             Json::from(self.objects(&format!(
                 "SELECT name, type, nullable FROM nc_catalog.foreign_columns \
-                 WHERE table_name = {t} ORDER BY position"
+                 WHERE {of} = {t} ORDER BY position"
             ))?),
         );
         Ok(Some(Json::Object(d)))
@@ -653,7 +724,10 @@ impl<'a> Server<'a> {
             o.get(k).and_then(Json::as_str).unwrap_or("").to_string()
         };
         let mut out = Vec::new();
-        for t in self.objects("SELECT name, comment FROM nc_catalog.tables ORDER BY name")? {
+        let named = self.names()?.name;
+        for t in self.objects(&format!(
+            "SELECT {named} AS name, comment FROM nc_catalog.tables ORDER BY 1"
+        ))? {
             let name = text(&t, "name");
             let comment = text(&t, "comment");
             out.push(json!({
@@ -663,9 +737,9 @@ impl<'a> Server<'a> {
                 "mimeType": "application/json",
             }));
         }
-        for t in self
-            .objects("SELECT name, server, wrapper FROM nc_catalog.foreign_tables ORDER BY name")?
-        {
+        for t in self.objects(&format!(
+            "SELECT {named} AS name, server, wrapper FROM nc_catalog.foreign_tables ORDER BY 1"
+        ))? {
             let name = text(&t, "name");
             out.push(json!({
                 "uri": format!("nucleus://table/{}", uri_part(&name)),
@@ -709,10 +783,12 @@ impl<'a> Server<'a> {
                 return Err(ToolError::Call(format!("no foreign server named {name}")));
             }
             let mut d = found.remove(0);
+            let named = self.names()?.name;
             d.insert(
                 "tables".into(),
                 Json::from(self.objects(&format!(
-                    "SELECT name, columns FROM nc_catalog.foreign_tables WHERE server = {n} ORDER BY name"
+                    "SELECT {named} AS name, columns FROM nc_catalog.foreign_tables \
+                     WHERE server = {n} ORDER BY 1"
                 ))?),
             );
             return Ok(Json::Object(d));
@@ -781,27 +857,38 @@ impl Server<'_> {
                 .ok_or_else(|| ToolError::Call(format!("{name} needs \"{key}\" (a string)")))
         };
         match name {
-            "list_tables" => Ok(json!({
-                "tables": self.objects(
-                    "SELECT name, comment, analyzed_rows AS rows FROM nc_catalog.tables ORDER BY name",
-                )?,
-                "foreign_tables": self.objects(
-                    "SELECT name, server, wrapper, columns FROM nc_catalog.foreign_tables ORDER BY name",
-                )?,
-            })),
+            "list_tables" => {
+                let named = self.names()?.name;
+                Ok(json!({
+                    "tables": self.objects(&format!(
+                        "SELECT {named} AS name, comment, analyzed_rows AS rows \
+                         FROM nc_catalog.tables ORDER BY 1"
+                    ))?,
+                    "foreign_tables": self.objects(&format!(
+                        "SELECT {named} AS name, server, wrapper, columns \
+                         FROM nc_catalog.foreign_tables ORDER BY 1"
+                    ))?,
+                }))
+            }
             "describe_table" => {
                 let table = text("table")?;
                 let t = literal(&table);
+                let Names {
+                    name: named,
+                    table: of,
+                    referenced,
+                } = self.names()?;
                 let mut found = self.objects(&format!(
-                    "SELECT name, comment, analyzed_rows AS rows, primary_key, owner, row_security \
-                     FROM nc_catalog.tables WHERE name = {t}"
+                    "SELECT {named} AS name, comment, analyzed_rows AS rows, primary_key, owner, \
+                     row_security FROM nc_catalog.tables WHERE {named} = {t}"
                 ))?;
                 if found.is_empty() {
                     if let Some(f) = self.foreign_table(&table)? {
                         return Ok(f);
                     }
                     // The database's own error, with its hint (the name meant).
-                    self.read_only(&format!("SELECT * FROM {} LIMIT 0", ident(&table)))?;
+                    let target = self.table_ref(&table)?;
+                    self.read_only(&format!("SELECT * FROM {target} LIMIT 0"))?;
                     return Err(ToolError::Call(format!("no table named {table}")));
                 }
                 let mut d = found.remove(0);
@@ -809,28 +896,28 @@ impl Server<'_> {
                     "columns".into(),
                     Json::from(self.objects(&format!(
                         "SELECT name, type, nullable, default_expr AS \"default\", comment \
-                         FROM nc_catalog.columns WHERE table_name = {t} ORDER BY position"
+                         FROM nc_catalog.columns WHERE {of} = {t} ORDER BY position"
                     ))?),
                 );
                 d.insert(
                     "indexes".into(),
                     Json::from(self.objects(&format!(
                         "SELECT name, columns, is_unique AS \"unique\", is_primary AS \"primary\" \
-                         FROM nc_catalog.indexes WHERE table_name = {t} ORDER BY index_id"
+                         FROM nc_catalog.indexes WHERE {of} = {t} ORDER BY index_id"
                     ))?),
                 );
                 d.insert(
                     "foreign_keys".into(),
                     Json::from(self.objects(&format!(
-                        "SELECT name, columns, referenced_table, referenced_columns, on_delete, on_update \
-                         FROM nc_catalog.foreign_keys WHERE table_name = {t} ORDER BY name"
+                        "SELECT name, columns, {referenced} AS referenced_table, referenced_columns, on_delete, on_update \
+                         FROM nc_catalog.foreign_keys WHERE {of} = {t} ORDER BY name"
                     ))?),
                 );
                 d.insert(
                     "referenced_by".into(),
                     Json::from(self.objects(&format!(
-                        "SELECT table_name, name, columns FROM nc_catalog.foreign_keys \
-                         WHERE referenced_table = {t} ORDER BY table_name, name"
+                        "SELECT {of} AS table_name, name, columns FROM nc_catalog.foreign_keys \
+                         WHERE {referenced} = {t} ORDER BY 1, name"
                     ))?),
                 );
                 Ok(Json::Object(d))
@@ -839,13 +926,14 @@ impl Server<'_> {
                 let table = text("table")?;
                 let limit = args.get("limit").and_then(Json::as_u64).unwrap_or(5);
                 let limit = limit.clamp(1, self.options.max_rows as u64);
-                let answers =
-                    self.read_only(&format!("SELECT * FROM {} LIMIT {limit}", ident(&table)))?;
+                let target = self.table_ref(&table)?;
+                let answers = self.read_only(&format!("SELECT * FROM {target} LIMIT {limit}"))?;
                 Ok(self.rows(answers))
             }
             "summarize_table" => {
                 let table = text("table")?;
-                Ok(json!({ "columns": self.objects(&format!("SUMMARIZE {}", ident(&table)))? }))
+                let target = self.table_ref(&table)?;
+                Ok(json!({ "columns": self.objects(&format!("SUMMARIZE {target}"))? }))
             }
             "query" => {
                 let sql = text("sql")?;
@@ -891,7 +979,7 @@ impl Server<'_> {
                     "REMEMBER {} FOR {} IN {}",
                     literal(&text("content")?),
                     literal(&text("subject")?),
-                    ident(&text("store")?)
+                    self.table_ref(&text("store")?)?
                 );
                 let opt = |key: &str| args.get(key).and_then(Json::as_str).map(literal);
                 if let Some(k) = opt("kind") {
@@ -926,9 +1014,9 @@ impl Server<'_> {
                 }))
             }
             "forget" if self.options.memory => {
+                let store = self.table_ref(&text("store")?)?;
                 let answers = self.run(&format!(
-                    "DELETE FROM {} WHERE id = {}",
-                    ident(&text("store")?),
+                    "DELETE FROM {store} WHERE id = {}",
                     literal(&text("id")?)
                 ))?;
                 let forgotten = match answers.first() {
@@ -953,6 +1041,7 @@ impl Server<'_> {
                         self.options.max_rows
                     )));
                 }
+                let store = self.table_ref(&text("store")?)?;
                 let as_of = args
                     .get("as_of")
                     .and_then(Json::as_u64)
@@ -961,8 +1050,7 @@ impl Server<'_> {
                 Ok(json!({
                     "memories": self.objects(&format!(
                         "SELECT id, kind, content, confidence, valid_from, valid_to, source \
-                         FROM {} AS OF COMMIT {as_of} WHERE CAST(id AS text) IN ({}) ORDER BY id",
-                        ident(&text("store")?),
+                         FROM {store} AS OF COMMIT {as_of} WHERE CAST(id AS text) IN ({}) ORDER BY id",
                         ids.join(", "),
                     ))?,
                 }))

@@ -4,6 +4,13 @@
 
 - `pg_index.indpred` and `pg_get_indexdef` show a partial index's
   predicate.
+- Schemas (§M30 A3): `pg_namespace`, `pg_class.relnamespace`,
+  `pg_tables`, `pg_indexes`, `pg_sequences`, `information_schema` and
+  `psql`'s `\dn`, `\dt app.*` tell the schemas made; `regclass` and
+  `pg_table_is_visible` follow `search_path`; a name without a schema is
+  folded to lower case and looked for on the path alone, as PostgreSQL's.
+- `search_path` asked for as the connection starts (pgjdbc's
+  `currentSchema`, `options=-csearch_path=…`) is the session's.
 
 ## 0.1.6 — 2026-12-24 (preview)
 

@@ -1129,7 +1129,11 @@ impl Plan {
                             [cond, rank] => format!("({cond}) {rank}"),
                             _ => String::new(),
                         };
-                        format!("Index Scan using {} on {} {what}", ix.name, table.name)
+                        format!(
+                            "Index Scan using {} on {} {what}",
+                            crate::schemas::plain(&ix.name),
+                            table.name
+                        )
                     }
                 };
                 // (Less the conditions its key range applies exactly.)

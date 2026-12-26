@@ -46,7 +46,7 @@ pub const RESULT: [&str; 2] = ["id", "action"];
 pub const DEFAULT_MERGE: f64 = 0.95;
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::definitions::ident(s)
 }
 
 fn literal(s: &str) -> String {
@@ -173,6 +173,7 @@ pub(crate) fn create(
 
 /// Table `name`, which must be a memory store.
 pub(crate) fn store(txn: &dyn KvTxn, name: &str) -> Result<(Table, MemorySpec)> {
+    let name = &crate::schemas::of_exact(name)?;
     let t = catalog::table(txn, name)?;
     match t.memory.clone() {
         Some(m) => Ok((t, m)),
@@ -193,6 +194,7 @@ const CURRENT: &str = "valid_to IS NULL AND (expires_at IS NULL OR expires_at > 
 /// statistics of those rows (`bm25_stats`, `bm25`), the vectors' nearness
 /// computed for each.
 pub(crate) fn recall_query(txn: &dyn KvTxn, name: &str) -> Result<ast::Query> {
+    let name = &crate::schemas::of_exact(name)?;
     let (table, spec) = store(txn, name)?;
     let content = format!("{name}_content");
     let text = if table.indexes.iter().any(|ix| ix.name == content) {

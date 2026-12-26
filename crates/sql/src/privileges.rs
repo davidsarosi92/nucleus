@@ -28,6 +28,7 @@ use nucleus_kv::KvTxn;
 use crate::access::Who;
 use crate::encoding::{Reader, Writer};
 use crate::error::{Error, Result};
+use crate::schemas;
 
 const ACLS: [u8; 2] = [0x00, 0x0C];
 const DEFAULTS: [u8; 2] = [0x00, 0x0D];
@@ -107,7 +108,7 @@ impl Kind {
         match self {
             Kind::Function => EXECUTE,
             Kind::Type => USAGE,
-            Kind::Schema if name == "public" => USAGE,
+            Kind::Schema if name == schemas::PUBLIC => USAGE,
             Kind::Database => CONNECT | TEMPORARY,
             _ => 0,
         }
@@ -250,7 +251,13 @@ fn decode(b: &[u8]) -> Result<Acl> {
 pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> {
     if !matches!(
         kind,
-        Kind::Table | Kind::Type | Kind::Secret | Kind::Model | Kind::Sequence | Kind::Server
+        Kind::Table
+            | Kind::Type
+            | Kind::Secret
+            | Kind::Model
+            | Kind::Sequence
+            | Kind::Server
+            | Kind::Schema
     ) {
         return Ok(None);
     }
@@ -261,6 +268,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
                 None => crate::foreign::table(txn, name)?.map(|t| t.owner),
             },
             Kind::Server => crate::foreign::server(txn, name)?.map(|s| s.owner),
+            Kind::Schema => schemas::get(txn, name)?.map(|s| s.owner),
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),
             Kind::Sequence => crate::sequences::get(txn, name)?.map(|s| s.owner),
@@ -391,6 +399,42 @@ fn defaults_key(role: &str, kind: Kind) -> Vec<u8> {
     k
 }
 
+/// Whose defaults a record in `schema` is of: the role and the schema, as
+/// one name (a role's name has no separator).
+fn defaults_in(role: &str, schema: &str) -> String {
+    format!("{role}{}{schema}", schemas::SEPARATOR)
+}
+
+/// The role and the schema (if for one) a defaults record is of.
+pub fn defaults_of(owner: &str) -> (&str, Option<&str>) {
+    match owner.split_once(schemas::SEPARATOR) {
+        Some((r, s)) => (r, Some(s)),
+        None => (owner, None),
+    }
+}
+
+/// Schema `name` is dropped: the default privileges for it go.
+pub fn forget_schema_defaults(txn: &mut dyn KvTxn, name: &str) -> Result<()> {
+    for (owner, kind, _) in all_defaults(&*txn)? {
+        if defaults_of(&owner).1 == Some(name) {
+            txn.delete(&defaults_key(&owner, kind))?;
+        }
+    }
+    Ok(())
+}
+
+/// Schema `from` is renamed `to`: the default privileges for it follow.
+pub fn rename_schema_defaults(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
+    for (owner, kind, acl) in all_defaults(&*txn)? {
+        let (role, schema) = defaults_of(&owner);
+        if schema == Some(from) {
+            put_default_acl(txn, &defaults_in(role, to), kind, &acl)?;
+            txn.delete(&defaults_key(&owner, kind))?;
+        }
+    }
+    Ok(())
+}
+
 /// What the objects `role` makes start with, beside its own privileges.
 pub fn default_acl(txn: &dyn KvTxn, role: &str, kind: Kind) -> Result<Acl> {
     txn.get(&defaults_key(role, kind))?
@@ -441,7 +485,14 @@ pub fn all_defaults(txn: &dyn KvTxn) -> Result<Vec<(String, Kind, Acl)>> {
 /// A new table's ACL: its owner's default privileges applied (nothing to
 /// store when there are none).
 pub fn on_create_table(txn: &mut dyn KvTxn, table: &str, owner: &str) -> Result<()> {
-    let extra = default_acl(&*txn, owner, Kind::Table)?;
+    // The owner's everywhere, and those for this schema.
+    let mut extra = default_acl(&*txn, owner, Kind::Table)?;
+    let here = defaults_in(owner, schemas::schema_of(table));
+    for (grantee, e) in default_acl(&*txn, &here, Kind::Table)? {
+        let into = extra.entry(grantee).or_default();
+        into.privileges |= e.privileges;
+        into.grantable |= e.grantable;
+    }
     if extra.is_empty() {
         return Ok(());
     }
@@ -566,6 +617,12 @@ impl Checker {
         if !self.within_ceiling(kind, name, privilege) {
             return Ok(false);
         }
+        // What is in a schema is reached through it: `USAGE` there too.
+        if matches!(kind, Kind::Table | Kind::Sequence | Kind::Type)
+            && !self.may_look_in(txn, schemas::schema_of(name))?
+        {
+            return Ok(false);
+        }
         let owner = self.owner_of(txn, kind, name)?;
         let acl = self.acl(txn, kind, name)?;
         Ok(self.subjects(txn)?.iter().all(|(roles, superuser)| {
@@ -583,6 +640,15 @@ impl Checker {
         }))
     }
 
+    /// Whether the current role has `USAGE` on `schema` (every role does on
+    /// `public`, unless it was revoked).
+    pub fn may_look_in(&self, txn: &dyn KvTxn, schema: &str) -> Result<bool> {
+        if self.who.superuser && self.who.ceiling.as_role.is_none() {
+            return Ok(true);
+        }
+        self.has(txn, Kind::Schema, schema, USAGE, None)
+    }
+
     /// Whether the session's ceiling ([`crate::access::Ceiling`]) lets it
     /// touch the object: with a table scope, no other table, and no table
     /// created.
@@ -598,6 +664,9 @@ impl Checker {
     /// Whether the current role has `privilege` on any column of a table
     /// (or the whole table).
     pub fn has_any_column(&self, txn: &dyn KvTxn, table: &str, privilege: u32) -> Result<bool> {
+        if !self.may_look_in(txn, schemas::schema_of(table))? {
+            return Ok(false);
+        }
         if self.has(txn, Kind::Table, table, privilege, None)? {
             return Ok(true);
         }
@@ -697,15 +766,21 @@ pub fn grant(
     grant_option: bool,
     revoke: bool,
 ) -> Result<()> {
-    let objects = match &target.all_in_schema {
-        Some(s) if s == "public" => crate::catalog::tables(&*txn)?
-            .into_iter()
-            .map(|t| t.name)
-            .collect(),
+    let objects: Vec<String> = match &target.all_in_schema {
         Some(s) => {
-            return Err(Error::invalid_schema(format!(
-                "schema \"{s}\" has no tables of its own"
-            )));
+            if !schemas::exists(&*txn, s)? {
+                return Err(schemas::missing(s));
+            }
+            let all: Vec<String> = if target.kind == Kind::Sequence {
+                let all = crate::sequences::all(&*txn)?;
+                all.into_iter().map(|q| q.name).collect()
+            } else {
+                let all = crate::catalog::tables(&*txn)?;
+                all.into_iter().map(|t| t.name).collect()
+            };
+            all.into_iter()
+                .filter(|n| schemas::schema_of(n) == s)
+                .collect()
         }
         None => target.objects.clone(),
     };
@@ -814,6 +889,7 @@ pub fn grant(
 pub fn alter_defaults(
     txn: &mut dyn KvTxn,
     for_role: Option<&str>,
+    in_schemas: &[String],
     privileges: Option<u32>,
     grantees: &[String],
     grant_option: bool,
@@ -827,21 +903,34 @@ pub fn alter_defaults(
         )));
     }
     let bits = privileges.unwrap_or(Kind::Table.privileges());
-    let mut acl = default_acl(&*txn, &role, Kind::Table)?;
-    for g in grantees {
-        let e = acl.entry(g.clone()).or_default();
-        if revoke {
-            e.privileges &= !bits;
-            e.grantable &= !bits;
-        } else {
-            e.privileges |= bits;
-            if grant_option {
-                e.grantable |= bits;
+    let mut of = Vec::new();
+    for schema in in_schemas {
+        if !schemas::exists(&*txn, schema)? {
+            return Err(schemas::missing(schema));
+        }
+        of.push(defaults_in(&role, schema));
+    }
+    if of.is_empty() {
+        of.push(role);
+    }
+    for owner in &of {
+        let mut acl = default_acl(&*txn, owner, Kind::Table)?;
+        for g in grantees {
+            let e = acl.entry(g.clone()).or_default();
+            if revoke {
+                e.privileges &= !bits;
+                e.grantable &= !bits;
+            } else {
+                e.privileges |= bits;
+                if grant_option {
+                    e.grantable |= bits;
+                }
             }
         }
+        acl.retain(|_, e| e.privileges != 0);
+        put_default_acl(txn, owner, Kind::Table, &acl)?;
     }
-    acl.retain(|_, e| e.privileges != 0);
-    put_default_acl(txn, &role, Kind::Table, &acl)
+    Ok(())
 }
 
 /// `42P01` / `42883` / `42704` if the object does not exist.
@@ -852,7 +941,7 @@ fn exists(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<()> {
                 || crate::foreign::table(txn, name)?.is_some()
         }
         Kind::Server => crate::foreign::server(txn, name)?.is_some(),
-        Kind::Schema => name == "public",
+        Kind::Schema => schemas::exists(txn, name)?,
         Kind::Database => name == DATABASE,
         Kind::Secret => crate::secrets::get(txn, name)?.is_some(),
         Kind::Model => crate::models::get(txn, name)?.is_some(),
@@ -885,6 +974,7 @@ pub fn held_by(txn: &dyn KvTxn, role: &str) -> Result<Vec<String>> {
         .map(|(k, n, _)| format!("privileges on {} {n}", k.word()))
         .collect();
     for (owner, _, acl) in all_defaults(txn)? {
+        let owner = defaults_of(&owner).0;
         if owner == role || acl.contains_key(role) {
             out.push(format!("default privileges of role {owner}"));
         }
@@ -905,9 +995,11 @@ pub fn rename_grantee(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
         if let Some(e) = &moved {
             acl.insert(to.to_string(), e.clone());
         }
-        if owner == from {
-            txn.delete(&defaults_key(from, kind))?;
-            put_default_acl(txn, to, kind, &acl)?;
+        let (role, schema) = defaults_of(&owner);
+        if role == from {
+            txn.delete(&defaults_key(&owner, kind))?;
+            let new = schema.map_or_else(|| to.to_string(), |s| defaults_in(to, s));
+            put_default_acl(txn, &new, kind, &acl)?;
         } else if moved.is_some() {
             put_default_acl(txn, &owner, kind, &acl)?;
         }
@@ -947,12 +1039,21 @@ pub fn authorize_ddl(
         Ok(())
     };
     let type_usage = |t: &SqlType| -> Result<()> {
-        if let SqlType::Named { name, .. } = t {
-            c.require(txn, Kind::Type, name, USAGE, None)?;
+        if let SqlType::Named { schema, name } = t {
+            let name = schemas::with_schema(schema.as_deref(), name);
+            c.require(txn, Kind::Type, &name, USAGE, None)?;
         }
         Ok(())
     };
     let _ = reg;
+    let create = |name: &str| schemas::require_create(&c, txn, name);
+    if let Statement::AlterTable {
+        change: crate::ast::TableChange::SetSchema(s),
+        ..
+    } = stmt
+    {
+        create(&schemas::qualified(s, ""))?;
+    }
     match stmt {
         Statement::CreateTable {
             name,
@@ -960,7 +1061,7 @@ pub fn authorize_ddl(
             constraints,
             ..
         } => {
-            c.require(txn, Kind::Schema, "public", CREATE, None)?;
+            create(name)?;
             // (A table referencing itself is its maker's.)
             let other = |r: &crate::ast::References| r.table != *name;
             for col in columns {
@@ -979,13 +1080,18 @@ pub fn authorize_ddl(
                 }
             }
         }
-        Statement::CreateTableAs { .. } | Statement::CreateMaterializedView { .. } => {
+        Statement::CreateTableAs { name, .. } | Statement::CreateMaterializedView { name, .. } => {
             // (The query's reads are checked as it binds.)
-            c.require(txn, Kind::Schema, "public", CREATE, None)?;
+            create(name)?;
         }
-        Statement::CreateChunkTable { source, column, .. } => {
+        Statement::CreateChunkTable {
+            name,
+            source,
+            column,
+            ..
+        } => {
             // A table of the source's texts, and a foreign key to it.
-            c.require(txn, Kind::Schema, "public", CREATE, None)?;
+            create(name)?;
             c.require(txn, Kind::Table, source, SELECT, Some(column))?;
             let parent = crate::catalog::table(txn, source)?;
             for &k in &parent.primary_key {
@@ -998,17 +1104,43 @@ pub fn authorize_ddl(
                 )?;
             }
         }
-        Statement::CreateEnum { .. }
-        | Statement::CreateMemoryStore { .. }
-        | Statement::CreateCollection { .. }
-        | Statement::CreateStream { .. }
-        | Statement::CreateQueue { .. }
-        | Statement::CreateSequence { .. } => {
-            c.require(txn, Kind::Schema, "public", CREATE, None)?
+        Statement::CreateEnum { name, .. }
+        | Statement::CreateMemoryStore { name, .. }
+        | Statement::CreateCollection { name, .. }
+        | Statement::CreateStream { name, .. }
+        | Statement::CreateQueue { name, .. }
+        | Statement::CreatePartition { name, .. }
+        | Statement::CreateSequence { name, .. } => create(name)?,
+        Statement::CreatePropertyGraph(def) if schemas::schema_of(&def.name) != "public" => {
+            create(&def.name)?
         }
+        Statement::CreateSchema { .. } => c.require(txn, Kind::Database, DATABASE, CREATE, None)?,
+        Statement::DropSchema { names, .. } => {
+            for name in names {
+                if schemas::get(txn, name)?.is_some() {
+                    c.require_owner(txn, Kind::Schema, name)?;
+                }
+            }
+        }
+        Statement::SchemaOwner { name, .. } => {
+            if schemas::get(txn, name)?.is_some() {
+                c.require_owner(txn, Kind::Schema, name)?;
+            }
+        }
+        Statement::RenameSchema { name, .. } => {
+            if schemas::get(txn, name)?.is_some() {
+                c.require_owner(txn, Kind::Schema, name)?;
+                c.require(txn, Kind::Database, DATABASE, CREATE, None)?;
+            }
+        }
+        Statement::AlterSequence {
+            name,
+            action: crate::sequences::AlterSequence::Rename(to),
+            ..
+        } if schemas::schema_of(name) != schemas::schema_of(to) => create(to)?,
         // A feed shows every row its table writes: its owner's to make.
-        Statement::CreateChangefeed { table, .. } => {
-            c.require(txn, Kind::Schema, "public", CREATE, None)?;
+        Statement::CreateChangefeed { name, table, .. } => {
+            create(name)?;
             if crate::catalog::get_table(txn, table)?.is_some() {
                 c.require_owner(txn, Kind::Table, table)?;
             }
@@ -1040,9 +1172,8 @@ pub fn authorize_ddl(
                 }
             }
         }
-        Statement::CreateForeignTable { .. } | Statement::ImportForeignSchema { .. } => {
-            c.require(txn, Kind::Schema, "public", CREATE, None)?
-        }
+        Statement::CreateForeignTable { name, .. } => create(name)?,
+        Statement::ImportForeignSchema { into, .. } => create(&schemas::qualified(into, ""))?,
         Statement::DropForeignTable { names, .. } => {
             for name in names {
                 if crate::foreign::table(txn, name)?.is_some() {

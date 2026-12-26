@@ -392,7 +392,11 @@ pub fn build(
             n.to_string()
         }
         None => {
-            let base = format!("{}_{}_fkey", child.name, columns.join("_"));
+            let base = format!(
+                "{}_{}_fkey",
+                crate::schemas::plain(&child.name),
+                columns.join("_")
+            );
             let used = taken(child);
             let mut n = base.clone();
             let mut i = 1;
