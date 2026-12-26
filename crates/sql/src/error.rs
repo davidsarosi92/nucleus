@@ -113,6 +113,7 @@ codes! {
     configuration_limit => "53400",
     too_many_connections => "53300",
     cant_change => "55P02",
+    lock_not_available => "55P03",
     invalid_grant => "0LP01",
     invalid_authorization => "28000",
     undefined_database => "3D000",

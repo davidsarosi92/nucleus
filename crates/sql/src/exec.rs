@@ -431,20 +431,14 @@ fn build_node<'a>(
             limit,
             offset,
         } => {
-            let e = env(&[], ctx, outer);
-            let count = |x: &Option<Expr>, what: &str| -> Result<Option<usize>> {
-                match x.as_ref().map(|x| x.eval(&e)).transpose()? {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::Int(n)) if n >= 0 => Ok(Some(n as usize)),
-                    Some(v) => Err(Error::invalid_parameter(format!(
-                        "{what} must not be negative or non-integer: {v}"
-                    ))),
-                }
+            let taken = ctx
+                .takes
+                .borrow_mut()
+                .remove(&(plan as *const Plan as usize));
+            let (limit, offset) = match taken {
+                Some(n) => (n, 0),
+                None => row_counts(limit.as_ref(), offset.as_ref(), ctx, outer)?,
             };
-            let (limit, offset) = (
-                count(limit, "LIMIT")?,
-                count(offset, "OFFSET")?.unwrap_or(0),
-            );
             // The rows it takes, for its input: a sort keeps only those (a
             // top-N), a scan reads on one thread (it stops early).
             if let Some(n) = limit
@@ -468,6 +462,29 @@ fn build_node<'a>(
                 None => Box::new(rows),
             }
         }
+        Plan::Lock { input, rows } => crate::locking::run(input, rows, ctx, outer)?,
+        Plan::Keyed {
+            table,
+            access,
+            filter,
+            ..
+        } => Box::new(scan(table, access, ctx, outer)?.filter_map(move |r| {
+            let (k, mut row) = match r {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            match filter
+                .as_ref()
+                .map_or(Ok(true), |f| f.holds(&env(&row, ctx, outer)))
+            {
+                Ok(true) => {
+                    row.push(Value::Bytea(k.into()));
+                    Some(Ok(row))
+                }
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
+            }
+        })),
         Plan::Distinct { input } => {
             // A store narrowing its rows may pass over a page's repeats.
             if ctx.txn.takes_fragments() {
@@ -2957,6 +2974,29 @@ const SEEK_ENTRIES: usize = 16;
 const PROBE: usize = 16;
 /// Lookups between probes.
 const PROBE_EVERY: usize = 1024;
+
+/// A `LIMIT`'s count (`None`: every row) and the rows its `OFFSET` skips.
+pub(crate) fn row_counts(
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+    ctx: &Ctx,
+    outer: Option<&Env>,
+) -> Result<(Option<usize>, usize)> {
+    let e = env(&[], ctx, outer);
+    let count = |x: Option<&Expr>, what: &str| -> Result<Option<usize>> {
+        match x.map(|x| x.eval(&e)).transpose()? {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Int(n)) if n >= 0 => Ok(Some(n as usize)),
+            Some(v) => Err(Error::invalid_parameter(format!(
+                "{what} must not be negative or non-integer: {v}"
+            ))),
+        }
+    };
+    Ok((
+        count(limit, "LIMIT")?,
+        count(offset, "OFFSET")?.unwrap_or(0),
+    ))
+}
 
 /// Rows (with keys) of `table` matching `filter`, as they are read.
 pub fn matching<'a>(

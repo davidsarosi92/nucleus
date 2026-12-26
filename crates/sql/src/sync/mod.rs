@@ -242,6 +242,7 @@ pub(crate) fn shape_query(text: &str) -> Result<(Statement, String)> {
         order_by,
         limit,
         offset,
+        locking: _, // (none: it were a `Locking`)
     } = &q;
     if with.is_some() || !order_by.is_empty() || limit.is_some() || offset.is_some() {
         return refuse("has no WITH, ORDER BY, LIMIT or OFFSET");

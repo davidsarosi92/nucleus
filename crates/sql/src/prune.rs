@@ -186,6 +186,12 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
             walk(input, wanted, out);
         }
         Plan::Limit { input, .. } => walk(input, wanted, out),
+        Plan::Lock { input, rows } => {
+            for e in rows.iter().flat_map(|r| &r.key) {
+                read(e, &mut wanted, 0);
+            }
+            walk(input, wanted, out);
+        }
         Plan::Distinct { input } => walk(input, all(input), out),
         // Its rows are copied whole (a filled row takes the group's keys).
         Plan::GapFill { input, .. } => walk(input, all(input), out),
@@ -231,7 +237,9 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
                 out.insert(plan as *const Plan as usize, wanted);
             }
         }
-        Plan::Values { .. }
+        // (Read whole: the key and every column.)
+        Plan::Keyed { .. }
+        | Plan::Values { .. }
         | Plan::Function { .. }
         | Plan::View { .. }
         | Plan::WorkTable { .. } => {}

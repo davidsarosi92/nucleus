@@ -385,6 +385,11 @@ PARTITION`.  `ALTER TABLE ev SET STORAGE POLICY (column AFTER interval
 COMMIT | ROLLBACK`.  Snapshot isolation (`SERIALIZABLE` on request).  On
 `40001` (a conflict with another transaction) run the transaction again;
 after an error in a block everything is `25P02` until `ROLLBACK`.
+`SELECT … FOR UPDATE [OF t] [NOWAIT | SKIP LOCKED]` holds the rows it
+returns (not with `DISTINCT`, `GROUP BY`, aggregates or `UNION`): nothing
+waits — another's change of a held row fails one of the two with `40001`,
+`NOWAIT` fails with `55P03` on a held row, `SKIP LOCKED` passes it over
+(not on a cluster).  For a new job queue use `CREATE QUEUE` and `TAKE`.
 
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
@@ -461,7 +466,7 @@ before a generation's queries records what each returned
 or no such operator for these types (cast) · `42601` syntax · `42804` type
 mismatch · `22P02` bad input for a type · `22003` out of range · `22012`
 division by zero · `23502` NULL in NOT NULL · `23505` duplicate key ·
-`23503` foreign key · `23514` CHECK · `42501` no privilege · `25P02` failed
+`23503` foreign key · `55P03` row held by another (`NOWAIT`) · `23514` CHECK · `42501` no privilege · `25P02` failed
 transaction (ROLLBACK) · `25006` read-only · `40001` conflict (retry) ·
 `57014` statement timeout · `0A000` not supported · `3D000` no such
 database (branch) · `42P04` the branch exists.

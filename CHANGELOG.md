@@ -44,6 +44,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `is_deferrable`, `is_deferred`.  A release before 0.5.0 refuses a table
   that has such a constraint, and writes to the tables it references; the
   others it opens as before.
+- `SELECT … FOR UPDATE SKIP LOCKED` (§M30 A5), on one server: workers
+  each take other rows of a table, without conflicts; under a `LIMIT` it
+  goes on past the rows others hold.  `NOWAIT` fails on a row another
+  transaction holds (`55P03`); locking clauses work in subqueries and
+  `WITH` queries.  On a cluster `SKIP LOCKED` is `0A000`.
+- **Changed:** `FOR UPDATE` and its weaker forms hold the rows returned,
+  not every row of the tables read.  They need the `UPDATE` privilege,
+  and are refused with `DISTINCT`, `GROUP BY`, aggregates, `UNION` and on
+  the nullable side of an outer join (`0A000`), as in PostgreSQL.
 - `USAGE` on schema `public` is asked for: `REVOKE USAGE ON SCHEMA public
   FROM PUBLIC` was recorded and had no effect.
 - `schema.table.column` and `schema.table.*` name that schema's table

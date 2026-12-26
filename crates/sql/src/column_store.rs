@@ -1219,6 +1219,17 @@ fn segment_row(
     Ok(row)
 }
 
+/// The row under `key` a premise of the commit, wherever it is: each key a
+/// change of it may write — the row copy's, the delta store's, the changed
+/// key and the marker of its segment's row.  (A merge that takes it into a
+/// segment meanwhile counts as a change.)
+fn row_premise(txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+    Ok(txn.premise(key)?
+        && txn.premise(&moved(t, key, DELTA))?
+        && txn.premise(&moved(t, key, CHANGED))?
+        && txn.premise(&marker_key(t, key))?)
+}
+
 /// Marks the live segment row under `key` deleted (if there is one);
 /// whether there was.
 fn mark(txn: &mut dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
@@ -2423,6 +2434,10 @@ impl TableStorage for ColumnStorage {
         Ok(())
     }
 
+    fn premise(&self, txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+        row_premise(txn, t, key)
+    }
+
     fn exists(&self, txn: &dyn KvTxn, t: &Table, key: &[u8], validated: bool) -> Result<bool> {
         if is_gathered(t, key) {
             return Ok(true);
@@ -2732,6 +2747,10 @@ impl TableStorage for HtapStorage {
     fn remove(&self, txn: &mut dyn KvTxn, t: &Table, key: &[u8]) -> Result<()> {
         RowStorage.remove(txn, t, key)?;
         Self::changed(txn, t, key)
+    }
+
+    fn premise(&self, txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+        row_premise(txn, t, key)
     }
 
     fn exists(&self, txn: &dyn KvTxn, t: &Table, key: &[u8], validated: bool) -> Result<bool> {

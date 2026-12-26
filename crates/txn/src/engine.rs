@@ -4201,6 +4201,23 @@ impl Transaction {
         self.get(key)
     }
 
+    /// Makes `key`, a row this transaction read, a premise of its commit,
+    /// as [`get_validated`](Self::get_validated) does — unless a commit
+    /// after its snapshot wrote it already, so that the commit would fail:
+    /// then `false`, and the key is no premise (a `SKIP LOCKED` passes the
+    /// row over instead, PLAN.md §M30 A5).
+    pub fn premise(&self, key: &[u8]) -> bool {
+        {
+            let recent = lock(&self.engine.recent);
+            let since = recent.since(self.start);
+            if since.wrote(key) || since.spanned(key) {
+                return false;
+            }
+        }
+        lock(&self.reads).keys.insert(key.to_vec());
+        true
+    }
+
     /// [`get`](Self::get) for each of `keys` (a few: a group of up to
     /// [`nucleus_storage::btree::GROUP`] is sought together), their values
     /// into `out` in their order.

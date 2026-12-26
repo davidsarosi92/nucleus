@@ -906,6 +906,15 @@ impl KvTxn for RangedTxn {
         self.inner.get_validated(key)
     }
 
+    fn premise(&self, key: &[u8]) -> Result<bool> {
+        self.route_key(key);
+        self.inner.premise(key)
+    }
+
+    fn tells_changes(&self) -> bool {
+        self.inner.tells_changes()
+    }
+
     fn scan_validated<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         Ok(Box::new(RangedScan {
             pieces: self.pieces(start, end, true),

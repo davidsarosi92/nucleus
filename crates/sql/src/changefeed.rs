@@ -395,6 +395,10 @@ impl TableStorage for Feeding {
         self.inner.exists(txn, t, key, validated)
     }
 
+    fn premise(&self, txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+        self.inner.premise(txn, t, key)
+    }
+
     fn get(
         &self,
         txn: &dyn KvTxn,

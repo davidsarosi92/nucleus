@@ -222,6 +222,7 @@ fn subject_text(
         order_by: vec![],
         limit: None,
         offset: None,
+        locking: Vec::new(),
     };
     let (mut rows, _) = run(txn, reg, &Statement::Query(q), params)?;
     let v = rows.pop().and_then(|mut r| r.pop()).unwrap_or(Value::Null);

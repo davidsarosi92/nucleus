@@ -250,6 +250,8 @@ struct Parser<'a> {
     queries: usize,
     /// `SELECT … INTO name`'s table: the statement is a `CREATE TABLE AS`.
     into: Option<String>,
+    /// Whether the statement's query has a locking clause, at any level.
+    locks: bool,
     /// Where an expression was found not to parse, and its error, when a
     /// form that may be another is tried again from before it
     /// ([`group_element`](Self::group_element)): read again at once, not
@@ -349,6 +351,7 @@ impl<'a> Parser<'a> {
             inner: 0,
             queries: 0,
             into: None,
+            locks: false,
             failed: Vec::new(),
             noted: None,
             with: Vec::new(),
@@ -4389,6 +4392,7 @@ impl<'a> Parser<'a> {
                 order_by: vec![],
                 limit: None,
                 offset: None,
+                locking: Vec::new(),
             }
         } else {
             self.query()?
@@ -4558,6 +4562,7 @@ impl<'a> Parser<'a> {
                         order_by: vec![],
                         limit: None,
                         offset: None,
+                        locking: Vec::new(),
                     })),
                 ));
             }
@@ -5234,6 +5239,7 @@ impl<'a> Parser<'a> {
             "limit",
             "offset",
             "fetch",
+            "for",
         ]
         .iter()
         .any(|k| match self.peek_at(close + 1) {
@@ -5257,13 +5263,8 @@ impl<'a> Parser<'a> {
     /// A statement that is a query — or, with `SELECT … INTO name`, the
     /// `CREATE TABLE name AS` of it (PostgreSQL's).
     fn query_statement(&mut self) -> Result<Statement> {
+        self.locks = false;
         let query = Box::new(self.query()?);
-        if self.locking_clause()? {
-            if self.into.is_some() {
-                return Err(self.error("SELECT … INTO with FOR UPDATE"));
-            }
-            return Ok(Statement::Locking(query));
-        }
         Ok(match self.into.take() {
             Some(name) => Statement::CreateTableAs {
                 name,
@@ -5273,45 +5274,66 @@ impl<'a> Parser<'a> {
                 options: vec![],
                 with_data: true,
             },
+            None if self.locks => Statement::Locking(query),
             None => Statement::Query(*query),
         })
     }
 
-    /// `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [OF t, …]
-    /// [NOWAIT]`, one or more: whether there was one.  `SKIP LOCKED` is
-    /// refused (nucleus does not lock rows; a queue claims them).
-    fn locking_clause(&mut self) -> Result<bool> {
-        let mut any = false;
-        while self.peek_kw("for")
-            && ["update", "no", "share", "key"]
+    /// Whether a locking clause comes: `FOR UPDATE` and the like.
+    fn peek_locking(&self) -> bool {
+        self.peek_kw("for")
+            && ["update", "no", "share", "key", "read"]
                 .iter()
                 .any(|k| self.peek_kw_at(1, k))
-        {
+    }
+
+    /// `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [OF t, …]
+    /// [NOWAIT | SKIP LOCKED]`, one or more, to `out` — or the standard's
+    /// `FOR READ ONLY`, which says nothing.
+    fn locking_clauses(&mut self, out: &mut Vec<Locking>) -> Result<()> {
+        use crate::claims::Strength;
+        while self.peek_locking() {
             self.pos += 1;
-            let ok = self.eat_kw("update")
-                || self.eat_kws(&["no", "key", "update"])
-                || self.eat_kw("share")
-                || self.eat_kws(&["key", "share"]);
-            if !ok {
-                return Err(self.error("expected UPDATE, NO KEY UPDATE, SHARE or KEY SHARE"));
+            if self.eat_kws(&["read", "only"]) {
+                return Ok(());
             }
+            let strength = if self.eat_kw("update") {
+                Strength::Update
+            } else if self.eat_kws(&["no", "key", "update"]) {
+                Strength::NoKeyUpdate
+            } else if self.eat_kw("share") {
+                Strength::Share
+            } else if self.eat_kws(&["key", "share"]) {
+                Strength::KeyShare
+            } else {
+                return Err(self.error("expected UPDATE, NO KEY UPDATE, SHARE or KEY SHARE"));
+            };
+            let mut of = Vec::new();
             if self.eat_kw("of") {
                 loop {
-                    self.ident()?;
+                    of.push(self.ident()?);
+                    if self.peek() == Some(&Token::Op(".")) {
+                        return Err(Error::syntax(format!(
+                            "{} must specify unqualified relation names",
+                            strength.sql()
+                        )));
+                    }
                     if !self.eat_op(",") {
                         break;
                     }
                 }
             }
-            if self.eat_kws(&["skip", "locked"]) {
-                return Err(Error::feature(
-                    "SKIP LOCKED is not supported: nucleus does not lock rows (a queue's CLAIM takes rows for one worker)",
-                ));
-            }
-            let _ = self.eat_kw("nowait");
-            any = true;
+            let wait = if self.eat_kws(&["skip", "locked"]) {
+                LockWait::Skip
+            } else if self.eat_kw("nowait") {
+                LockWait::Nowait
+            } else {
+                LockWait::Block
+            };
+            self.locks = true;
+            out.push(Locking { strength, of, wait });
         }
-        Ok(any)
+        Ok(())
     }
 
     /// After a select list: `INTO [TABLE] name`, only in the statement's
@@ -5364,6 +5386,9 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let (mut limit, mut offset) = (None, None);
+        // (A locking clause before the limits or after them.)
+        let mut locking = Vec::new();
+        self.locking_clauses(&mut locking)?;
         for _ in 0..2 {
             if self.eat_kw("limit") {
                 limit = if self.eat_kw("all") {
@@ -5395,12 +5420,16 @@ impl<'a> Parser<'a> {
                 limit = Some(n);
             }
         }
+        if locking.is_empty() {
+            self.locking_clauses(&mut locking)?;
+        }
         Ok(Query {
             with,
             body,
             order_by,
             limit,
             offset,
+            locking,
         })
     }
 
@@ -5424,7 +5453,11 @@ impl<'a> Parser<'a> {
         if self.eat_op("(") {
             let q = self.query()?;
             self.expect_op(")")?;
-            if q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none()
+            if q.with.is_none()
+                && q.order_by.is_empty()
+                && q.limit.is_none()
+                && q.offset.is_none()
+                && q.locking.is_empty()
             {
                 return Ok(q.body);
             }
@@ -5677,11 +5710,7 @@ impl<'a> Parser<'a> {
             return Ok(Some(self.ident()?));
         }
         // `FOR UPDATE` and the like: a locking clause, not an alias `for`.
-        if self.peek_kw("for")
-            && ["update", "no", "share", "key"]
-                .iter()
-                .any(|k| self.peek_kw_at(1, k))
-        {
+        if self.peek_locking() {
             return Ok(None);
         }
         // `ASOF JOIN` / `ASOF LEFT JOIN`: not an alias `asof`.
@@ -7491,6 +7520,7 @@ impl<'a> Parser<'a> {
                 order_by: vec![],
                 limit: None,
                 offset: None,
+                locking: Vec::new(),
             }));
             return Ok(returning_cast(f, returning));
         }
@@ -8203,6 +8233,7 @@ fn jt_level(
             order_by: vec![],
             limit: None,
             offset: None,
+            locking: Vec::new(),
         }),
         alias: nested_alias,
         columns: vec![],
@@ -8244,6 +8275,7 @@ fn select_query(items: Vec<JtItem>, from: TableRef) -> Query {
         order_by: vec![],
         limit: None,
         offset: None,
+        locking: Vec::new(),
     }
 }
 
@@ -8544,6 +8576,7 @@ mod tests {
                 order_by: vec![],
                 limit: None,
                 offset: None,
+                locking: Vec::new(),
             })
         );
     }

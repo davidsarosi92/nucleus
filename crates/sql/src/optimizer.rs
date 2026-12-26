@@ -660,6 +660,9 @@ const METHOD_OVER_RANGE: f64 = 1000.0;
 /// distance) may have the column on either side.  One pass for every
 /// method (§M14.21 T5a).
 fn ranked(plan: Plan, st: &Stats) -> Plan {
+    if plan.takes_more() {
+        return plan;
+    }
     let mut plan = map_children(plan, &|c| ranked(c, st));
     let Plan::Limit {
         input,
@@ -1429,9 +1432,16 @@ fn push(plan: Plan, st: &Stats) -> Plan {
             split(predicate, &mut preds);
             push_into(*input, preds, st)
         }
-        Plan::Scan { .. } | Plan::Join { .. } | Plan::Secure { .. } | Plan::Append { .. } => {
-            push_into(plan, vec![], st)
-        }
+        Plan::Scan { .. }
+        | Plan::Keyed { .. }
+        | Plan::Join { .. }
+        | Plan::Secure { .. }
+        | Plan::Append { .. } => push_into(plan, vec![], st),
+        // A filter above stays above: it is on the rows held.
+        Plan::Lock { input, rows } => Plan::Lock {
+            input: Box::new(push(*input, st)),
+            rows,
+        },
         Plan::Project { input, exprs } => Plan::Project {
             input: Box::new(push(*input, st)),
             exprs,
@@ -1603,6 +1613,34 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 estimate,
             }
         }
+        // (Its key column is in no predicate.)
+        Plan::Keyed {
+            table,
+            access,
+            filter,
+            estimate,
+        } => {
+            let scan = Plan::Scan {
+                table,
+                access,
+                filter,
+                estimate,
+            };
+            match push_into(scan, preds, st) {
+                Plan::Scan {
+                    table,
+                    access,
+                    filter,
+                    estimate,
+                } => Plan::Keyed {
+                    table,
+                    access,
+                    filter,
+                    estimate,
+                },
+                p => p,
+            }
+        }
         Plan::Filter { input, predicate } => {
             conjuncts(predicate, &mut preds);
             push_into(*input, preds, st)
@@ -1643,7 +1681,13 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
         // scan's key range — evaluated once, on no row — and the policy's
         // conjuncts may too.
         Plan::Secure { input, policy } => match *input {
-            Plan::Scan { table, filter, .. } => {
+            // (A keyed scan's key column is in no predicate.)
+            ref scan @ (Plan::Scan { .. } | Plan::Keyed { .. }) => {
+                let keyed = matches!(scan, Plan::Keyed { .. });
+                let (Plan::Scan { table, filter, .. } | Plan::Keyed { table, filter, .. }) = *input
+                else {
+                    unreachable!("matched above")
+                };
                 let mut pol = Vec::new();
                 conjuncts(policy, &mut pol);
                 if let Some(f) = filter {
@@ -1659,14 +1703,24 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 });
                 let policy =
                     conjunction(pol).unwrap_or(Expr::Literal(crate::types::Value::Bool(true)));
+                let filter = None;
+                let scan = match keyed {
+                    true => Plan::Keyed {
+                        table,
+                        access,
+                        filter,
+                        estimate,
+                    },
+                    false => Plan::Scan {
+                        table,
+                        access,
+                        filter,
+                        estimate,
+                    },
+                };
                 filtered(
                     Plan::Secure {
-                        input: Box::new(Plan::Scan {
-                            table,
-                            access,
-                            filter: None,
-                            estimate,
-                        }),
+                        input: Box::new(scan),
                         policy,
                     },
                     preds,
@@ -1867,6 +1921,9 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
 /// whose every condition was sent exact: `n + m` rows asked of its
 /// connector (PLAN.md §M24).
 fn foreign_limits(plan: Plan) -> Plan {
+    if plan.takes_more() {
+        return plan;
+    }
     let plan = map_children(plan, &foreign_limits);
     let Plan::Limit {
         mut input,
@@ -2505,6 +2562,7 @@ pub(crate) fn origin(plan: &Plan, col: usize) -> Option<(&Table, usize)> {
         Plan::Filter { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Limit { input, .. }
+        | Plan::Lock { input, .. }
         | Plan::Distinct { input } => origin(input, col),
         Plan::Window { input, .. } if col < input.width() => origin(input, col),
         Plan::Project { input, exprs } => match exprs.get(col)? {
@@ -2556,6 +2614,15 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         } => estimate.unwrap_or_else(|| {
             st.rows(table) * filter.as_ref().map_or(1.0, |f| st.selectivity(table, f))
         }),
+        Plan::Keyed {
+            table,
+            filter,
+            estimate,
+            ..
+        } => estimate.unwrap_or_else(|| {
+            st.rows(table) * filter.as_ref().map_or(1.0, |f| st.selectivity(table, f))
+        }),
+        Plan::Lock { input, .. } => estimate(input, st),
         Plan::Values { rows, .. } => rows.len() as f64,
         Plan::Append { inputs, .. } => inputs.iter().map(|p| estimate(p, st)).sum(),
         Plan::Cte { plan, .. } | Plan::Past { plan, .. } => estimate(plan, st),
@@ -3255,7 +3322,12 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
             parts,
             guards,
         },
+        Plan::Lock { input, rows } => Plan::Lock {
+            input: b(input),
+            rows,
+        },
         p @ (Plan::Scan { .. }
+        | Plan::Keyed { .. }
         | Plan::Values { .. }
         | Plan::Cte { .. }
         | Plan::Past { .. }

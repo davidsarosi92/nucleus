@@ -9,6 +9,7 @@ use nucleus_kv::KvTxn;
 use crate::ast::{self, BinaryOp, JoinKind, SelectItem, SetExpr, TableRef, UnaryOp};
 use crate::builtin;
 use crate::catalog::{self, Table};
+use crate::claims::Strength;
 use crate::error::{Error, Result};
 use crate::expr::{Expr, Func, SubKind, SubPlan};
 use crate::ext::{Arg, ArgInfo, FnRef, Registry, Returns};
@@ -164,6 +165,96 @@ pub struct Binder<'a> {
     /// The real-time views being bound as their rows and their changed
     /// buckets' (§M17 TS5): a reference to one inside is to its rows.
     realtime: Vec<u32>,
+    /// The locking clauses of the query whose `FROM` is being bound, and
+    /// what they hold so far.
+    locks: Option<Locks>,
+    /// A locking clause of the query around, for the `FROM` subquery
+    /// bound next: as if written in it.
+    lock_within: Option<ast::Locking>,
+    /// What that subquery holds, its rows' keys hidden columns of its
+    /// output — unless it holds them itself (it has a `LIMIT`).
+    lock_out: Vec<Locked>,
+    /// Hidden key columns named so far.
+    lock_names: usize,
+}
+
+/// The locking clauses of a query, while its `FROM` is bound.
+struct Locks {
+    clauses: Vec<ast::Locking>,
+    /// The names of their `OF`s found.
+    found: Vec<String>,
+    held: Vec<Locked>,
+    /// How many items were held, subqueries too.
+    items: usize,
+}
+
+impl Locks {
+    /// How the item `name` is held: the strongest clause, and the wait
+    /// that prevails (PostgreSQL's rule).
+    fn on(&mut self, name: &str) -> Option<(Strength, ast::LockWait)> {
+        let mut how = None;
+        for c in &self.clauses {
+            if c.of.iter().any(|n| n == name) {
+                self.found.push(name.to_string());
+            } else if !c.of.is_empty() {
+                continue;
+            }
+            how = Some(match how {
+                None => (c.strength, c.wait),
+                Some((s, w)) => (c.strength.max(s), c.wait.max(w)),
+            });
+        }
+        how
+    }
+
+    /// The clause that names `name`.
+    fn naming(&self, name: &str) -> Option<&ast::Locking> {
+        self.clauses.iter().find(|c| c.of.iter().any(|n| n == name))
+    }
+}
+
+/// A table whose rows a locking clause holds.
+struct Locked {
+    table: Table,
+    strength: Strength,
+    wait: ast::LockWait,
+    key: LockedKey,
+}
+
+/// Where a held row's key is in the scope.
+enum LockedKey {
+    /// The primary key's columns of the item of this name.
+    Of(String),
+    /// Hidden columns of these names, the primary key's.
+    Columns(Vec<String>),
+    /// The hidden column of this name: the stored key whole.
+    Whole(String),
+}
+
+impl LockedKey {
+    /// The key's columns in `scope`.
+    fn at(&self, table: &Table, scope: &Scope) -> Result<Vec<Expr>> {
+        let find = |f: &dyn Fn(&ScopeCol) -> bool| {
+            scope
+                .cols
+                .iter()
+                .position(f)
+                .map(Expr::Column)
+                .ok_or_else(|| Error::internal("a held row's key is not in its query's scope"))
+        };
+        match self {
+            LockedKey::Of(item) => table
+                .primary_key
+                .iter()
+                .map(|&k| {
+                    let from = (table.name.clone(), table.columns[k].name.clone());
+                    find(&|c| c.table.as_deref() == Some(item) && c.origin.as_ref() == Some(&from))
+                })
+                .collect(),
+            LockedKey::Columns(names) => names.iter().map(|n| find(&|c| c.name == *n)).collect(),
+            LockedKey::Whole(name) => Ok(vec![find(&|c| c.name == *name)?]),
+        }
+    }
 }
 
 /// A CTE visible to the query being bound.
@@ -514,6 +605,10 @@ impl<'a> Binder<'a> {
             unseen: Vec::new(),
             params: Vec::new(),
             ctes: Vec::new(),
+            locks: None,
+            lock_within: None,
+            lock_out: Vec::new(),
+            lock_names: 0,
             values_targets: None,
             checker: None,
             last_origin: Default::default(),
@@ -688,12 +783,15 @@ impl<'a> Binder<'a> {
     /// Binds a query.
     pub fn query(&mut self, q: &ast::Query) -> Result<Bound> {
         let mark = self.ctes.len();
-        let r = self.with_and_body(q);
+        let within = self.lock_within.take();
+        let around = self.locks.take();
+        let r = self.with_and_body(q, within);
+        self.locks = around;
         self.ctes.truncate(mark);
         r
     }
 
-    fn with_and_body(&mut self, q: &ast::Query) -> Result<Bound> {
+    fn with_and_body(&mut self, q: &ast::Query, within: Option<ast::Locking>) -> Result<Bound> {
         if let Some(w) = &q.with {
             for (i, cte) in w.ctes.iter().enumerate() {
                 if w.ctes[..i].iter().any(|c| c.name == cte.name) {
@@ -710,7 +808,7 @@ impl<'a> Binder<'a> {
                 self.ctes.push(def);
             }
         }
-        self.query_body(q)
+        self.query_body(q, within)
     }
 
     fn cte_def(&self, cte: &ast::Cte, mut scope: Scope, plan: Plan) -> Result<CteDef> {
@@ -774,7 +872,12 @@ impl<'a> Binder<'a> {
         else {
             return self.plain_cte(cte);
         };
-        if q.with.is_some() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+        if q.with.is_some()
+            || !q.order_by.is_empty()
+            || q.limit.is_some()
+            || q.offset.is_some()
+            || !q.locking.is_empty()
+        {
             return self.plain_cte(cte);
         }
         if cte.key.is_some() && (cte.search.is_some() || cte.cycle.is_some()) {
@@ -1089,6 +1192,14 @@ impl<'a> Binder<'a> {
         qual: &str,
         columns: &[String],
     ) -> Result<Bound> {
+        // (Its rows are another system's: read, not held.)
+        self.not_held(qual, "a foreign table")?;
+        if let Some((s, ast::LockWait::Skip)) = self.locks.as_mut().and_then(|l| l.on(qual)) {
+            return Err(Error::feature(format!(
+                "{} SKIP LOCKED cannot be applied to a foreign table",
+                s.sql()
+            )));
+        }
         let mut scope = Scope {
             cols: source
                 .columns
@@ -1193,9 +1304,28 @@ impl<'a> Binder<'a> {
         Ok(Some(Bound { plan, scope }))
     }
 
-    fn query_body(&mut self, q: &ast::Query) -> Result<Bound> {
+    fn query_body(&mut self, q: &ast::Query, within: Option<ast::Locking>) -> Result<Bound> {
         if let SetExpr::Select(s) = &q.body {
-            return self.select(s, &q.order_by, q.limit.as_ref(), q.offset.as_ref());
+            return self.select(
+                s,
+                &q.order_by,
+                q.limit.as_ref(),
+                q.offset.as_ref(),
+                &q.locking,
+                within,
+            );
+        }
+        if let Some(l) = q.locking.first() {
+            return Err(Error::feature(match &q.body {
+                SetExpr::Values(_) => format!("{} cannot be applied to VALUES", l.strength.sql()),
+                _ => lock_not_allowed(l, "UNION/INTERSECT/EXCEPT"),
+            }));
+        }
+        if let (Some(l), SetExpr::SetOp { .. }) = (&within, &q.body) {
+            return Err(Error::feature(lock_not_allowed(
+                l,
+                "UNION/INTERSECT/EXCEPT",
+            )));
         }
         let mut bound = self.set_expr(&q.body)?;
         if !q.order_by.is_empty() {
@@ -1277,7 +1407,15 @@ impl<'a> Binder<'a> {
 
     fn set_expr(&mut self, body: &SetExpr) -> Result<Bound> {
         match body {
-            SetExpr::Select(s) => self.select(s, &[], None, None),
+            SetExpr::Select(s) => {
+                if let Some(l) = member_locking(s) {
+                    return Err(Error::feature(lock_not_allowed(
+                        l,
+                        "UNION/INTERSECT/EXCEPT",
+                    )));
+                }
+                self.select(s, &[], None, None, &[], None)
+            }
             SetExpr::Values(rows) => self.values(rows),
             SetExpr::SetOp {
                 op,
@@ -1550,6 +1688,15 @@ impl<'a> Binder<'a> {
         else {
             unreachable!("a table reference")
         };
+        if let Some(l) = &mut self.locks
+            && l.on(alias.as_deref().unwrap_or(crate::schemas::plain(name)))
+                .is_some()
+        {
+            return Err(Error::feature(format!(
+                "{} cannot be applied to a table read AS OF the past",
+                l.clauses[0].strength.sql()
+            )));
+        }
         let qual = alias
             .clone()
             .unwrap_or_else(|| crate::schemas::plain(name).to_string());
@@ -1612,6 +1759,7 @@ impl<'a> Binder<'a> {
                 columns,
                 named,
             } => {
+                self.not_held(alias.as_deref().unwrap_or(name), "a function")?;
                 if let Some(b) = self.file_ref(name, args, named, alias.as_deref(), columns)? {
                     if *ordinality {
                         return Err(Error::feature("WITH ORDINALITY on a file read"));
@@ -1647,6 +1795,7 @@ impl<'a> Binder<'a> {
                 if schema.is_none()
                     && let Some(b) = self.cte_ref(name, &qual, columns)?
                 {
+                    self.not_held(&qual, "a WITH query")?;
                     if sample.is_some() {
                         return Err(not_a_table());
                     }
@@ -1655,6 +1804,7 @@ impl<'a> Binder<'a> {
                 if schema.as_deref() == Some("recurring")
                     && let Some(b) = self.recurring_ref(name, &qual, columns)?
                 {
+                    self.not_held(&qual, "a WITH query")?;
                     if sample.is_some() {
                         return Err(not_a_table());
                     }
@@ -1714,6 +1864,7 @@ impl<'a> Binder<'a> {
                     None => match self.registry.view(schema.as_deref(), name) {
                         Some(_) if sample.is_some() => return Err(not_a_table()),
                         Some(view) => {
+                            self.not_held(&qual, "a catalog view")?;
                             let mut scope = Scope {
                                 cols: view
                                     .columns()
@@ -1761,6 +1912,26 @@ impl<'a> Binder<'a> {
                         None,
                     ));
                 }
+                let lock = self.locks.as_mut().and_then(|l| l.on(&qual));
+                if lock.is_some() {
+                    if crate::matview::is_view(&table) {
+                        return Err(Error::wrong_object_type(format!(
+                            "cannot lock rows in materialized view \"{}\"",
+                            table.name
+                        )));
+                    }
+                    // A read for a write to come needs the right to it.
+                    if let Some(c) = &self.checker
+                        && !c.has_any_column(self.txn, &table.name, crate::privileges::UPDATE)?
+                    {
+                        return Err(crate::privileges::denied(
+                            crate::privileges::Kind::Table,
+                            &table.name,
+                            crate::privileges::UPDATE,
+                            None,
+                        ));
+                    }
+                }
                 // A real-time continuous view: its rows, and its changed
                 // buckets computed from its table — as its owner reads.
                 if !self.realtime.contains(&table.id)
@@ -1800,6 +1971,35 @@ impl<'a> Binder<'a> {
                         .collect(),
                 };
                 rename_columns(&mut scope, &qual, columns)?;
+                // Its rows held: the keys are its columns, or a hidden one.
+                let whole = lock.is_some()
+                    && (table.primary_key.is_empty() || table.partition_by.is_some());
+                if let Some((strength, wait)) = lock {
+                    let key = if whole {
+                        let name = self.lock_name();
+                        scope.cols.push(hidden_key(name.clone()));
+                        LockedKey::Whole(name)
+                    } else {
+                        LockedKey::Of(qual.clone())
+                    };
+                    let locks = self.locks.as_mut().expect("held by a clause");
+                    if locks
+                        .held
+                        .iter()
+                        .any(|h| matches!(&h.key, LockedKey::Of(n) if *n == qual))
+                    {
+                        return Err(Error::duplicate_alias(format!(
+                            "table name \"{qual}\" specified more than once"
+                        )));
+                    }
+                    locks.items += 1;
+                    locks.held.push(Locked {
+                        table: table.clone(),
+                        strength,
+                        wait,
+                        key,
+                    });
+                }
                 // Row-level security: the rows its policies let through,
                 // under a barrier.
                 let applied = match &self.checker {
@@ -1810,19 +2010,41 @@ impl<'a> Binder<'a> {
                     )?,
                     None => None,
                 };
-                let policy = match &applied {
+                let mut policy = match &applied {
                     Some(a) => Some(self.policy_condition(&table, &a.using)?),
                     None => None,
                 };
+                // (Held, those it may update: PostgreSQL's rule.)
+                if lock.is_some()
+                    && self.checker.is_some()
+                    && let Some(a) = crate::policies::applied(
+                        self.txn,
+                        &table,
+                        crate::policies::Command::Update,
+                    )?
+                {
+                    let update = self.policy_condition(&table, &a.using)?;
+                    policy = conjunction(policy.into_iter().chain([update]).collect());
+                }
                 let secured = |table: Table| {
                     // `embedding.pending = skip`: rows with a pending
                     // vector left out (§M14.22 E4b).
                     let skip = crate::embedding::skip_condition(&table);
-                    let scan = Plan::Scan {
-                        table,
-                        access: Access::Full,
-                        filter: None,
-                        estimate: None,
+                    let (access, filter, estimate) = (Access::Full, None, None);
+                    let scan = if whole {
+                        Plan::Keyed {
+                            table,
+                            access,
+                            filter,
+                            estimate,
+                        }
+                    } else {
+                        Plan::Scan {
+                            table,
+                            access,
+                            filter,
+                            estimate,
+                        }
                     };
                     let scan = match skip {
                         Some(predicate) => Plan::Filter {
@@ -1846,7 +2068,7 @@ impl<'a> Binder<'a> {
                     let plan = if parts.is_empty() {
                         Plan::Values {
                             rows: Vec::new(),
-                            width: table.columns.len(),
+                            width: table.columns.len() + usize::from(whole),
                         }
                     } else {
                         Plan::Append {
@@ -1874,7 +2096,23 @@ impl<'a> Binder<'a> {
                 alias,
                 columns,
             } => {
+                let lock = self.locks.as_mut().and_then(|l| {
+                    let on = l.on(alias);
+                    l.items += usize::from(on.is_some());
+                    on
+                });
+                self.lock_within = lock.map(|(strength, wait)| ast::Locking {
+                    strength,
+                    of: Vec::new(),
+                    wait,
+                });
+                self.lock_out.clear();
                 let mut b = self.query(query)?;
+                if lock.is_some()
+                    && let Some(l) = &mut self.locks
+                {
+                    l.held.append(&mut self.lock_out);
+                }
                 for c in &mut b.scope.cols {
                     c.table = Some(alias.clone());
                 }
@@ -1883,6 +2121,7 @@ impl<'a> Binder<'a> {
             }
             TableRef::GraphCall(call) => self.graph_call(call),
             TableRef::GraphTable(gt) => {
+                self.not_held(gt.alias.as_deref().unwrap_or("graph_table"), "a graph")?;
                 // The query the patterns mean, bound as a subquery.
                 let query = crate::graphs::rewrite(self.txn, gt)?;
                 let alias = gt.alias.as_deref().unwrap_or("graph_table");
@@ -1900,8 +2139,27 @@ impl<'a> Binder<'a> {
                 on,
                 using,
             } => {
+                let items = |b: &Self| b.locks.as_ref().map_or(0, |l| l.items);
+                let none = items(self);
                 let l = self.table_ref(left)?;
+                let lefts = items(self);
                 let (r, lateral) = self.item_after(right, &l.scope)?;
+                let rights = items(self);
+                let nullable = match kind {
+                    JoinKind::Left | JoinKind::AsOfLeft => rights > lefts,
+                    JoinKind::Right => lefts > none,
+                    JoinKind::Full => rights > none,
+                    JoinKind::Inner | JoinKind::AsOf => false,
+                };
+                if nullable {
+                    return Err(Error::feature(format!(
+                        "{} cannot be applied to the nullable side of an outer join",
+                        self.locks
+                            .as_ref()
+                            .and_then(|l| l.clauses.first())
+                            .map_or("FOR UPDATE", |c| c.strength.sql())
+                    )));
+                }
                 if matches!(kind, JoinKind::AsOf | JoinKind::AsOfLeft) {
                     if lateral {
                         return Err(Error::feature("an ASOF JOIN cannot be LATERAL"));
@@ -2046,10 +2304,43 @@ impl<'a> Binder<'a> {
         order_by: &[ast::OrderItem],
         limit: Option<&ast::Expr>,
         offset: Option<&ast::Expr>,
+        locking: &[ast::Locking],
+        within: Option<ast::Locking>,
     ) -> Result<Bound> {
-        let from = self.from(&s.from)?;
+        let clauses: Vec<ast::Locking> = locking.iter().cloned().chain(within.clone()).collect();
+        if let Some(l) = clauses.first() {
+            self.lockable(s, order_by, l)?;
+            self.locks = Some(Locks {
+                clauses,
+                found: Vec::new(),
+                held: Vec::new(),
+                items: 0,
+            });
+        }
+        let from = self.from(&s.from);
+        let locks = self.locks.take();
+        let from = from?;
         let mut plan = from.plan;
         let scope = from.scope;
+        // The rows held, with where their keys are.
+        let mut held = Vec::new();
+        if let Some(l) = locks {
+            for c in &l.clauses {
+                if let Some(n) = c.of.iter().find(|n| !l.found.contains(n)) {
+                    return Err(Error::undefined_table(format!(
+                        "relation \"{n}\" in {} clause not found in FROM clause",
+                        c.strength.sql()
+                    )));
+                }
+            }
+            for h in l.held {
+                let key = h.key.at(&h.table, &scope)?;
+                held.push((h, key));
+            }
+        }
+        // Held by the query around, which gives the keys on — but behind
+        // a limit, whose rows are held here.
+        let outward = within.is_some() && locking.is_empty() && limit.is_none() && offset.is_none();
         // The WHERE's condition, bound: a gap filling's range may come
         // from it (§M17 TS2).
         let mut where_bound = None;
@@ -2195,6 +2486,24 @@ impl<'a> Binder<'a> {
                         not_null,
                     });
                 }
+            }
+        }
+        if outward {
+            for (h, key) in std::mem::take(&mut held) {
+                let mut names = Vec::new();
+                for e in key {
+                    let name = self.lock_name();
+                    exprs.push(e);
+                    cols.push(hidden_key(name.clone()));
+                    names.push(name);
+                }
+                self.lock_out.push(Locked {
+                    key: match h.key {
+                        LockedKey::Whole(_) => LockedKey::Whole(names.remove(0)),
+                        _ => LockedKey::Columns(names),
+                    },
+                    ..h
+                });
             }
         }
         let visible = exprs.len();
@@ -2396,6 +2705,26 @@ impl<'a> Binder<'a> {
         {
             keys.clear();
         }
+        // The keys of the rows held: hidden columns too.
+        let rows: Vec<crate::plan::LockRows> = held
+            .into_iter()
+            .map(|(h, key)| crate::plan::LockRows {
+                key: key
+                    .into_iter()
+                    .map(|e| {
+                        let i = exprs.iter().position(|x| *x == e).unwrap_or_else(|| {
+                            exprs.push(e);
+                            exprs.len() - 1
+                        });
+                        Expr::Column(i)
+                    })
+                    .collect(),
+                whole: matches!(h.key, LockedKey::Whole(_)),
+                table: h.table,
+                strength: h.strength,
+                wait: h.wait,
+            })
+            .collect();
         plan = Plan::Project {
             input: Box::new(plan),
             exprs,
@@ -2450,6 +2779,12 @@ impl<'a> Binder<'a> {
             limit,
             offset,
         )?;
+        if !rows.is_empty() {
+            bound.plan = Plan::Lock {
+                input: Box::new(bound.plan),
+                rows,
+            };
+        }
         if bound.plan.width() > visible {
             bound.plan = Plan::Project {
                 input: Box::new(bound.plan),
@@ -2458,6 +2793,57 @@ impl<'a> Binder<'a> {
         }
         bound.scope = Scope { cols };
         Ok(bound)
+    }
+
+    /// Refuses a locking clause on a `SELECT` whose rows are not its
+    /// tables' (PostgreSQL's rules and messages).
+    fn lockable(
+        &self,
+        s: &ast::Select,
+        order_by: &[ast::OrderItem],
+        l: &ast::Locking,
+    ) -> Result<()> {
+        let exprs = || {
+            s.items
+                .iter()
+                .filter_map(|i| match i {
+                    SelectItem::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                })
+                .chain(order_by.iter().map(|o| &o.expr))
+        };
+        let with = if s.distinct || !s.distinct_on.is_empty() {
+            "DISTINCT clause"
+        } else if !s.group_by.is_empty() || s.grouping_sets.is_some() {
+            "GROUP BY clause"
+        } else if s.having.is_some() {
+            "HAVING clause"
+        } else if exprs().any(|e| contains_agg(self.registry, e)) {
+            "aggregate functions"
+        } else if exprs().any(contains_window) {
+            "window functions"
+        } else {
+            return Ok(());
+        };
+        Err(Error::feature(lock_not_allowed(l, with)))
+    }
+
+    /// A hidden key column's name, no other's.
+    fn lock_name(&mut self) -> String {
+        self.lock_names += 1;
+        format!("\u{1}key{}", self.lock_names)
+    }
+
+    /// Refuses a locking clause that names the `FROM` item `name`, which
+    /// is `what`: one that names none passes it by.
+    fn not_held(&self, name: &str, what: &str) -> Result<()> {
+        match self.locks.as_ref().and_then(|l| l.naming(name)) {
+            Some(l) => Err(Error::feature(format!(
+                "{} cannot be applied to {what}",
+                l.strength.sql()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// A graph algorithm's call (§M17 GR1): its vertex and edge tables'
@@ -4905,6 +5291,30 @@ pub(crate) fn arith_type(
 }
 
 /// Applies a `FROM` item's column alias list.
+fn hidden_key(name: String) -> ScopeCol {
+    ScopeCol {
+        table: None,
+        name,
+        ty: None,
+        hidden: true,
+        origin: None,
+        not_null: false,
+    }
+}
+
+fn lock_not_allowed(l: &ast::Locking, with: &str) -> String {
+    format!("{} is not allowed with {with}", l.strength.sql())
+}
+
+/// The locking clause of a set operation's member, parenthesised
+/// (`(SELECT … FOR UPDATE) UNION …`: the parser's `__member`).
+fn member_locking(s: &ast::Select) -> Option<&ast::Locking> {
+    match s.from.as_slice() {
+        [TableRef::Subquery { query, alias, .. }] if alias == "__member" => query.locking.first(),
+        _ => None,
+    }
+}
+
 fn rename_columns(scope: &mut Scope, alias: &str, names: &[String]) -> Result<()> {
     if names.len() > scope.cols.len() {
         return Err(Error::invalid_column_reference(format!(

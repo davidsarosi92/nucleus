@@ -1044,10 +1044,9 @@ pub enum Statement {
     },
     /// A query.
     Query(Query),
-    /// `SELECT … FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF t, …]
-    /// [NOWAIT]`: the query, its tables' rows made premises of the commit
-    /// (optimistic: a concurrent write to them fails one of the two
-    /// transactions with `40001`; nothing waits).
+    /// A query with a locking clause ([`Query::locking`]) at any level,
+    /// a read for a write to come: run as a query, in a transaction that
+    /// may write.
     Locking(Box<Query>),
     /// `BEGIN` / `START TRANSACTION`.
     Begin(TxnMode),
@@ -1599,6 +1598,32 @@ pub struct Query {
     pub limit: Option<Expr>,
     /// `OFFSET`.
     pub offset: Option<Expr>,
+    /// `FOR UPDATE …`, each as written: a locking read.
+    pub locking: Vec<Locking>,
+}
+
+/// A locking clause: `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE }
+/// [OF name, …] [NOWAIT | SKIP LOCKED]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Locking {
+    /// How strongly.
+    pub strength: crate::claims::Strength,
+    /// The items of `FROM` it names; empty: all of them.
+    pub of: Vec<String>,
+    /// What it does about a row another transaction holds.
+    pub wait: LockWait,
+}
+
+/// What a locking read does about a row another transaction holds, the
+/// one that prevails over the others last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockWait {
+    /// Goes on (PostgreSQL waits): one of the two fails at its commit.
+    Block,
+    /// `SKIP LOCKED`: passes it over.
+    Skip,
+    /// `NOWAIT`: fails.
+    Nowait,
 }
 
 /// A `WITH` clause.
@@ -2709,48 +2734,4 @@ pub enum IdentityChange {
         /// `IF EXISTS`.
         if_exists: bool,
     },
-}
-
-/// The names of the tables `q` reads in its `FROM`s (with its CTEs',
-/// subqueries' and set operations' members; a name a CTE gives is in too).
-pub fn query_tables(q: &Query, out: &mut Vec<String>) {
-    if let Some(w) = &q.with {
-        for c in &w.ctes {
-            query_tables(&c.query, out);
-        }
-    }
-    set_tables(&q.body, out);
-}
-
-fn set_tables(s: &SetExpr, out: &mut Vec<String>) {
-    match s {
-        SetExpr::Select(sel) => {
-            for t in &sel.from {
-                ref_tables(t, out);
-            }
-        }
-        SetExpr::SetOp { left, right, .. } => {
-            set_tables(left, out);
-            set_tables(right, out);
-        }
-        _ => {}
-    }
-}
-
-fn ref_tables(t: &TableRef, out: &mut Vec<String>) {
-    match t {
-        TableRef::Table { schema, name, .. } => {
-            let name = crate::schemas::with_schema(schema.as_deref(), name);
-            if !out.contains(&name) {
-                out.push(name);
-            }
-        }
-        TableRef::Subquery { query, .. } => query_tables(query, out),
-        TableRef::Lateral(t) => ref_tables(t, out),
-        TableRef::Join { left, right, .. } => {
-            ref_tables(left, out);
-            ref_tables(right, out);
-        }
-        _ => {}
-    }
 }

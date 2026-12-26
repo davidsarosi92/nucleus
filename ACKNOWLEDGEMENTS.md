@@ -26,6 +26,7 @@ checked against.
 
 - **PostgreSQL's schemas and `search_path`** (SQL-92's schemas) — what the statements mean, the default path, `USAGE` and `CREATE`; written from its documentation, checked against its answers. §M30 A3.
 - **PostgreSQL's `NOT VALID` / `VALIDATE CONSTRAINT` and SQL-92's deferrable constraints** — what the statements mean; written from its documentation, checked against its answers (here only the keys found broken wait, not an event for each row). §M30 A4.
+- **PostgreSQL's row-level locks and `SKIP LOCKED`** (Oracle's before it) — what the clauses mean, where they are allowed, which strengths conflict; written from its documentation, checked against it.  Nothing waits here: a held row is a premise of the commit, and who holds it a note in memory. §M30 A5.
 - **PostgreSQL `CREATE STATISTICS`** — column-group distinct counts and functional dependencies in estimates. §M14.20 V12.
 - **Yan & Larson, eager aggregation** — grouping by the join key below the join. §M14.20 V13.
 - **Neumann & Kemper, "Unnesting Arbitrary Queries" (BTW 2015); Galindo-Legaria & Joshi, SQL Server's Apply removal (SIGMOD 2001)** — a scalar aggregate subquery rewritten as a grouped join. §M14.33 (`unnest`).

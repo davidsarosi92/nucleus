@@ -97,6 +97,29 @@ pub enum Plan {
         /// After skipping this many.
         offset: Option<Expr>,
     },
+    /// A table's rows, each with its key after its columns: the scan of a
+    /// table whose rows a locking read holds where the columns do not give
+    /// the key (no primary key, or a partitioned table's: §M30 A5).
+    Keyed {
+        /// The table.
+        table: Table,
+        /// How rows are found.
+        access: Access,
+        /// Rows not satisfying this are skipped.
+        filter: Option<Expr>,
+        /// Estimated output rows (optimizer).
+        estimate: Option<f64>,
+    },
+    /// The rows of `input`, those of the tables a locking clause names
+    /// claimed and made premises of the commit ([`crate::locking`]).
+    /// Above the query's `Limit`: only the rows it returns are held — and
+    /// passing rows over, it has the limit take more.
+    Lock {
+        /// Input.
+        input: Box<Plan>,
+        /// The tables, and where their rows' keys are.
+        rows: Vec<LockRows>,
+    },
     /// `ASOF [LEFT] JOIN` (§M17 TS3): output = the left's columns, then
     /// the right's — each left row with its right row nearest in time.
     AsOf {
@@ -672,6 +695,22 @@ impl Access {
     }
 }
 
+/// A table's rows in a [`Plan::Lock`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockRows {
+    /// The table.
+    pub table: Table,
+    /// The columns of its primary key in the input's row — or, `whole`,
+    /// the one that holds the row's stored key.
+    pub key: Vec<Expr>,
+    /// See `key`.
+    pub whole: bool,
+    /// How strongly they are held.
+    pub strength: crate::claims::Strength,
+    /// What is done about one another transaction holds.
+    pub wait: crate::ast::LockWait,
+}
+
 /// Whether `plan` is a table's scan by a key range (under filters and
 /// projections): an index nested loop's right side.
 fn keyed(plan: &Plan) -> bool {
@@ -1017,7 +1056,9 @@ impl Plan {
             | Plan::Secure { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
+            | Plan::Lock { input, .. }
             | Plan::Distinct { input } => input.width(),
+            Plan::Keyed { table, .. } => table.columns.len() + 1,
             Plan::SetOp { left, .. } => left.width(),
             Plan::Append { inputs, .. } => inputs.first().map_or(0, Plan::width),
             Plan::Cte { plan, .. } | Plan::Past { plan, .. } => plan.width(),
@@ -1026,6 +1067,13 @@ impl Plan {
             Plan::View { view } => view.columns().len(),
             Plan::Foreign { source, .. } => source.output().len(),
         }
+    }
+
+    /// Whether this passes rows over (`SKIP LOCKED`), and so has the
+    /// `LIMIT` below take more rows than it says: no scan may count on it.
+    pub(crate) fn takes_more(&self) -> bool {
+        matches!(self, Plan::Lock { rows, .. }
+            if rows.iter().any(|r| r.wait == crate::ast::LockWait::Skip))
     }
 
     /// The plan as indented text, one node per line (`EXPLAIN`).
@@ -1151,6 +1199,41 @@ impl Plan {
                 }
                 s
             }
+            Plan::Keyed {
+                table,
+                access,
+                filter,
+                estimate,
+            } => {
+                // (As its scan is shown.)
+                let scan = Plan::Scan {
+                    table: table.clone(),
+                    access: access.clone(),
+                    filter: filter.clone(),
+                    estimate: *estimate,
+                };
+                let mut lines = Vec::new();
+                scan.explain_into(
+                    0,
+                    note.map(|_| &(|_: &Plan| String::new()) as _),
+                    &mut lines,
+                );
+                format!("{} with keys", lines.first().map_or("", |l| l.trim_end()))
+            }
+            Plan::Lock { rows, .. } => format!(
+                "Lock Rows: {}",
+                rows.iter()
+                    .map(|r| {
+                        let wait = match r.wait {
+                            crate::ast::LockWait::Block => "",
+                            crate::ast::LockWait::Skip => " SKIP LOCKED",
+                            crate::ast::LockWait::Nowait => " NOWAIT",
+                        };
+                        format!("{} {}{wait}", r.table.name, r.strength.sql())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Plan::Values { rows, .. } => format!("Values ({} rows)", rows.len()),
             Plan::Filter { predicate, .. } => format!("Filter: {}", show(predicate)),
             Plan::Secure { policy, .. } => format!("Row Security: {}", show(policy)),
@@ -1433,6 +1516,7 @@ impl Plan {
     pub fn children(&self) -> Vec<&Plan> {
         match self {
             Plan::Scan { .. }
+            | Plan::Keyed { .. }
             | Plan::Values { .. }
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
@@ -1450,6 +1534,7 @@ impl Plan {
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
+            | Plan::Lock { input, .. }
             | Plan::Distinct { input }
             | Plan::GapFill { input, .. }
             | Plan::Window { input, .. } => vec![input],
@@ -1489,6 +1574,7 @@ impl Plan {
     pub fn children_mut(&mut self) -> Vec<&mut Plan> {
         match self {
             Plan::Scan { .. }
+            | Plan::Keyed { .. }
             | Plan::Values { .. }
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
@@ -1506,6 +1592,7 @@ impl Plan {
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
+            | Plan::Lock { input, .. }
             | Plan::Distinct { input }
             | Plan::GapFill { input, .. }
             | Plan::Window { input, .. } => vec![input],
@@ -1515,7 +1602,7 @@ impl Plan {
     /// [`for_each_expr`](Plan::for_each_expr), each expression to change.
     pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         match self {
-            Plan::Scan { access, filter, .. } => {
+            Plan::Scan { access, filter, .. } | Plan::Keyed { access, filter, .. } => {
                 access.for_each_expr_mut(f);
                 if let Some(e) = filter {
                     f(e);
@@ -1561,6 +1648,7 @@ impl Plan {
             Plan::Limit { limit, offset, .. } => {
                 limit.iter_mut().chain(offset).for_each(f);
             }
+            Plan::Lock { rows, .. } => rows.iter_mut().flat_map(|r| &mut r.key).for_each(f),
             Plan::Append { guards, .. } => guards.iter_mut().flatten().for_each(f),
             Plan::Distinct { .. }
             | Plan::SetOp { .. }
@@ -1609,7 +1697,7 @@ impl Plan {
     /// Calls `f` on every expression of this node (not its inputs).
     pub fn for_each_expr<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         match self {
-            Plan::Scan { access, filter, .. } => {
+            Plan::Scan { access, filter, .. } | Plan::Keyed { access, filter, .. } => {
                 access.for_each_expr(f);
                 if let Some(e) = filter {
                     f(e);
@@ -1652,6 +1740,7 @@ impl Plan {
             Plan::Limit { limit, offset, .. } => {
                 limit.iter().chain(offset).for_each(f);
             }
+            Plan::Lock { rows, .. } => rows.iter().flat_map(|r| &r.key).for_each(f),
             Plan::Append { guards, .. } => guards.iter().flatten().for_each(f),
             Plan::Distinct { .. }
             | Plan::SetOp { .. }

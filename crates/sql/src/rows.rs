@@ -174,6 +174,7 @@ pub(crate) fn in_subquery(row: &[Expr], query: &crate::ast::Query, negated: bool
             order_by: vec![],
             limit: None,
             offset: None,
+            locking: Vec::new(),
         }),
         negated: false,
     };

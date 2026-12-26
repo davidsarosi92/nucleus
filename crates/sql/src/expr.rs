@@ -433,6 +433,11 @@ pub struct Ctx<'a> {
     /// The rows a `LIMIT` takes of the sort right below it (with those it
     /// skips), by the sort's address: the sort keeps only those.
     pub(crate) bounds: RefCell<HashMap<usize, usize>>,
+    /// The rows a `LIMIT` takes instead of its own count (`None`: every
+    /// one), none skipped, by
+    /// its address: a `SKIP LOCKED` above it asks for more
+    /// ([`crate::locking`]).
+    pub(crate) takes: RefCell<HashMap<usize, Option<usize>>>,
     /// The hash joins' tables a pipeline probes, made before it runs
     /// ([`crate::vector::prepare`]), by the join's address.
     pub(crate) join_tables: RefCell<crate::vector::Tables>,
@@ -463,6 +468,7 @@ impl<'a> Ctx<'a> {
             foreign_keys: RefCell::new(HashMap::new()),
             memo_reads: RefCell::new(HashMap::new()),
             bounds: RefCell::new(HashMap::new()),
+            takes: RefCell::new(HashMap::new()),
             join_tables: RefCell::new(HashMap::new()),
             keeps: RefCell::new(HashMap::new()),
             row_costs: None,
@@ -1074,8 +1080,9 @@ pub(crate) fn uncorrelated_rows(sub: &SubPlan, env: &Env) -> Result<std::sync::A
 }
 
 /// Whether `plan` (its subqueries' too) reads a CTE, a recursive CTE's work
-/// table or a catalog view: rows kept in the context of the thread that
-/// runs the statement, or made from the session's.
+/// table or a catalog view, or holds the rows it reads: what is kept in
+/// the context of the thread that runs the statement, or made from the
+/// session's.
 fn reads_context(plan: &Plan) -> bool {
     let mut found = matches!(
         plan,
@@ -1084,6 +1091,7 @@ fn reads_context(plan: &Plan) -> bool {
             | Plan::View { .. }
             | Plan::Past { .. }
             | Plan::Foreign { .. }
+            | Plan::Lock { .. }
     );
     plan.for_each_expr(&mut |e| {
         e.walk(&mut |x| {

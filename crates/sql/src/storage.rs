@@ -214,6 +214,14 @@ pub trait TableStorage: Send + Sync {
     /// checked at commit).
     fn exists(&self, txn: &dyn KvTxn, t: &Table, key: &[u8], validated: bool) -> Result<bool>;
 
+    /// Makes the row under `key`, one the transaction read, a premise of
+    /// its commit: every key a change of the row writes ([`KvTxn::premise`];
+    /// `false`: it changed after the snapshot).
+    fn premise(&self, txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+        let _ = t;
+        Ok(txn.premise(key)?)
+    }
+
     /// The row under `key`, the columns `wanted` marks decoded (`labels`:
     /// the enums looked up so far, kept across a scan's lookups).
     fn get(

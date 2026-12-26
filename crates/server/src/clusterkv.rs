@@ -873,6 +873,11 @@ impl KvTxn for ClusterTxn {
         self.get(key)
     }
 
+    // (The row was read, so it is validated.)
+    fn premise(&self, _key: &[u8]) -> Result<bool> {
+        Ok(true)
+    }
+
     fn scan_validated<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.scan(start, end)
     }

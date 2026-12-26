@@ -1398,3 +1398,56 @@ fn ended_transactions_records_are_removed() {
         "{left:?}"
     );
 }
+
+/// Locking reads on a cluster (PLAN.md §M30 A5): what `FOR UPDATE`
+/// returned is a premise of the commit, by row, whichever server the
+/// other transaction ran on; `SKIP LOCKED`, which needs to know the rows
+/// other servers' transactions hold, is refused.
+#[test]
+fn a_locking_read_on_a_cluster_is_by_row() {
+    let root = temp("locking");
+    let (_nodes, ports) = servers(&root, "oracle");
+    let (mut a, mut b) = (client(ports[0]), client(ports[1]));
+    run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    run(&mut a, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    let refused = a.rows("SELECT id FROM t FOR UPDATE SKIP LOCKED", &[]);
+    let refused = refused
+        .expect_err("no SKIP LOCKED on a cluster")
+        .to_string();
+    assert!(refused.contains("0A000"), "{refused}");
+    // The row another transaction changes: this one's own, or not.
+    for (changed, conflicts) in [(2, false), (1, true)] {
+        let until = Instant::now() + Duration::from_secs(60);
+        // (A conflict may have another cause on a busy cluster — a
+        // leader's change — so a commit is tried again; one that must
+        // not succeed never does.)
+        loop {
+            let ended = (|| -> Result<(), nucleus_client::Error> {
+                a.execute("BEGIN", &[])?;
+                a.rows("SELECT v FROM t WHERE id = 1 FOR UPDATE", &[])?;
+                run(
+                    &mut b,
+                    &format!("UPDATE t SET v = v + 1 WHERE id = {changed}"),
+                );
+                a.execute("UPDATE t SET v = v + 1 WHERE id = 3", &[])?;
+                a.execute("COMMIT", &[])?;
+                Ok(())
+            })();
+            match ended {
+                Ok(()) => {
+                    assert!(!conflicts, "a held row changed, and the commit passed");
+                    break;
+                }
+                Err(e) => {
+                    let _ = a.execute("ROLLBACK", &[]);
+                    if conflicts {
+                        assert!(e.to_string().contains("40001"), "{e}");
+                        break;
+                    }
+                    assert!(Instant::now() < until, "row {changed}: {e}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -5040,16 +5040,77 @@ As PostgreSQL's: `ln`, `log` and `log10` of zero or a negative are
 transaction's start, `statement_timestamp()` the statement's,
 `clock_timestamp()` the moment it is called.
 
-**Locking reads.** `SELECT … FOR UPDATE` (and its `NO KEY UPDATE`,
-`SHARE`, `KEY SHARE`, `OF t`, `NOWAIT` forms, all alike) reads as the
-query does and makes the rows of every table it reads premises of the
-commit, as a foreign key's check is (§8.10): of it and a transaction
-that wrote to them after its snapshot, one fails with `40001` — at any
-isolation level.  Nothing waits, so `NOWAIT` is what it always does; a
-lock is on the tables read, not on the rows returned (a write to another
-row of them conflicts too).  Not in a read-only transaction (`25006`);
-`SKIP LOCKED` is `0A000` (a queue's `CLAIM`, §8.45, takes rows for one
-worker).  PostgreSQL locks the rows and makes the other writer wait.
+**Locking reads.** `SELECT … FOR { UPDATE | NO KEY UPDATE | SHARE | KEY
+SHARE } [OF name, …] [NOWAIT | SKIP LOCKED]`, before `LIMIT` or after it,
+several clauses at once, in subqueries and `WITH` queries too, holds the
+rows the query *returns* — of every table of its `FROM`, or of those `OF`
+names (an alias where there is one) — until the transaction ends or rolls
+back to a savepoint before it.  Nothing waits, so nothing deadlocks:
+
+| | another transaction holds the row | it changed after the snapshot |
+|---|---|---|
+| `FOR UPDATE` | goes on: if the other changes it, one of the two fails with `40001` | `40001` at once |
+| `… NOWAIT` | `55P03` | `40001` |
+| `… SKIP LOCKED` | passes the row over; under a `LIMIT` it goes on to further rows | passes it over |
+
+- **What is held** is a premise of the commit, by row: of this
+  transaction and one that writes a held row after its snapshot, one
+  fails with `40001`, at any isolation level, whether this one writes the
+  row or only decides by it.  Two that hold different rows of a table do
+  not meet.  Past 100 000 rows of a table in one statement, the whole
+  table is the premise, and the rows past them are not seen as held.
+- **Who holds what** is kept in memory, per database: `SKIP LOCKED` and
+  `NOWAIT` ask it, and the strengths conflict as PostgreSQL's do (two
+  `SHARE`s do not).  It decides no commit, so what it does not know costs
+  a `40001`, never a row given to two that both commit.  It does not know
+  of a plain `UPDATE` or `DELETE` still open: a `SKIP LOCKED` read may
+  take such a row, and one of the two then fails.  All held rows together
+  take 64 MB at most (some 400 000 rows); past it `SKIP LOCKED` and
+  `NOWAIT` are `54000`, and a plain `FOR UPDATE` goes on, its rows unseen
+  by the others.
+- **The snapshot is the transaction's** (`READ COMMITTED` is snapshot
+  isolation here): in a long transaction, rows changed since it began are
+  passed over, though they may be free.  Take work in a new transaction.
+- **Job tables.**  `UPDATE jobs SET … WHERE id IN (SELECT id FROM jobs
+  WHERE … ORDER BY … LIMIT n FOR UPDATE SKIP LOCKED) RETURNING …`, and
+  the same through a `WITH` query, give each job to one worker, without
+  conflicts between workers: how Solid Queue, GoodJob, Oban, River and
+  pg-boss take theirs.  For new code a queue's `TAKE` (§8.45) is the
+  better way: it leases, so no transaction stays open while a job runs.
+- **Not allowed** (`0A000`), as in PostgreSQL: with `DISTINCT`, `GROUP
+  BY`, `HAVING`, aggregates, window functions, `UNION` and its like, a
+  set-returning function in the select list, a subquery of these in
+  `FROM`, or the side of an outer join that may be `NULL` (`OF` the other
+  side).  Functions, `WITH` queries and `VALUES` in `FROM` are passed by,
+  or refused when `OF` names them.  A name that is not in `FROM` is
+  `42P01`, a materialized view `42809`, a read-only transaction `25006`.
+  With `AS OF` (a past state) it is `0A000`.
+- **Privileges:** `UPDATE` on the table, or on a column of it, besides
+  `SELECT`; under row-level security the rows both the `SELECT` and the
+  `UPDATE` policies let through.
+- **On a cluster** `FOR UPDATE` holds by row as here; `SKIP LOCKED` is
+  `0A000`, since its servers do not tell each other what their
+  transactions hold, and `NOWAIT` is as `FOR UPDATE` alone.  A foreign
+  table's rows are read, not held (`SKIP LOCKED`: `0A000`).
+
+PostgreSQL makes the second transaction wait where this fails one of the
+two; its `KEY SHARE` lets a change of other columns pass, here any change
+of a held row counts.  How it is done: `locking`, `claims`, the plan's
+`Lock Rows` node (`EXPLAIN`).
+
+> **New in 0.5.0.** `SKIP LOCKED`; `NOWAIT` refuses a row another
+> transaction holds (`55P03`); locking clauses in subqueries and `WITH`
+> queries hold rows.
+
+> **Changed in 0.5.0.** `FOR UPDATE` holds the rows returned; it held
+> every row of the tables read, so that a write to any other row
+> conflicted too.  To decide by rows that are *not* there (none booked at
+> that hour), use `SERIALIZABLE` or a constraint.
+
+> **Changed in 0.5.0.** `FOR UPDATE` needs the `UPDATE` privilege, and is
+> refused where a row returned is not a table's row (`DISTINCT`, `GROUP
+> BY`, aggregates, `UNION`, the nullable side of an outer join), as in
+> PostgreSQL; both were accepted.
 
 Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`,
 multi-dimensional arrays, user functions,

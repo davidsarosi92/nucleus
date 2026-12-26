@@ -1089,6 +1089,23 @@ pub trait KvTxn: Send {
     /// serializable.
     fn get_validated(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
 
+    /// Makes `key`, which this transaction read, a premise of its commit,
+    /// as [`get_validated`](Self::get_validated) does — or, where
+    /// [`tells_changes`](Self::tells_changes), says `false` of a key a
+    /// commit after its snapshot wrote already, which is no premise then.
+    fn premise(&self, key: &[u8]) -> Result<bool> {
+        self.get_validated(key)?;
+        Ok(true)
+    }
+
+    /// Whether [`premise`](Self::premise) tells a key already changed, and
+    /// every transaction of the store runs in this process — what passing
+    /// over the rows others hold needs (`SKIP LOCKED`, PLAN.md §M30 A5).
+    /// The default: no.
+    fn tells_changes(&self) -> bool {
+        false
+    }
+
     /// [`scan`](Self::scan), validated as [`get_validated`](Self::get_validated)
     /// over the part of the range consumed.
     fn scan_validated<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>>;
@@ -2384,6 +2401,14 @@ impl KvTxn for LocalTxn {
 
     fn get_validated(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self.0.get_validated(key)?)
+    }
+
+    fn premise(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.0.premise(key))
+    }
+
+    fn tells_changes(&self) -> bool {
+        true
     }
 
     fn scan_validated<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {

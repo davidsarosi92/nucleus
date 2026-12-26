@@ -38,11 +38,11 @@ then), bulk inserts with `RETURNING`, `ignore_conflicts` and
 runner's databases (and their clones).
 
 `select_for_update()` is nucleus's locking read: nothing waits; of the
-transaction that read with `FOR UPDATE` and one that wrote those tables
-after it, one fails at commit with `40001`
+transaction that read with `FOR UPDATE` and one that wrote those rows
+(before nucleus 0.5.0: those tables) after it, one fails with `40001`
 (`django.db.utils.OperationalError`) — retry the transaction.
-`skip_locked=True` is refused; a nucleus queue (`CLAIM`) hands rows to
-one worker.
+`skip_locked=True` works from nucleus 0.5.0 on, but not on a cluster; a
+nucleus queue (`TAKE`) hands each task to one worker.
 
 A preview: Django's own test suite runs on it (tests/README.md) with a
 few dozen of its 2,300 tests in the apps tried still failing — mostly

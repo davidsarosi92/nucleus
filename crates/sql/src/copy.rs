@@ -768,6 +768,7 @@ fn table_query(table: &str, columns: &Option<Vec<String>>) -> crate::ast::Query 
         order_by: vec![],
         limit: None,
         offset: None,
+        locking: Vec::new(),
     }
 }
 

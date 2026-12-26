@@ -123,6 +123,23 @@ fn walk(plan: Plan, wanted: &[bool]) -> (Plan, Vec<Option<usize>>) {
                 map,
             )
         }
+        Plan::Lock { input, mut rows } => {
+            let mut need = wanted.to_vec();
+            for e in rows.iter().flat_map(|r| &r.key) {
+                read(e, &mut need);
+            }
+            let (input, map) = walk(*input, &need);
+            for e in rows.iter_mut().flat_map(|r| &mut r.key) {
+                *e = moved(e, &map);
+            }
+            (
+                Plan::Lock {
+                    input: Box::new(input),
+                    rows,
+                },
+                map,
+            )
+        }
         Plan::Aggregate { input, group, aggs } => {
             let mut need = vec![false; input.width()];
             for g in &group {

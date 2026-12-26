@@ -332,6 +332,9 @@ struct Block {
     foreign: crate::foreign::Held,
     /// Its deferred foreign key checks, made as it commits.
     deferred: crate::deferred::Deferred,
+    /// The rows its locking reads hold — after `txn`: released once that
+    /// is committed or rolled back.
+    claims: crate::claims::Claims,
     /// Its `search_path`, which is the transaction's.
     path: BlockPath,
 }
@@ -1425,6 +1428,7 @@ impl Session {
                         savepoints: Vec::new(),
                         foreign: crate::foreign::Held::default(),
                         deferred: Default::default(),
+                        claims: Default::default(),
                         path: BlockPath {
                             before: self.settings.get(schemas::SEARCH_PATH).cloned(),
                             after: self.settings.get(schemas::SEARCH_PATH).cloned(),
@@ -1500,6 +1504,7 @@ impl Session {
                 }
                 block.savepoints.push(name.clone());
                 block.deferred.savepoint();
+                block.claims.savepoint();
                 let now = self.settings.get(schemas::SEARCH_PATH).cloned();
                 block.path.saved.push((now, block.path.after.clone()));
                 Ok(Output::Command("SAVEPOINT".into()))
@@ -1533,6 +1538,7 @@ impl Session {
                 }
                 block.savepoints.truncate(at + 1);
                 block.deferred.rollback_to(at);
+                block.claims.rollback_to(at);
                 block.path.saved.truncate(at + 1);
                 block.failed = false;
                 if let Some((now, after)) = block.path.saved.last().cloned() {
@@ -1569,6 +1575,7 @@ impl Session {
                 }
                 block.savepoints.truncate(at);
                 block.deferred.release(at);
+                block.claims.release(at);
                 block.path.saved.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
             }
@@ -2409,9 +2416,13 @@ impl Session {
         let mut txn = self.kv.begin(opts)?;
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let before = crate::foreign::install(crate::foreign::Held::default());
+        // (Held until the transaction has ended.)
+        let mut claims = crate::claims::Claims::default();
         let out = crate::datetime::with_now(now, &self.kv, || {
-            crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
-                execute(txn, &self.registry, stmt, params, sink)
+            crate::claims::lend(&mut claims, || {
+                crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
+                    execute(txn, &self.registry, stmt, params, sink)
+                })
             })
         });
         let mut held = crate::foreign::uninstall(before);
@@ -2628,10 +2639,13 @@ impl Session {
             let now = block.now;
             let before = crate::foreign::install(std::mem::take(&mut block.foreign));
             let waiting = crate::deferred::install(std::mem::take(&mut block.deferred));
+            let claims = &mut block.claims;
             let r = r.and_then(|()| {
                 crate::datetime::with_now(now, &self.kv, || {
                     crate::catalog_cache::with_text(stmt, text, || {
-                        execute(txn.as_mut(), &self.registry, stmt, params, sink)
+                        crate::claims::lend(claims, || {
+                            execute(txn.as_mut(), &self.registry, stmt, params, sink)
+                        })
                     })
                 })
             });
@@ -2713,13 +2727,17 @@ impl Session {
                 Some(_) => Ok(()),
             };
             let before = crate::foreign::install(crate::foreign::Held::default());
+            // (Released as this try ends, its transaction before them.)
+            let mut claims = crate::claims::Claims::default();
             let r = settled
                 .and_then(|()| self.check_format(txn.as_mut()))
                 .and_then(|()| {
                     crate::datetime::with_now(now, &self.kv, || {
                         crate::catalog_cache::with_text(stmt, text, || {
-                            crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
-                                execute(txn, &self.registry, stmt, params, sink)
+                            crate::claims::lend(&mut claims, || {
+                                crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
+                                    execute(txn, &self.registry, stmt, params, sink)
+                                })
                             })
                         })
                     })
@@ -3017,6 +3035,7 @@ impl Session {
                     order_by: vec![],
                     limit: None,
                     offset: None,
+                    locking: Vec::new(),
                 };
                 binder.query(&q)?;
                 Some(columns_of(
@@ -3653,20 +3672,14 @@ pub(crate) fn execute_statement(
             }
             Output::Command("ALTER TABLE".into())
         }
-        Statement::Locking(q) => {
-            // A lock is for a write to come (PostgreSQL's refusal too).
-            crate::sequences::read_write("SELECT FOR UPDATE")?;
-            // The rows of every table it reads: premises of the commit.
-            let mut names = Vec::new();
-            crate::ast::query_tables(q, &mut names);
-            for name in names {
-                if let Ok(t) = crate::catalog::table(&*txn, &name) {
-                    crate::dml::rows_are_premise(&*txn, &t)?;
-                }
-            }
-            return execute_statement(txn, reg, &Statement::Query((**q).clone()), params, sink);
-        }
-        Statement::Query(q) => {
+        Statement::Query(_) | Statement::Locking(_) => {
+            // (A locking read's rows are held as they are returned:
+            // `crate::locking`.)
+            let q: &crate::ast::Query = match stmt {
+                Statement::Query(q) => q,
+                Statement::Locking(q) => q,
+                _ => unreachable!("matched above"),
+            };
             let ro: &dyn KvTxn = &*txn;
             let text = crate::catalog_cache::statement_text();
             // A read by key with its key inline: run as its shape, the key

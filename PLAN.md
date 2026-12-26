@@ -22994,16 +22994,37 @@ has the feature), DOCS, changelog.
   Not done: deferrable `UNIQUE` and `PRIMARY KEY`, `MATCH FULL`; Django's
   backend still makes its foreign keys immediate
   (`can_defer_constraint_checks`).
-- **A5 — row-level `FOR UPDATE`, then `SKIP LOCKED`.**  Today a locking
-  read's premise is each table it read, so two workers taking different
-  rows conflict.  The premise becomes the rows returned.  Then a table of
-  claims in memory, row → running transaction: `SKIP LOCKED` passes over
-  a row another claimed, or changed since the snapshot.  No waiting
-  locks, so no deadlocks; the commit's check stays what makes it correct
-  — a claim lost costs a `40001`, never a row taken twice.  For the job
-  libraries that exist (Solid Queue, GoodJob, Oban, River, pg-boss); a
-  queue's `CLAIM` stays the advice for new code.  One server first; on a
-  cluster `0A000` until claims live with the ranges.
+- **A5 — row-level `FOR UPDATE`, then `SKIP LOCKED`.** ✅ 2026-12-26.  A
+  locking read's premise was each table it read, so two workers taking
+  different rows conflicted.  Now it is the rows returned, and a table of
+  claims in memory, row → running transaction, tells who is at a row.
+  - *The plan:* `Lock` above the `LIMIT`, over the keys of the rows
+    (hidden columns of the primary key; `Keyed`, a scan that gives each
+    row's key, for a table without one or partitioned).  The binder
+    refuses what PostgreSQL refuses.
+  - *The premise* is `Transaction::premise`: false where a commit after
+    the snapshot wrote the row already.  Each storage names the keys a
+    change of a row writes: a column table's row may be in the delta
+    store or a segment, and a first version that asked for the row's key
+    alone let a change of it commit (found by the test over storages).
+  - *Claims* (`claims`): one map a database, 64 MB at most, released
+    after the commit is there to be seen, so that a row found free is
+    found changed too.  They decide no commit.
+  - *`SKIP LOCKED` under a `LIMIT`* takes from the limit below as many
+    rows as asked for and as others hold, and four times as many while
+    that is not enough, so a sort stays a top-k.
+  - From PostgreSQL's documentation: what the clauses mean, where they are
+    allowed, the strengths' conflicts.  Not taken: waiting, its row marks
+    on disk, `EvalPlanQual` (a changed row read again).
+  - Measured (100 000 rows, one session, in memory, before → after): a
+    point `FOR UPDATE` 22.1 → 13.2 µs, with an `UPDATE` in a block
+    73.5 → 65.5 µs; a plain point read is 11.  The plan of a locking read
+    is now kept by its shape as a query's; without that it was 32 µs.
+  - 126 records of the script as PostgreSQL 18's; 8 workers drain 400
+    jobs in three ways of the job libraries, each once and without a
+    conflict; 40 runs of random transactions against a model.
+  Not done: `SKIP LOCKED` on a cluster (`0A000` until claims live with the
+  ranges); a plain `UPDATE` claims nothing.
 - **A6 — types.**  Arrays of enums, `CREATE DOMAIN`, composite types,
   range types.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /

@@ -49,6 +49,7 @@ pub fn snapshot(kv: &Arc<dyn Kv>, registry: &Registry, as_of: &AsOf) -> Result<T
         order_by: vec![],
         limit: None,
         offset: None,
+        locking: Vec::new(),
     });
     let mut txn = kv.begin(TxnOptions::read_only())?;
     let now = crate::datetime::from_system(kv.wall_clock());

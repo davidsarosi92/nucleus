@@ -336,6 +336,7 @@ pub(crate) fn clauses(r: &ast::Remember) -> ast::Query {
         order_by: vec![],
         limit: None,
         offset: None,
+        locking: Vec::new(),
     }
 }
 

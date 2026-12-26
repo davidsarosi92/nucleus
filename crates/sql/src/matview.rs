@@ -64,6 +64,11 @@ pub(crate) fn refuse(t: &Table, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `t` is a materialized view's rows, which nobody else writes.
+pub(crate) fn is_view(t: &Table) -> bool {
+    t.materialized.is_some()
+}
+
 /// Runs `f` as a refresh: writes to views allowed.
 fn refreshing<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     struct Reset(bool);
@@ -108,7 +113,12 @@ fn continuous_form(why: &str) -> Error {
 
 /// The shape of a continuous view's query, or why it has none.
 fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
-    if q.with.is_some() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+    if q.with.is_some()
+        || !q.order_by.is_empty()
+        || q.limit.is_some()
+        || q.offset.is_some()
+        || !q.locking.is_empty()
+    {
         return Err(continuous_form("no WITH, ORDER BY, LIMIT or OFFSET"));
     }
     let SetExpr::Select(s) = &q.body else {
@@ -460,6 +470,7 @@ fn query(body: SetExpr) -> ast::Query {
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        locking: Vec::new(),
     }
 }
 
@@ -834,6 +845,10 @@ impl TableStorage for Watching {
 
     fn exists(&self, txn: &dyn KvTxn, t: &Table, key: &[u8], validated: bool) -> Result<bool> {
         self.inner.exists(txn, t, key, validated)
+    }
+
+    fn premise(&self, txn: &dyn KvTxn, t: &Table, key: &[u8]) -> Result<bool> {
+        self.inner.premise(txn, t, key)
     }
 
     fn get(

@@ -54,14 +54,13 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     supports_uuid7_function = True
     supports_uuid7_function_in_default = True
 
-    # SELECT … FOR UPDATE: the tables read are premises of the commit (a
-    # concurrent write fails one of the two with 40001; nothing waits, so
-    # NOWAIT is what it always does).  SKIP LOCKED: a queue's CLAIM.
+    # SELECT … FOR UPDATE: the rows returned (before 0.5.0 the tables read)
+    # are premises of the commit: a concurrent write fails one of the two
+    # with 40001; nothing waits.
     has_select_for_update = True
     has_select_for_update_nowait = True
     has_select_for_update_of = True
     has_select_for_no_key_update = True
-    has_select_for_update_skip_locked = False
     supports_select_for_update_with_limit = True
 
     # Transactions.
@@ -100,6 +99,11 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     can_clone_databases = True
     test_db_allows_multiple_connections = True
     supports_sequence_reset = True
+
+    @cached_property
+    def has_select_for_update_skip_locked(self):
+        # (On a cluster the server refuses it.)
+        return self.connection.get_database_version() >= (0, 5, 0)
 
     @cached_property
     def django_test_skips(self):

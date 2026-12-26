@@ -1110,6 +1110,7 @@ fn insert_clause(
             order_by: vec![],
             limit: None,
             offset: None,
+            locking: Vec::new(),
         };
         (None, q, Vec::new())
     } else {

@@ -158,7 +158,10 @@ pub(crate) fn with_text<T>(
     text: Option<&str>,
     f: impl FnOnce() -> T,
 ) -> T {
-    let text = text.filter(|_| matches!(stmt, crate::ast::Statement::Query(_)));
+    let text = text.filter(|_| {
+        use crate::ast::Statement::{Locking, Query};
+        matches!(stmt, Query(_) | Locking(_))
+    });
     let before = TEXT.with(|t| t.replace(text.map(str::to_string)));
     let out = f();
     TEXT.with(|t| *t.borrow_mut() = before);

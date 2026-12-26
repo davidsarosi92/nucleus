@@ -193,6 +193,9 @@ fn window(func: WinFunc, args: Vec<Expr>, by: Expr, desc: bool) -> WindowFunc {
 /// partitioned table's, its partitions' —, as the plan of its candidates
 /// ([module docs](self)); any other plan as it is.
 pub fn fused(plan: Plan) -> Plan {
+    if plan.takes_more() {
+        return plan;
+    }
     let mut plan = crate::optimizer::map_children(plan, &fused);
     let Plan::Limit {
         input,

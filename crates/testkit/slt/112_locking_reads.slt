@@ -1,0 +1,559 @@
+# Locking reads (PLAN.md §M30 A5): FOR UPDATE and its weaker forms, OF,
+# NOWAIT, SKIP LOCKED, where they are allowed and what they hold — as
+# PostgreSQL 18 answers them (scripts/slt-pg.py check --session).  What
+# two sessions do to each other: crates/sql/tests/locking.rs.
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int, g int)
+
+statement ok
+CREATE TABLE u (id int PRIMARY KEY, tid int)
+
+statement ok
+CREATE TABLE nokey (a int, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 1), (2, 20, 0), (3, 30, 1), (4, 40, 0)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO nokey VALUES (1, 'x'), (2, 'y'), (3, 'z')
+
+# Every strength, every wait; the clause before the limit or after it.
+
+query I
+SELECT v FROM t WHERE id = 2 FOR UPDATE
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR UPDATE NOWAIT
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR UPDATE SKIP LOCKED
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR NO KEY UPDATE
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR NO KEY UPDATE NOWAIT
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR NO KEY UPDATE SKIP LOCKED
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR SHARE
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR SHARE NOWAIT
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR SHARE SKIP LOCKED
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR KEY SHARE
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR KEY SHARE NOWAIT
+----
+20
+
+query I
+SELECT v FROM t WHERE id = 2 FOR KEY SHARE SKIP LOCKED
+----
+20
+
+query I
+SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE
+----
+1
+2
+
+query I
+SELECT id FROM t ORDER BY id FOR UPDATE LIMIT 2
+----
+1
+2
+
+query I
+SELECT id FROM t ORDER BY id DESC LIMIT 2 OFFSET 1 FOR UPDATE SKIP LOCKED
+----
+3
+2
+
+query I
+SELECT id FROM t ORDER BY v DESC FOR UPDATE SKIP LOCKED
+----
+4
+3
+2
+1
+
+query I
+SELECT id FROM t ORDER BY id FETCH FIRST 1 ROW ONLY FOR SHARE
+----
+1
+
+query I
+SELECT id FROM t WHERE id = 1 FOR UPDATE FOR SHARE
+----
+1
+
+query I
+SELECT id FROM t WHERE id > 9 FOR UPDATE SKIP LOCKED
+----
+
+
+query I
+SELECT id FROM t ORDER BY id LIMIT 0 FOR UPDATE SKIP LOCKED
+----
+
+
+query I
+SELECT id FROM t WHERE id = 1 FOR READ ONLY
+----
+1
+
+query I
+SELECT 1 FOR UPDATE
+----
+1
+
+query I
+(SELECT id FROM t WHERE id = 3 FOR UPDATE)
+----
+3
+
+# A table without a primary key.
+
+query IT
+SELECT * FROM nokey ORDER BY a FOR UPDATE
+----
+1 x
+2 y
+3 z
+
+query T
+SELECT b FROM nokey WHERE a > 1 ORDER BY a DESC LIMIT 1 FOR UPDATE SKIP LOCKED
+----
+z
+
+# OF: names of the FROM, aliases before tables.
+
+query IIIII
+SELECT * FROM t JOIN u ON u.tid = t.id ORDER BY 1 FOR UPDATE OF u
+----
+1 10 1 1 1
+2 20 0 2 2
+
+query II
+SELECT a.id, b.id FROM t a JOIN t b USING (id) WHERE id = 1 FOR UPDATE OF a NOWAIT FOR SHARE OF b SKIP LOCKED
+----
+1 1
+
+query I
+SELECT x.id FROM t x, nokey n WHERE x.id = n.a ORDER BY 1 FOR UPDATE OF x, n
+----
+1
+2
+3
+
+statement error 42P01
+SELECT * FROM t FOR UPDATE OF x
+
+statement error 42P01
+SELECT * FROM t a FOR UPDATE OF t
+
+statement error 42P01
+SELECT 1 FOR UPDATE OF t
+
+statement error 42601
+SELECT * FROM t FOR UPDATE OF nowhere.t
+
+statement error 42601
+SELECT id FROM t FOR UPDATE SKIP LOCKED NOWAIT
+
+statement error 42601
+SELECT id FROM t FOR UPDATE ORDER BY id
+
+# Rows that are not a table's.
+
+statement error 0A000
+SELECT DISTINCT v FROM t FOR UPDATE
+
+statement error 0A000
+SELECT DISTINCT ON (g) v FROM t FOR UPDATE
+
+statement error 0A000
+SELECT g FROM t GROUP BY g FOR UPDATE
+
+statement error 0A000
+SELECT 1 FROM t HAVING count(*) > 0 FOR UPDATE
+
+statement error 0A000
+SELECT count(*) FROM t FOR UPDATE
+
+statement error 0A000
+SELECT row_number() OVER () FROM t FOR UPDATE
+
+statement error 0A000
+SELECT 1 UNION SELECT 2 FOR UPDATE
+
+statement error 0A000
+VALUES (1) FOR UPDATE
+
+statement error 0A000
+(SELECT id FROM t FOR UPDATE) UNION ALL SELECT 5
+
+statement error 0A000
+SELECT * FROM (SELECT g, count(*) FROM t GROUP BY g) s FOR UPDATE
+
+statement error 0A000
+SELECT * FROM (SELECT DISTINCT g FROM t) s FOR UPDATE
+
+statement error 0A000
+SELECT * FROM (SELECT * FROM t UNION SELECT * FROM t) s FOR UPDATE
+
+statement error 0A000
+SELECT * FROM t LEFT JOIN u ON u.tid = t.id FOR UPDATE
+
+statement error 0A000
+SELECT * FROM t RIGHT JOIN u ON u.tid = t.id FOR UPDATE
+
+statement error 0A000
+SELECT * FROM t FULL JOIN u ON u.tid = t.id FOR UPDATE
+
+query II
+SELECT t.id, u.id FROM t LEFT JOIN u ON u.tid = t.id ORDER BY 1 FOR UPDATE OF t
+----
+1 1
+2 2
+3 NULL
+4 NULL
+
+statement error 0A000
+SELECT * FROM t LEFT JOIN (SELECT * FROM u) s ON s.tid = t.id FOR UPDATE
+
+# Functions, WITH queries and VALUES are passed by, unless named.
+
+query I
+SELECT * FROM generate_series(1, 2) f FOR UPDATE
+----
+1
+2
+
+statement error 0A000
+SELECT * FROM generate_series(1, 2) f FOR UPDATE OF f
+
+query II
+SELECT id, f FROM t, generate_series(1, 1) f WHERE id = 1 FOR UPDATE
+----
+1 1
+
+query I
+WITH c AS (SELECT * FROM t) SELECT id FROM c ORDER BY id FOR UPDATE
+----
+1
+2
+3
+4
+
+statement error 0A000
+WITH c AS (SELECT * FROM t) SELECT * FROM c FOR UPDATE OF c
+
+query I
+SELECT * FROM (VALUES (1)) x FOR UPDATE
+----
+1
+
+# In subqueries and WITH queries.
+
+query III
+SELECT * FROM (SELECT * FROM t) s WHERE id = 2 FOR UPDATE
+----
+2 20 0
+
+query I
+SELECT s.v FROM (SELECT * FROM t ORDER BY id LIMIT 1) s FOR UPDATE OF s
+----
+10
+
+query II
+SELECT s.id, u.id FROM (SELECT id, v FROM t WHERE g = 1) s JOIN u ON u.tid = s.id FOR UPDATE SKIP LOCKED
+----
+1 1
+
+query IT
+SELECT * FROM (SELECT * FROM nokey WHERE a < 3) s ORDER BY a DESC FOR UPDATE
+----
+2 y
+1 x
+
+query I
+WITH c AS (SELECT id FROM t WHERE id = 1 FOR UPDATE) SELECT * FROM c
+----
+1
+
+query I
+SELECT id FROM t WHERE id IN (SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t WHERE id = (SELECT max(tid) FROM u) FOR UPDATE
+----
+2
+
+query I
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id FOR UPDATE) ORDER BY id
+----
+1
+2
+
+# The statements job queues are run with.
+
+statement ok
+CREATE TABLE jobs (id int PRIMARY KEY, state text NOT NULL, priority int NOT NULL, attempt int NOT NULL DEFAULT 0)
+
+statement ok
+CREATE INDEX jobs_ready ON jobs (state, priority, id)
+
+statement ok
+INSERT INTO jobs SELECT i, 'available', i % 3 FROM generate_series(1, 9) i
+
+query IT rowsort
+UPDATE jobs SET state = 'executing', attempt = attempt + 1 WHERE id IN (SELECT id FROM jobs WHERE state = 'available' ORDER BY priority, id LIMIT 2 FOR UPDATE SKIP LOCKED) RETURNING id, state
+----
+3 executing
+6 executing
+
+query II rowsort
+WITH locked AS (SELECT id FROM jobs WHERE state = 'available' ORDER BY priority, id LIMIT 2 FOR UPDATE SKIP LOCKED) UPDATE jobs SET state = 'executing' FROM locked WHERE jobs.id = locked.id RETURNING jobs.id, jobs.priority
+----
+1 1
+9 0
+
+query I
+WITH next AS (SELECT id FROM jobs WHERE state = 'available' ORDER BY priority, id FOR UPDATE SKIP LOCKED LIMIT 1) DELETE FROM jobs USING next WHERE jobs.id = next.id RETURNING jobs.id
+----
+4
+
+query I
+DELETE FROM jobs WHERE id = (SELECT id FROM jobs WHERE state = 'available' ORDER BY priority, id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id
+----
+7
+
+query TI
+SELECT state, count(*) FROM jobs GROUP BY state ORDER BY state
+----
+available 3
+executing 4
+
+# INSERT … SELECT, CREATE TABLE AS.
+
+statement ok
+INSERT INTO u SELECT id + 10, id FROM t WHERE id = 1 FOR UPDATE
+
+statement ok
+CREATE TABLE copied AS SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE
+
+query I
+SELECT count(*) FROM copied
+----
+2
+
+# A partitioned table.
+
+statement ok
+CREATE TABLE parts (id int, day int, v int, PRIMARY KEY (id, day)) PARTITION BY RANGE (day)
+
+statement ok
+CREATE TABLE parts_a PARTITION OF parts FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE parts_b PARTITION OF parts FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO parts VALUES (1, 1, 1), (2, 11, 2), (3, 12, 3)
+
+query III
+SELECT * FROM parts ORDER BY id FOR UPDATE
+----
+1 1 1
+2 11 2
+3 12 3
+
+query I
+SELECT v FROM parts WHERE day > 9 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+----
+2
+
+# A transaction's own rows are its own, however often.
+
+statement ok
+BEGIN
+
+query I
+SELECT id FROM t WHERE id = 1 FOR SHARE
+----
+1
+
+query I
+SELECT id FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED
+----
+1
+
+statement ok
+UPDATE t SET v = v + 1 WHERE id = 1
+
+statement ok
+INSERT INTO t VALUES (5, 50, 1)
+
+query II
+SELECT id, v FROM t WHERE id IN (1, 5) ORDER BY id FOR UPDATE NOWAIT
+----
+1 11
+5 50
+
+statement ok
+ROLLBACK
+
+# Not in a read-only transaction.
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+SELECT id FROM t FOR UPDATE
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+WITH c AS (SELECT id FROM t FOR SHARE SKIP LOCKED) SELECT * FROM c
+
+statement ok
+ROLLBACK
+
+# The right to update is needed, on a column of the table at least.
+
+statement ok
+CREATE ROLE a5_reader
+
+statement ok
+GRANT SELECT ON t, u TO a5_reader
+
+statement ok
+SET ROLE a5_reader
+
+query I
+SELECT id FROM t WHERE id = 1
+----
+1
+
+statement error 42501
+SELECT id FROM t FOR UPDATE
+
+statement error 42501
+SELECT id FROM t FOR KEY SHARE
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT UPDATE (v) ON t TO a5_reader
+
+statement ok
+SET ROLE a5_reader
+
+query I
+SELECT id FROM t WHERE id = 1 FOR UPDATE
+----
+1
+
+query I
+SELECT t.id FROM t JOIN u ON u.tid = t.id WHERE t.id = 2 FOR UPDATE OF t
+----
+2
+
+statement error 42501
+SELECT t.id FROM t JOIN u ON u.tid = t.id FOR UPDATE
+
+statement ok
+RESET ROLE
+
+# Row-level security: the rows it may read and update.
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY see ON t FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY change ON t FOR UPDATE USING (g = 1)
+
+statement ok
+SET ROLE a5_reader
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM t ORDER BY id FOR UPDATE
+----
+1
+3
+
+statement ok
+RESET ROLE
+
+# A materialized view's rows are nobody's to write.
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT g, count(*) AS n FROM t GROUP BY g
+
+statement error 42809
+SELECT * FROM mv FOR UPDATE
+
+statement ok
+DROP MATERIALIZED VIEW mv
+
+statement ok
+REVOKE ALL ON t, u FROM a5_reader
+
+statement ok
+DROP ROLE a5_reader
+
+# nucleus-only: time travel
+statement error 0A000
+SELECT * FROM t AS OF TIMESTAMP '2026-01-01' FOR UPDATE
