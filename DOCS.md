@@ -5123,6 +5123,27 @@ of a held row counts.  How it is done: `locking`, `claims`, the plan's
 > at their own `;`: one inside a string or a comment ends none, also at a
 > line's end.
 
+**Set-returning functions in the select list** (`binder/sets`, §M30 A9).
+`SELECT id, unnest(tags) FROM posts` gives a row for each value, as many
+as the function returns, none where it returns none.  `generate_series`,
+`unnest`, `json_array_elements` and `json_array_elements_text`,
+`json_object_keys`, `json_path_query`, their `jsonb_…` names and any
+registered table function of one column stand so, alone or inside an
+expression.  Several run side by side, a row of each at a time, the
+shorter ones padded with `NULL`; one that is another's argument runs
+first (`unnest(ARRAY[generate_series(1, 2), 7])`).  They run after
+grouping and window functions and before `DISTINCT` and `LIMIT`; `ORDER
+BY` and `GROUP BY` may name what they return, and `INSERT INTO t VALUES
+(generate_series(1, 9))` inserts nine rows.  Elsewhere they are `0A000`,
+as in PostgreSQL: in `WHERE`, `HAVING`, a join's condition, an
+aggregate's or a window function's argument, `CASE`, `COALESCE`,
+`RETURNING`, `SET`, several `VALUES` rows; under `AND`, `OR`, `NOT` and
+`BETWEEN` `42804`.  One of several columns (`json_each`) is called in
+`FROM`: there is no row value to hold them.  Planned as a lateral function
+of `FROM`: over 200 000 rows of three values both take 0.12 s.
+
+> **New in 0.5.0.** Set-returning functions in the select list.
+
 Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`,
 multi-dimensional arrays, user functions,
 the rest of issue #16's forms.
@@ -9806,8 +9827,8 @@ of `*`) and `json_object_keys`; aggregates
 are PostgreSQL's (`22023 cannot delete from scalar`, `22P02 path
 element at position 1 is not an integer: "x"`, `22004` a `NULL` path
 step or key, `2202E` uneven arrays).  Not there yet: arrays of `json` (no
-`json[]`), `row_to_json` (no row values: `json_build_object`), set-returning functions in the select list (PostgreSQL's
-`SELECT json_each(j)`: in `FROM`), and `jsonb`'s raw-scalar quirk
+`json[]`), `row_to_json` and `SELECT json_each(j)` (no row values:
+`json_build_object`, and `json_each` in `FROM`), and `jsonb`'s raw-scalar quirk
 (`'1'::jsonb -> 0` is `1` there, `NULL` here).
 
 **SQL/JSON paths** (`json::path`, §M14.15 J3a): PostgreSQL's

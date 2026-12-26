@@ -366,6 +366,9 @@ impl<'a> Binder<'a> {
                         if contains_agg(self.registry, expr) || contains_window(expr) {
                             return Err(refuse("Its query has an aggregate or a window function."));
                         }
+                        if super::sets::contains_set(self.registry, expr) {
+                            return Err(refuse("Its query has a set-returning function."));
+                        }
                         let (e, _) = inner.expr(expr, &scope)?;
                         let not_null = matches!(e, Expr::Column(i) if scope.cols[i].not_null);
                         values.push((lower(e)?, not_null));

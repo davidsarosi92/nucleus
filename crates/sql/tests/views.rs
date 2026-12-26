@@ -618,3 +618,25 @@ fn a_view_of_the_past_and_of_a_branch() {
         "42501"
     );
 }
+
+/// A view's select list may call set-returning functions; such a view is
+/// read, not written through.
+#[test]
+fn a_view_of_a_set() {
+    let mut s = Session::new(db());
+    run(&mut s, "CREATE TABLE t (id int PRIMARY KEY, tags text[])");
+    run(&mut s, "INSERT INTO t VALUES (1, '{a,b}'), (2, '{}')");
+    run(
+        &mut s,
+        "CREATE VIEW v AS SELECT id, unnest(tags) AS tag FROM t",
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM v"), ["1 a", "1 b"]);
+    assert_eq!(code(&mut s, "UPDATE v SET id = 3"), "55000");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name FROM nc_catalog.views WHERE NOT updatable"
+        ),
+        ["v"]
+    );
+}

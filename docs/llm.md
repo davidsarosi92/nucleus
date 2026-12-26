@@ -291,7 +291,8 @@ key — shortest paths),
 `SELECT [DISTINCT]`, `FROM` with comma
 joins and `[INNER|LEFT|RIGHT|FULL|CROSS] JOIN … ON | USING`, subqueries in
 `FROM`, `generate_series(a, b [, step])` and `unnest(array) [WITH
-ORDINALITY]` in `FROM`, `WHERE`, `GROUP BY` (also `ROLLUP (…)`, `CUBE (…)`,
+ORDINALITY]` in `FROM` (from 0.5.0 in the select list too: `SELECT id,
+unnest(tags) FROM t`), `WHERE`, `GROUP BY` (also `ROLLUP (…)`, `CUBE (…)`,
 `GROUPING SETS (…)`, `GROUPING(…)`), `HAVING`, `UNION | EXCEPT |
 INTERSECT [ALL]`, `ORDER BY … [ASC|DESC] [NULLS FIRST|LAST]`, `LIMIT`,
 `OFFSET`.  Graphs (SQL/PGQ) over tables: `CREATE PROPERTY GRAPH g VERTEX
@@ -436,11 +437,10 @@ before a generation's queries records what each returned
 
 | Not there | Instead |
 |-----------|---------|
-| `CREATE VIEW` | a `WITH` query, or `CREATE MATERIALIZED VIEW` |
-| `unnest(…)` in the select list | `SELECT … FROM unnest(…) AS u(x)` |
+| `CREATE TEMPORARY VIEW` or `TABLE` | a `WITH` query |
 | `json[]`, `json_each(…)` in the select list | `json_agg` / `json_build_array`; `SELECT … FROM t, json_each(t.doc) e` |
 | `COPY … TO 'file'`, `COPY … FROM 'file'` | `COPY t TO STDOUT` / `COPY (query) TO STDOUT [(FORMAT csv, HEADER)]` (the lines as rows of one column, `copy`, or a pg driver's copy-out), or a query (`batches` in the drivers); `COPY t FROM STDIN` with the data from the client (a driver's copy, `ncsql \copy`) |
-| `$$` strings, user-defined functions, triggers | — |
+| user-defined functions, triggers | — |
 
 ## Finding your way
 

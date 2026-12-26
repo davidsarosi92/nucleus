@@ -84,6 +84,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   the JDBC, .NET and Django drivers, GraphQL, REST, gRPC, MCP and
   `codegen`.  A release before 0.5.0 opens such a database, without the
   views.
+- Set-returning functions in the select list (§M30 A9): `SELECT id,
+  unnest(tags) FROM t`, `generate_series`, `json_array_elements`, …, with
+  PostgreSQL's meaning: side by side, after grouping, before `DISTINCT`.
 - Fixed (security): `RETURNING` gave columns to a role that may write a
   table and not read it.  It asks for `SELECT` on what it returns, as
   PostgreSQL's does (`42501`).

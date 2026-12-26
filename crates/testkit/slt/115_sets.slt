@@ -1,0 +1,556 @@
+# Set-returning functions in a select list (PLAN.md §M30 A9): each result
+# as PostgreSQL 18 has it.
+
+statement ok
+CREATE TABLE st (id int PRIMARY KEY, g int, a int[], b text[])
+
+statement ok
+INSERT INTO st VALUES (1, 1, '{10,20,30}', '{x,y}'), (2, 1, '{}', '{z}'), (3, 2, NULL, NULL), (4, 2, '{40}', '{}')
+
+statement ok
+CREATE TABLE sd (id int PRIMARY KEY, d jsonb)
+
+statement ok
+INSERT INTO sd VALUES (1, '[1, "two", null]'), (2, '{"k": 1, "l": [2]}')
+
+query I
+SELECT generate_series(1, 3)
+----
+1
+2
+3
+
+query I
+SELECT unnest(ARRAY[3, 1, 2])
+----
+3
+1
+2
+
+query T
+SELECT unnest('{a,b}'::text[])
+----
+a
+b
+
+query II
+SELECT id, unnest(a) FROM st ORDER BY id
+----
+1 10
+1 20
+1 30
+4 40
+
+query II
+SELECT id, unnest(a) AS e FROM st ORDER BY e DESC
+----
+4 40
+1 30
+1 20
+1 10
+
+query II
+SELECT id, unnest(a) FROM st ORDER BY 2 DESC, 1
+----
+4 40
+1 30
+1 20
+1 10
+
+query II
+SELECT id, unnest(a) FROM st ORDER BY unnest(a) DESC
+----
+4 40
+1 30
+1 20
+1 10
+
+query II
+SELECT id, unnest(a) FROM st ORDER BY id DESC LIMIT 2
+----
+4 40
+1 10
+
+query II
+SELECT id, unnest(a) FROM st ORDER BY id LIMIT 2 OFFSET 1
+----
+1 20
+1 30
+
+query IIT
+SELECT id, unnest(a), unnest(b) FROM st ORDER BY id
+----
+1 10 x
+1 20 y
+1 30 NULL
+2 NULL z
+4 40 NULL
+
+query III
+SELECT id, generate_series(1, 2), generate_series(1, 4) FROM st WHERE id < 3 ORDER BY id
+----
+1 1 1
+1 2 2
+1 NULL 3
+1 NULL 4
+2 1 1
+2 2 2
+2 NULL 3
+2 NULL 4
+
+query II
+SELECT id, unnest(a) + 1 FROM st ORDER BY id
+----
+1 11
+1 21
+1 31
+4 41
+
+query II
+SELECT id, unnest(a) * unnest(ARRAY[1, 2]) FROM st ORDER BY id
+----
+1 10
+1 40
+1 NULL
+2 NULL
+2 NULL
+3 NULL
+3 NULL
+4 40
+4 NULL
+
+query I
+SELECT generate_series(1, generate_series(1, 3))
+----
+1
+1
+2
+1
+2
+3
+
+query II
+SELECT generate_series(1, generate_series(1, 2)), generate_series(10, 11)
+----
+1 10
+1 11
+2 11
+
+query II
+SELECT generate_series(generate_series(1, 2), 3), generate_series(5, generate_series(5, 6))
+----
+1 5
+2 NULL
+3 NULL
+2 5
+3 6
+
+query I
+SELECT unnest(ARRAY[generate_series(1, 2), 7])
+----
+1
+7
+2
+7
+
+query I
+SELECT DISTINCT unnest(ARRAY[2, 1, 2]) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT DISTINCT unnest(ARRAY[2, 1, 2]) AS u ORDER BY u DESC
+----
+2
+1
+
+query II
+SELECT DISTINCT ON (g) g, unnest(a) FROM st ORDER BY g, 2 DESC
+----
+1 30
+2 40
+
+query I
+SELECT count(*) FROM (SELECT unnest(a) FROM st) s
+----
+4
+
+query II
+SELECT id, u FROM (SELECT id, unnest(a) AS u FROM st) s WHERE u > 15 ORDER BY 1, 2
+----
+1 20
+1 30
+4 40
+
+query II
+SELECT g, unnest(array_agg(id ORDER BY id)) FROM st GROUP BY g ORDER BY g
+----
+1 1
+1 2
+2 3
+2 4
+
+query III
+SELECT g, count(*), generate_series(1, 2) FROM st GROUP BY g ORDER BY g
+----
+1 2 1
+1 2 2
+2 2 1
+2 2 2
+
+query II
+SELECT count(*), generate_series(1, 2) FROM st
+----
+4 1
+4 2
+
+query II
+SELECT generate_series(1, max(id)) AS s, sum(g) FROM st ORDER BY s
+----
+1 6
+2 6
+3 6
+4 6
+
+query II
+SELECT unnest(a), count(*) FROM st GROUP BY unnest(a) ORDER BY 1
+----
+10 1
+20 1
+30 1
+40 1
+
+query II
+SELECT unnest(a) AS u, count(*) FROM st GROUP BY u ORDER BY u
+----
+10 1
+20 1
+30 1
+40 1
+
+query II
+SELECT unnest(a) / 20 AS u, count(*) FROM st GROUP BY 1 ORDER BY 1
+----
+0 1
+1 2
+2 1
+
+query II
+SELECT unnest(a), count(*) FROM st GROUP BY 1 HAVING count(*) > 0 ORDER BY 1 DESC LIMIT 2
+----
+40 1
+30 1
+
+query III
+SELECT id, unnest(ARRAY[1, 2]), row_number() OVER (ORDER BY id DESC) FROM st ORDER BY id
+----
+1 1 4
+1 2 4
+2 1 3
+2 2 3
+3 1 2
+3 2 2
+4 1 1
+4 2 1
+
+query II
+SELECT id, generate_series(1, rank() OVER (ORDER BY g)) FROM st ORDER BY 1, 2
+----
+1 1
+2 1
+3 1
+3 2
+3 3
+4 1
+4 2
+4 3
+
+query III
+SELECT g, unnest(ARRAY[1, 2]), sum(count(*)) OVER () FROM st GROUP BY g ORDER BY g
+----
+1 1 4
+1 2 4
+2 1 4
+2 2 4
+
+query IT
+SELECT id, jsonb_array_elements(d) FROM sd WHERE id = 1
+----
+1 1
+1 "two"
+1 null
+
+query IT
+SELECT id, jsonb_array_elements_text(d) FROM sd WHERE id = 1
+----
+1 1
+1 two
+1 NULL
+
+query IT
+SELECT id, jsonb_object_keys(d) FROM sd WHERE id = 2
+----
+2 k
+2 l
+
+query T
+SELECT jsonb_path_query('[1,2,3]', '$[*] ? (@ > 1)')
+----
+2
+3
+
+query T
+SELECT json_array_elements('[1,[2]]')
+----
+1
+[2]
+
+query T
+SELECT jsonb_array_elements('[{"a":1},{"a":2}]') ->> 'a'
+----
+1
+2
+
+query T
+SELECT generate_series(timestamp '2026-01-01', timestamp '2026-01-03', interval '1 day')
+----
+2026-01-01 00:00:00
+2026-01-02 00:00:00
+2026-01-03 00:00:00
+
+query I
+SELECT generate_series(3, 1, -1) UNION ALL SELECT unnest(ARRAY[9])
+----
+3
+2
+1
+9
+
+query I
+SELECT id FROM st WHERE 20 IN (SELECT unnest(a)) ORDER BY id
+----
+1
+
+query IT
+SELECT id, EXISTS (SELECT unnest(a)) FROM st ORDER BY id
+----
+1 t
+2 f
+3 f
+4 t
+
+query IT
+SELECT id, (SELECT unnest(a) ORDER BY 1 DESC LIMIT 1) FROM st ORDER BY id
+----
+1 30
+2 NULL
+3 NULL
+4 40
+
+query IT
+SELECT id, ARRAY(SELECT unnest(a) + 1) FROM st ORDER BY id
+----
+1 {11,21,31}
+2 {}
+3 {}
+4 {41}
+
+query II
+WITH w AS (SELECT id, unnest(a) AS u FROM st) SELECT id, sum(u) FROM w GROUP BY id ORDER BY id
+----
+1 60
+4 40
+
+query II
+SELECT s.id, l.u FROM st s, LATERAL (SELECT unnest(s.a) AS u) l ORDER BY 1, 2
+----
+1 10
+1 20
+1 30
+4 40
+
+query II
+SELECT unnest(NULL::int[]), 1
+----
+
+query II
+SELECT unnest('{}'::int[]), generate_series(1, 2)
+----
+NULL 1
+NULL 2
+
+query I
+SELECT generate_series(1, 0)
+----
+
+query II
+SELECT generate_series(1, 2) AS a, 5 WHERE false
+----
+
+query I
+SELECT abs(generate_series(-2, 0))
+----
+2
+1
+0
+
+query T
+SELECT generate_series(1, 2) IN (2, 3)
+----
+f
+t
+
+query error 42804
+SELECT generate_series(1, 2) BETWEEN 2 AND 3
+
+query T
+SELECT generate_series(1, 2)::text || 'x'
+----
+1x
+2x
+
+query T
+SELECT (ARRAY['p', 'q', 'r'])[generate_series(1, 3)]
+----
+p
+q
+r
+
+statement ok
+CREATE TABLE sn AS SELECT id, unnest(a) AS u FROM st
+
+query II
+SELECT * FROM sn ORDER BY 1, 2
+----
+1 10
+1 20
+1 30
+4 40
+
+statement ok
+INSERT INTO sn SELECT 9, generate_series(1, 2)
+
+statement ok
+INSERT INTO sn VALUES (8, generate_series(5, 7))
+
+query II
+SELECT * FROM sn WHERE id > 5 ORDER BY 1, 2
+----
+8 5
+8 6
+8 7
+9 1
+9 2
+
+statement ok
+CREATE VIEW sv AS SELECT id, unnest(a) AS u FROM st
+
+query II
+SELECT * FROM sv WHERE id = 1 ORDER BY u DESC
+----
+1 30
+1 20
+1 10
+
+query I
+SELECT count(*) FROM sv
+----
+4
+
+statement error 0A000
+SELECT id FROM st WHERE unnest(a) = 1
+
+statement error 0A000
+SELECT sum(unnest(a)) FROM st
+
+statement error 0A000
+SELECT CASE WHEN id = 1 THEN unnest(a) END FROM st
+
+statement error 0A000
+SELECT coalesce(unnest(a), 0) FROM st
+
+statement error 0A000
+SELECT sum(unnest(a)) OVER () FROM st
+
+statement error 0A000
+SELECT id FROM st LIMIT unnest(ARRAY[1])
+
+statement error 0A000
+UPDATE st SET g = unnest(a)
+
+statement error 0A000
+INSERT INTO sn VALUES (1, 2), (3, generate_series(1, 2))
+
+statement error 0A000
+INSERT INTO sn VALUES (1, 2) RETURNING unnest(ARRAY[1])
+
+statement error 0A000
+SELECT st.id FROM st JOIN sn ON unnest(st.a) = sn.u
+
+statement error 0A000
+SELECT id, unnest(a) FROM st FOR UPDATE
+
+statement error 0A000
+SELECT g FROM st GROUP BY g HAVING generate_series(1, 2) = 1
+
+statement error 0A000
+CREATE TABLE sx (i int DEFAULT generate_series(1, 2))
+
+statement error 0A000
+CREATE TABLE sx (i int CHECK (generate_series(1, 2) = i))
+
+statement error 42883
+SELECT unnest(a, b, 1) FROM st
+
+statement error 42803
+SELECT unnest(a), count(*) FROM st
+
+statement error 42803
+SELECT g, unnest(a) FROM st GROUP BY g
+
+statement error 42804
+SELECT generate_series(1, 2) = 1 AND true
+
+# The rows' order holds over many: sorted before they are multiplied, or
+# after, with a limit or without.
+statement ok
+CREATE TABLE big (id int PRIMARY KEY, n int)
+
+statement ok
+INSERT INTO big SELECT i, (i * 7919) % 50021 FROM generate_series(1, 50000) i
+
+query III
+SELECT count(*), sum(s), min(s) FROM (SELECT generate_series(1, 3) * n AS s FROM big) x
+----
+150000 7502923656 1
+
+query II
+SELECT id, generate_series(1, 3) FROM big ORDER BY n LIMIT 5
+----
+37830 1
+37830 2
+37830 3
+25639 1
+25639 2
+
+query II
+SELECT id, generate_series(1, 3) AS g FROM big ORDER BY g DESC, n LIMIT 3
+----
+37830 3
+25639 3
+13448 3
+
+query I
+SELECT count(*) FROM (SELECT id, g, lag(g) OVER () AS before FROM (SELECT id, generate_series(1, 3) AS g FROM big ORDER BY n) x) y WHERE g <> coalesce(before, 0) % 3 + 1
+----
+0
+
+statement ok
+DROP TABLE big
+
+statement ok
+DROP VIEW sv
+
+statement ok
+DROP TABLE st, sd, sn

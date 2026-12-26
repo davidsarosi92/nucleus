@@ -28,6 +28,7 @@ checked against.
 - **PostgreSQL's `NOT VALID` / `VALIDATE CONSTRAINT` and SQL-92's deferrable constraints** — what the statements mean; written from its documentation, checked against its answers (here only the keys found broken wait, not an event for each row). §M30 A4.
 - **PostgreSQL's row-level locks and `SKIP LOCKED`** (Oracle's before it) — what the clauses mean, where they are allowed, which strengths conflict; written from its documentation, checked against it.  Nothing waits here: a held row is a premise of the commit, and who holds it a note in memory. §M30 A5.
 - **PostgreSQL's views** (SQL-92's, its rule of the simply updatable, `security_barrier`, `security_invoker`, `CHECK OPTION`) — what the statements mean, whose rights count, what is refused; written from its documentation, checked against its answers. §M30 A9.
+- **PostgreSQL's set-returning functions in a select list** (as of its version 10) — that they run side by side, inner ones first, after grouping, and where they are refused; written from its documentation, checked against its answers. §M30 A9.
 - **PostgreSQL `CREATE STATISTICS`** — column-group distinct counts and functional dependencies in estimates. §M14.20 V12.
 - **Yan & Larson, eager aggregation** — grouping by the join key below the join. §M14.20 V13.
 - **Neumann & Kemper, "Unnesting Arbitrary Queries" (BTW 2015); Galindo-Legaria & Joshi, SQL Server's Apply removal (SIGMOD 2001)** — a scalar aggregate subquery rewritten as a grouped join. §M14.33 (`unnest`).

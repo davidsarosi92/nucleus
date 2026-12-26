@@ -6,6 +6,7 @@
 
 use nucleus_kv::KvTxn;
 
+mod sets;
 pub(crate) mod view_write;
 
 use crate::ast::{self, BinaryOp, JoinKind, SelectItem, SetExpr, TableRef, UnaryOp};
@@ -184,6 +185,9 @@ pub struct Binder<'a> {
     within: usize,
     /// How many times the statement read a view so far.
     expanded: std::rc::Rc<std::cell::Cell<usize>>,
+    /// The types of the set-returning calls of the selects being bound,
+    /// innermost last ([`sets`]).
+    set_types: Vec<Vec<Option<DataType>>>,
     /// Beneath a view: who calls the functions its query names.
     callers: Option<std::rc::Rc<crate::privileges::Checker>>,
 }
@@ -453,6 +457,9 @@ fn regrouped_plan(g: &Grouping, plan: &Plan) -> Result<Plan> {
 }
 
 fn group_key(g: &Grouping, c: usize, missing: &std::cell::Cell<Option<usize>>) -> Expr {
+    if c >= sets::SET_MARK {
+        return Expr::Column(c);
+    }
     match g.group.iter().position(|k| *k == Expr::Column(c)) {
         Some(gi) => Expr::Column(gi),
         None => {
@@ -637,6 +644,7 @@ impl<'a> Binder<'a> {
             within: 0,
             expanded: Default::default(),
             callers: None,
+            set_types: Vec::new(),
         }
     }
 
@@ -884,7 +892,30 @@ impl<'a> Binder<'a> {
             && source.order_by.is_empty()
             && source.limit.is_none()
             && source.offset.is_none();
-        if plain && matches!(source.body, SetExpr::Values(_)) {
+        if plain && let SetExpr::Values(rows) = &source.body {
+            // One row that calls a set-returning function: as many rows as
+            // it returns, as a `SELECT` of it.
+            if let [row] = rows.as_slice()
+                && row.iter().any(|e| sets::contains_set(self.registry, e))
+            {
+                let items = row.iter().map(|e| SelectItem::Expr {
+                    expr: e.clone(),
+                    alias: None,
+                });
+                let mut q = source.clone();
+                q.body = SetExpr::Select(Box::new(ast::Select {
+                    distinct: false,
+                    distinct_on: Vec::new(),
+                    items: items.collect(),
+                    from: Vec::new(),
+                    filter: None,
+                    group_by: Vec::new(),
+                    grouping_sets: None,
+                    having: None,
+                    windows: Vec::new(),
+                }));
+                return self.query(&q);
+            }
             self.values_targets = Some(targets);
         }
         let b = self.query(source);
@@ -2557,7 +2588,7 @@ impl<'a> Binder<'a> {
         let locks = self.locks.take();
         let from = from?;
         let mut plan = from.plan;
-        let scope = from.scope;
+        let mut scope = from.scope;
         // The rows held, with where their keys are.
         let mut held = Vec::new();
         if let Some(l) = locks {
@@ -2603,6 +2634,95 @@ impl<'a> Binder<'a> {
             || order_by
                 .iter()
                 .any(|o| contains_agg(self.registry, &o.expr));
+        let windowed = s
+            .items
+            .iter()
+            .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_window(expr)))
+            || order_by.iter().any(|o| contains_window(&o.expr));
+        // Set-returning functions: `GROUP BY`'s run on the rows grouped,
+        // the others on what the list is computed from.
+        let is_set = |e: &ast::Expr| sets::contains_set(self.registry, e);
+        let with_sets = s
+            .items
+            .iter()
+            .any(|i| matches!(i, SelectItem::Expr { expr, .. } if is_set(expr)))
+            || order_by.iter().any(|o| is_set(&o.expr))
+            || s.group_by.iter().chain(&s.distinct_on).any(is_set);
+        let mut taken = Vec::new();
+        let mut calls: Vec<sets::Set> = Vec::new();
+        let (without, order_without);
+        let (mut s, mut order_by) = (s, order_by);
+        if with_sets {
+            let r = self.registry;
+            let mut s2 = s.clone();
+            let mut o2 = order_by.to_vec();
+            let mut keys = Vec::new();
+            let mut below = Vec::new();
+            for e in &mut s2.group_by {
+                let mut key = self.group_item(e, &s.items, &scope)?.clone();
+                if sets::contains_set(r, &key) {
+                    sets::take(r, &mut key, &mut below, &[], true)?;
+                    *e = key;
+                }
+            }
+            if !below.is_empty() {
+                self.set_types.push(Vec::new());
+                let mut run = Vec::new();
+                for t in &below {
+                    let mut args = Vec::new();
+                    for a in &t.args {
+                        args.push(self.expr(a, &scope)?);
+                    }
+                    let (c, ty) = self.set_call(t, args)?;
+                    self.set_types.last_mut().expect("pushed").push(ty);
+                    run.push(c);
+                }
+                let types = self.set_types.pop().unwrap_or_default();
+                let width = scope.cols.len();
+                let mut columns: Vec<Expr> = (0..width)
+                    .chain((0..run.len()).map(|i| sets::SET_MARK + i))
+                    .map(Expr::Column)
+                    .collect();
+                let mut targets: Vec<&mut Expr> = columns.iter_mut().collect();
+                plan = sets::expand(plan, run, &mut targets);
+                plan = Plan::Project {
+                    input: Box::new(plan),
+                    exprs: columns,
+                };
+                for (i, (t, ty)) in below.iter().zip(types).enumerate() {
+                    let c = ScopeCol {
+                        table: Some(format!("\u{1}set{i}")),
+                        name: t.name.clone(),
+                        ty,
+                        hidden: true,
+                        origin: None,
+                        not_null: false,
+                    };
+                    keys.push((
+                        t.call.clone(),
+                        ast::Expr::Column {
+                            table: c.table.clone(),
+                            name: c.name.clone(),
+                        },
+                    ));
+                    scope.cols.push(c);
+                }
+                for e in &mut s2.group_by {
+                    sets::place_keys(e, &keys);
+                }
+            }
+            sets::take_items(r, &mut s2.items, &mut taken, &keys)?;
+            for o in &mut o2 {
+                sets::take(r, &mut o.expr, &mut taken, &keys, true)?;
+            }
+            for e in &mut s2.distinct_on {
+                sets::take(r, e, &mut taken, &keys, true)?;
+            }
+            without = s2;
+            order_without = o2;
+            s = &without;
+            order_by = &order_without;
+        }
         let mut grouping = None;
         if grouped {
             let mut g = Grouping {
@@ -2628,15 +2748,26 @@ impl<'a> Binder<'a> {
             }
             grouping = Some(g);
         }
-        let windowed = s
-            .items
-            .iter()
-            .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_window(expr)))
-            || order_by.iter().any(|o| contains_window(&o.expr));
         let mut windowing = Windowing {
             defs: s.windows.clone(),
             funcs: Vec::new(),
         };
+        self.set_types.push(Vec::new());
+        for t in &taken {
+            let mut args = Vec::new();
+            for a in &t.args {
+                args.push(match &mut grouping {
+                    _ if windowed => {
+                        self.windowed_expr(a, &scope, &mut grouping, &mut windowing)?
+                    }
+                    Some(g) => self.grouped_expr(a, g)?,
+                    None => self.expr(a, &scope)?,
+                });
+            }
+            let (c, ty) = self.set_call(t, args)?;
+            self.set_types.last_mut().expect("pushed").push(ty);
+            calls.push(c);
+        }
 
         // The select list.
         let mut exprs = Vec::new();
@@ -2818,6 +2949,7 @@ impl<'a> Binder<'a> {
             });
         }
         let on = distinct_on_keys(&mut keys, order_by.len())?;
+        self.set_types.pop();
 
         let mut filled = false;
         if let Some(g) = grouping {
@@ -2845,6 +2977,7 @@ impl<'a> Binder<'a> {
             }
             if let Some((b, args)) = gap {
                 let mut targets: Vec<&mut Expr> = exprs.iter_mut().collect();
+                targets.extend(calls.iter_mut().flat_map(|c| &mut c.args));
                 for f in &mut windowing.funcs {
                     targets.extend(f.exprs_mut());
                 }
@@ -2893,7 +3026,10 @@ impl<'a> Binder<'a> {
             for (k, &f) in stages.iter().flatten().enumerate() {
                 column[f] = base + k;
             }
-            for e in &mut exprs {
+            for e in exprs
+                .iter_mut()
+                .chain(calls.iter_mut().flat_map(|c| &mut c.args))
+            {
                 e.walk_mut(&mut |x| {
                     if let Expr::Column(i) = x
                         && *i >= WINDOW_MARK
@@ -2940,6 +3076,39 @@ impl<'a> Binder<'a> {
             })
         {
             keys.clear();
+        }
+        if !calls.is_empty() {
+            // An order that is not of what the functions return: the rows
+            // are sorted before they are multiplied, each one's in the
+            // order the functions gave them.
+            let of_sets = |e: &Expr| {
+                e.columns()
+                    .iter()
+                    .any(|c| (sets::SET_MARK..WINDOW_MARK).contains(c))
+            };
+            let earlier: Option<Vec<SortKey>> = keys
+                .iter()
+                .map(|k| match &k.expr {
+                    Expr::Column(i) if !of_sets(&exprs[*i]) => Some(SortKey {
+                        expr: exprs[*i].clone(),
+                        ..k.clone()
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if let Some(earlier) = earlier
+                && !earlier.is_empty()
+                && !s.distinct
+                && on.is_empty()
+            {
+                plan = Plan::Sort {
+                    input: Box::new(plan),
+                    keys: earlier,
+                };
+                keys.clear();
+            }
+            let mut targets: Vec<&mut Expr> = exprs.iter_mut().collect();
+            plan = sets::expand(plan, calls, &mut targets);
         }
         // The keys of the rows held: hidden columns too.
         let rows: Vec<crate::plan::LockRows> = held
@@ -3058,6 +3227,8 @@ impl<'a> Binder<'a> {
             "aggregate functions"
         } else if exprs().any(contains_window) {
             "window functions"
+        } else if exprs().any(|e| sets::contains_set(self.registry, e)) {
+            "set-returning functions in the target list"
         } else {
             return Ok(());
         };
@@ -3502,6 +3673,9 @@ impl<'a> Binder<'a> {
         use ast::Expr as A;
         if let A::Window { .. } = e {
             return Err(Error::windowing("window functions are not allowed here"));
+        }
+        if sets::referred(e).is_some() {
+            return self.expr(e, &Scope::default());
         }
         if let A::Function { name, args, .. } = e
             && is_grouping(self.registry, name)
@@ -4120,6 +4294,11 @@ impl<'a> Binder<'a> {
             }
         }
         let mut sub = |p: &ast::Expr, me: &mut Self| me.expr(p, scope);
+        if let Some(i) = sets::referred(e)
+            && let Some(ty) = self.set_types.last().and_then(|t| t.get(i))
+        {
+            return Ok((Expr::Column(sets::SET_MARK + i), *ty));
+        }
         if let ast::Expr::Column { table, name } = e {
             return self.column(table.as_deref(), name, scope);
         }
@@ -4801,6 +4980,12 @@ impl<'a> Binder<'a> {
                         )));
                     }
                     Some(f) => f.clone(),
+                    None if sets::is_set(self.registry, name) => {
+                        return Err(Error::feature(format!(
+                            "set-returning functions are not allowed here: {name}"
+                        ))
+                        .with_hint("Call it in the select list, or in FROM."));
+                    }
                     None => {
                         let e =
                             Error::undefined_function(format!("function {name} does not exist"));

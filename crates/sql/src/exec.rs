@@ -574,6 +574,30 @@ fn build_node<'a>(
             let rows: Box<dyn Iterator<Item = Result<Row>>> = match func {
                 TableFunc::Scalar => Box::new(std::iter::once(Ok(vec![vals[0].clone()]))),
                 TableFunc::Call(f) => f.stream(&CallContext::new(ctx.txn, ctx.registry), &vals)?,
+                TableFunc::Together(funcs) => {
+                    let cx = CallContext::new(ctx.txn, ctx.registry);
+                    let mut vals = vals.as_slice();
+                    let mut calls = Vec::with_capacity(funcs.len());
+                    for (f, n) in funcs {
+                        let (mine, rest) = vals.split_at(*n);
+                        vals = rest;
+                        calls.push(Some(f.stream(&cx, mine)?));
+                    }
+                    Box::new(std::iter::from_fn(move || {
+                        let mut row = Vec::with_capacity(calls.len());
+                        for c in &mut calls {
+                            match c.as_mut().and_then(Iterator::next) {
+                                Some(Ok(r)) => row.extend(r),
+                                Some(Err(e)) => return Some(Err(e)),
+                                None => {
+                                    *c = None;
+                                    row.push(Value::Null);
+                                }
+                            }
+                        }
+                        calls.iter().any(Option::is_some).then_some(Ok(row))
+                    }))
+                }
             };
             // Each row counts as read (generate_series counts its own).
             let charged = !matches!(func, TableFunc::Call(f) if f.name() == "generate_series");
@@ -4297,6 +4321,7 @@ pub(crate) fn lookups_parallel_safe(right: &Plan, on: Option<&Expr>, ctx: &Ctx) 
             Plan::Function { func, .. } => match func {
                 crate::plan::TableFunc::Call(f) => f.parallel_safe(),
                 crate::plan::TableFunc::Scalar => true,
+                crate::plan::TableFunc::Together(f) => f.iter().all(|(f, _)| f.parallel_safe()),
             },
             Plan::Project { input, .. }
             | Plan::Filter { input, .. }

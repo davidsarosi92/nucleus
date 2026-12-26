@@ -278,6 +278,10 @@ pub enum TableFunc {
     /// A scalar function: its value as one row (the only argument is the
     /// bound call).
     Scalar,
+    /// Several of a select list (`SELECT unnest(a), unnest(b)`), each
+    /// with how many of the arguments are its: a row of each at a time,
+    /// those that ended NULL, until all have.
+    Together(Vec<(TableFnRef, usize)>),
 }
 
 /// Join types the executor runs (`RIGHT` is planned as a swapped `LEFT`).
@@ -1388,6 +1392,17 @@ impl Plan {
                     args.iter().map(show).collect::<Vec<_>>().join(", ")
                 ),
                 TableFunc::Scalar => format!("Result: {}", show(&args[0])),
+                TableFunc::Together(funcs) => {
+                    let mut args = args.iter().map(show);
+                    let calls: Vec<String> = funcs
+                        .iter()
+                        .map(|(f, n)| {
+                            let a: Vec<String> = args.by_ref().take(*n).collect();
+                            format!("{}({})", f.name(), a.join(", "))
+                        })
+                        .collect();
+                    format!("Function Scan on {}", calls.join(", "))
+                }
             },
             Plan::View { view } => format!("Catalog Scan on {}.{}", view.schema(), view.name()),
             Plan::Foreign {
