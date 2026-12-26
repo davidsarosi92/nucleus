@@ -624,3 +624,50 @@ INSERT INTO qb.k VALUES (-1)
 
 statement ok
 DROP SCHEMA qa, qb CASCADE
+
+# What is named within its table has its table's schema (gh #73).
+
+statement ok
+CREATE SCHEMA hr
+
+statement ok
+CREATE TABLE hr.boss (id int PRIMARY KEY, a int, b int)
+
+statement ok
+CREATE TABLE hr.worker (id int PRIMARY KEY, boss int CONSTRAINT to_boss REFERENCES hr.boss(id))
+
+statement ok
+ALTER TABLE hr.boss ADD CONSTRAINT a_pos CHECK (a > 0) NOT VALID
+
+statement ok
+CREATE INDEX boss_a ON hr.boss (a)
+
+# nucleus-only
+statement ok
+CREATE STATISTICS boss_ab ON a, b FROM hr.boss
+
+statement ok
+CREATE POLICY own ON hr.boss USING (a = 1)
+
+statement ok
+ALTER TABLE hr.boss ENABLE ROW LEVEL SECURITY
+
+statement ok
+COMMENT ON COLUMN hr.boss.a IS 'x'
+
+# nucleus-only
+query TTTT rowsort
+SELECT kind, name, schema_name, table_name FROM nc_catalog.definitions WHERE table_name IN ('boss', 'worker', 'hr.boss', 'hr.worker')
+----
+comment boss.a hr boss
+constraint a_pos hr boss
+foreign key to_boss hr worker
+index boss_a hr boss
+policy own hr boss
+row security boss hr boss
+statistics boss_ab hr boss
+table boss hr boss
+table worker hr worker
+
+statement ok
+DROP SCHEMA hr CASCADE

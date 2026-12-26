@@ -803,8 +803,18 @@ fn with_schemas(view: &str, columns: &[(&str, DataType)], rows: &mut [Row]) {
             "schema" | "model" | "ordering" | "operator" | "cast" | "secret" | "function"
                 | "foreign server" | "database"
         ));
+        // (These are named within their table: the schema is the table's.)
+        let within = view == "definitions"
+            && matches!(kind, Some(Value::Text(k)) if matches!(
+                k.as_str(),
+                "constraint" | "foreign key" | "policy" | "column" | "statistics"
+            ));
+        let mut order = own.clone();
+        if within {
+            order.reverse();
+        }
         let mut schema = Value::Null;
-        for &c in &own {
+        for c in order {
             // (An empty catalog field stays so.)
             let whole = row[c].clone();
             let s = take(&mut row[c]);
