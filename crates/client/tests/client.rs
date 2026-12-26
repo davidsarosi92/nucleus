@@ -654,6 +654,24 @@ fn roles_decide_logins() {
     root.execute("GRANT CONNECT ON DATABASE nucleus TO app", &[])
         .unwrap();
     assert!(as_user("app", "app-pw").is_ok());
+    // The last administrator who can log in stays one: without it the
+    // defaults would be the administrator again.
+    for sql in [
+        "ALTER ROLE root NOSUPERUSER",
+        "ALTER ROLE root NOLOGIN",
+        "ALTER ROLE root PASSWORD NULL",
+    ] {
+        let err = root.execute(sql, &[]).unwrap_err();
+        assert!(
+            matches!(err, Error::Server(e) if e.code == "55000"),
+            "{sql}"
+        );
+    }
+    assert_eq!(code(as_user("nucleus", "nucleus")), "28P01");
+    root.execute("CREATE USER boss SUPERUSER PASSWORD 'boss-pw'", &[])
+        .unwrap();
+    root.execute("ALTER ROLE boss NOSUPERUSER", &[]).unwrap();
+    root.execute("DROP ROLE boss", &[]).unwrap();
     let err = root
         .execute("GRANT CONNECT ON DATABASE elsewhere TO app", &[])
         .unwrap_err();

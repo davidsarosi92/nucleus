@@ -30,6 +30,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   database and works on `public`'s tables; `ncsql`'s `\d`, `\dt`, `\dn`,
   `\di` and `\fks` name the schema.  A sync shape may read a table of any
   schema.
+- The last administrator who can log in can no longer be dropped,
+  demoted, or left without `LOGIN` or a password (`55000`): the database
+  was then unclaimed again, and the server's configured credentials — by
+  default `nucleus` / `nucleus` — were an administrator's.
 - Deferrable foreign keys (§M30 A4): `DEFERRABLE`, `INITIALLY DEFERRED`,
   `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`, `ALTER TABLE
   … ALTER CONSTRAINT`: checked as the transaction commits, so tables that

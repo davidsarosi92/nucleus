@@ -13475,7 +13475,12 @@ how to start the server and connect — or one is made with
 `CREATE USER … SUPERUSER PASSWORD …`; from then on only the catalog's
 roles log in (a wrong user or password, a role without `LOGIN` or an
 expired password: `28P01`, not told apart).  `--no-auth` accepts any
-user that is a role (any name while unclaimed).
+user that is a role (any name while unclaimed).  A claimed database
+stays so: its last administrator who can log in with a password cannot
+be dropped, demoted, or left without `LOGIN` or a password (`55000`).
+
+> **Changed in 0.5.0.** The last administrator who can log in cannot be dropped or demoted; before, that made the database unclaimed, and the server's configured credentials — by default `nucleus` / `nucleus` — an administrator's again.
+
 Passwords are proved by SCRAM-SHA-256 and never sent (`ncp` version 4,
 and the PostgreSQL front end; older `ncp` clients still send theirs in
 clear).  **TLS** (the `tls` module, `modules/tls`, over rustls):

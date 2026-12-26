@@ -23116,9 +23116,48 @@ has the feature), DOCS, changelog.
     database.  A token, a client certificate's or a directory's login may
     be held to named databases.  Reading another database (`server`
     reach) asks for `CONNECT` and `SELECT` there, by the same role.
-    Proposed, stricter than PostgreSQL: a new database lets in its owner
-    and administrators alone until `CONNECT` is granted, and the list of
-    databases shows a role those it may enter.  Tests: every privilege
+    *Two administrators* (agreed with the owner, 2026-12-26): the
+    server's (`SUPERUSER`, the one an installer makes) enters and sees
+    every database, a closed one too, each access audited — or one whose
+    owner left could be neither entered nor backed up; a database's owner
+    grants inside it and knows nothing of the others.
+    *From the machine*, for access lost: `nucleus admin add <dir> name`
+    and `nucleus admin password <dir> name`, on a stopped server's
+    directory alone (its lock), never over a connection, always audited.
+    No other way in: a new administrator then puts rights in order by
+    `GRANT` and `OWNER TO`.  Who can write the directory had all of it
+    already.  *The last administrator who can log in stays one:* today it
+    can be demoted, and the database is then unclaimed, open to the
+    default login; `DROP`, `NOSUPERUSER`, `NOLOGIN` and `PASSWORD NULL`
+    are refused for it (`55000`), two sessions at once too.  ✅ (An
+    expired one keeps the database claimed: `nucleus admin password`.)
+    *Where from* (agreed with the owner, 2026-12-26): the server's
+    setting `superuser_from` — `local` (loopback, the socket), networks
+    besides (`'10.0.5.0/24, …'`), or `any` — is asked of every login of a
+    superuser, after its password, over every front end, and of `SET
+    ROLE` to one (`28000`, `42501`, a hint naming the setting).  A
+    database newly claimed has `local`, asked by the installers and
+    `nucleus init`; one that is there keeps `any`, the server's log
+    advising at the start.  Minded: in a container the host's own
+    connection is not local, so the image takes it from its environment,
+    in the first example of its page, and the chart sets it; a cluster's
+    nodes and replicas log in to each other as superusers today and need
+    a way of their own; behind a proxy on the same machine all are local
+    unless `--trusted-proxy` tells — a warning set apart in the security
+    guide, with the advice: a database's owner for work from afar, an SSH
+    tunnel when it must be a superuser.  Over the access rules, which
+    know roles by name alone; they go on deciding after it.
+    *Closed by default*, stricter than PostgreSQL (agreed with the owner,
+    2026-12-26): a new database lets in its owner and the server's
+    administrators alone until `GRANT CONNECT ON DATABASE d TO r`; the
+    list of databases shows a role those it may enter; and a login to one
+    it may not enter is answered as one to a database that is not there
+    (`3D000`, a hint naming both reasons), so its name is not given away.
+    A server's setting gives new databases PostgreSQL's way, `CONNECT` to
+    `PUBLIC`, for installers written for it; it changes no database that
+    is there.  The main database stays as it is, open to every role.
+    Documented as a warning set apart, for who comes from PostgreSQL:
+    `DOCS.md`, `docs/llm.md`, the security guide, the website.  Tests: every privilege
     held in one database tried in another.  Today roles and privileges
     are kept in the one store;
   - *one memory* for all: the caches, budgets, connection limits and

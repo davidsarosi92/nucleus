@@ -320,9 +320,12 @@ pub fn drop(txn: &mut dyn KvTxn, name: &str) -> Result<()> {
 /// Whether the database is unclaimed: no superuser that can log in with a
 /// password (see the module documentation).
 pub fn unclaimed(txn: &dyn KvTxn) -> Result<bool> {
-    Ok(!all(txn)?
-        .iter()
-        .any(|r| r.superuser && r.login && r.password.is_some()))
+    Ok(!all(txn)?.iter().any(claims))
+}
+
+/// Whether `role` is an administrator who can log in with a password.
+fn claims(role: &Role) -> bool {
+    role.superuser && role.login && role.password.is_some()
 }
 
 /// Why a login was refused.
@@ -478,8 +481,32 @@ fn reserved(name: &str) -> bool {
         || name.starts_with(crate::tokens::PREFIX)
 }
 
-/// Runs a role statement; returns its command tag.
+/// Runs a role statement; returns its command tag.  One that would leave a
+/// claimed database without an administrator who can log in is refused:
+/// it would be unclaimed again, the server's configured credentials an
+/// administrator's.
 pub fn run(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
+    let before = all(&*txn)?.iter().filter(|r| claims(r)).count();
+    let tag = run_statement(txn, stmt)?;
+    if before > 0 && all(&*txn)?.iter().filter(|r| claims(r)).count() < before {
+        // The others as they are at the commit: two sessions each taking
+        // one of two administrators must not both succeed.
+        let end = nucleus_kv::prefix_end(&ROLES).expect("a catalog prefix");
+        let mut left = false;
+        for e in txn.scan_validated(Bound::Included(&ROLES), Bound::Excluded(&end))? {
+            left |= claims(&Role::decode(&e?.1)?);
+        }
+        if !left {
+            return Err(Error::prerequisite(
+                "the database needs an administrator who can log in: this is its last one",
+            )
+            .with_hint("Make another first: CREATE ROLE … SUPERUSER LOGIN PASSWORD '…'."));
+        }
+    }
+    Ok(tag)
+}
+
+fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
     match stmt {
         Statement::CreateRole { name, options } => {
             let superuser = options.contains(&RoleOption::Superuser(true));
