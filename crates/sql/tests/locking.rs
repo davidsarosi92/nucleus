@@ -437,6 +437,15 @@ fn workers_drain_a_table_of_jobs_each_once() {
 #[test]
 #[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn a_lost_workers_jobs_are_taken_by_others() {
+    // (Many times: a row held by a first look and not returned by the
+    // second, its holder before it lost in between, met a `40001` in one
+    // run of two hundred.)
+    for _ in 0..if cfg!(debug_assertions) { 15 } else { 60 } {
+        lose_workers();
+    }
+}
+
+fn lose_workers() {
     let kv = db();
     let mut s = Session::new(Arc::clone(&kv));
     run(&mut s, JOBS);
@@ -484,6 +493,49 @@ fn a_lost_workers_jobs_are_taken_by_others() {
         }
     });
     assert_eq!(rows(&mut s, "SELECT count(*) FROM done"), ["200"]);
+}
+
+/// What is let go of is no premise either: of a row passed over for one of
+/// its tables, and after a rollback to a savepoint, another may write what
+/// was looked at, and the commit goes through.
+#[test]
+fn a_row_let_go_of_is_no_premise() {
+    let kv = db();
+    let [mut a, mut b, mut c] = [0; 3].map(|_| Session::new(Arc::clone(&kv)));
+    run(
+        &mut a,
+        "CREATE TABLE l (id INT PRIMARY KEY, r INT, v INT); CREATE TABLE r (id INT PRIMARY KEY); \
+         CREATE TABLE x (n INT); INSERT INTO l VALUES (1, 1, 0), (2, 2, 0); \
+         INSERT INTO r VALUES (1), (2)",
+    );
+    run(&mut a, "BEGIN; SELECT * FROM r WHERE id = 1 FOR UPDATE");
+    let both = "SELECT l.id FROM l JOIN r ON r.id = l.r ORDER BY l.id LIMIT 2 \
+                FOR UPDATE SKIP LOCKED";
+    run(&mut b, "BEGIN; INSERT INTO x VALUES (1)");
+    assert_eq!(rows(&mut b, both), ["2"]);
+    run(&mut c, "UPDATE l SET v = 1 WHERE id = 1");
+    assert_eq!(
+        code(&mut c, "SELECT * FROM l WHERE id = 2 FOR UPDATE NOWAIT"),
+        "55P03"
+    );
+    assert_eq!(code(&mut b, "COMMIT"), "ok");
+
+    run(
+        &mut b,
+        "BEGIN; INSERT INTO x VALUES (2); SELECT * FROM l WHERE id = 1 FOR UPDATE; SAVEPOINT s; \
+         SELECT * FROM l WHERE id = 2 FOR UPDATE; ROLLBACK TO s",
+    );
+    run(&mut c, "UPDATE l SET v = 2 WHERE id = 2");
+    assert_eq!(code(&mut b, "COMMIT"), "ok");
+    // Held before it, it is one still.
+    run(
+        &mut b,
+        "BEGIN; INSERT INTO x VALUES (3); SELECT * FROM l WHERE id = 1 FOR UPDATE; SAVEPOINT s; \
+         SELECT * FROM l WHERE id = 1 FOR UPDATE; ROLLBACK TO s",
+    );
+    run(&mut c, "UPDATE l SET v = 3 WHERE id = 1");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM x"), ["2"]);
 }
 
 /// Random transactions interleaved, each holding the rows it decides by:

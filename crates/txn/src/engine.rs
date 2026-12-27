@@ -2255,6 +2255,7 @@ impl Engine {
             isolation: Isolation::default(),
             done: false,
             reads: Mutex::new(ReadSet::default()),
+            premises: Mutex::default(),
             fresh: Vec::new(),
             pending: Mutex::new(Pending::default()),
             applying: Mutex::new(None),
@@ -4080,6 +4081,10 @@ pub struct Transaction {
     /// ([`Transaction::get_validated`], [`Transaction::scan_validated`]) of
     /// any transaction.
     reads: Mutex<ReadSet>,
+    /// The rows it holds ([`Transaction::premise`]), validated as `reads`
+    /// are, in the order it came to hold them: a rollback to a savepoint
+    /// lets go of those since.
+    premises: Mutex<Premises>,
     /// Key ranges declared fresh ([`Transaction::fresh`]).
     fresh: Vec<Fresh>,
     /// Writes into fresh ranges to go into the store without the WAL
@@ -4137,6 +4142,31 @@ struct Savepoint {
     undo: HashMap<Vec<u8>, Option<Option<Vec<u8>>>>,
     /// How many appends were made before it.
     appends: usize,
+    /// How many rows were held before it.
+    premises: usize,
+}
+
+/// The rows a transaction holds, each once, in order.
+#[derive(Default)]
+struct Premises {
+    order: Vec<Arc<[u8]>>,
+    known: std::collections::HashSet<Arc<[u8]>>,
+}
+
+impl Premises {
+    fn add(&mut self, key: &[u8]) {
+        if !self.known.contains(key) {
+            let key: Arc<[u8]> = key.into();
+            self.known.insert(Arc::clone(&key));
+            self.order.push(key);
+        }
+    }
+
+    fn truncate(&mut self, n: usize) {
+        for k in self.order.drain(n.min(self.order.len())..) {
+            self.known.remove(&k);
+        }
+    }
 }
 
 /// Ranges a transaction remembers the store as empty in, at most.
@@ -4539,7 +4569,7 @@ impl Transaction {
                 return false;
             }
         }
-        lock(&self.reads).keys.insert(key.to_vec());
+        lock(&self.premises).add(key);
         true
     }
 
@@ -5839,7 +5869,9 @@ impl Transaction {
             }
             // Before its intents enter the tree (under the commit lock).
             write(&engine.spilling).insert(me, self.spans.clone());
-            lock(&engine.prepared).insert(me, std::mem::take(&mut *lock(&self.reads)));
+            let mut reads = std::mem::take(&mut *lock(&self.reads));
+            (reads.keys).extend(lock(&self.premises).order.iter().map(|k| k.to_vec()));
+            lock(&engine.prepared).insert(me, reads);
             engine.preparing.fetch_add(1, Ordering::AcqRel);
             self.prepared = Some((id, whole));
             let mut ops = Vec::with_capacity(self.writes.len() + 2);
@@ -5871,9 +5903,11 @@ impl Transaction {
         let reads = lock(&self.reads);
         let recent = lock(&engine.recent);
         let since = recent.since(self.start);
-        for k in &reads.keys {
+        for k in (reads.keys.iter().map(Vec::as_slice))
+            .chain(lock(&self.premises).order.iter().map(|k| &**k))
+        {
             if since.wrote(k) || since.spanned(k) {
-                return Err(counted_conflict(k.clone()));
+                return Err(counted_conflict(k.to_vec()));
             }
         }
         for (s, e) in &reads.ranges {
@@ -5926,6 +5960,7 @@ impl Transaction {
         // whatever becomes of it.)
         self.savepoints.push(Savepoint {
             appends: self.appends.len(),
+            premises: lock(&self.premises).order.len(),
             ..Savepoint::default()
         });
         Ok(())
@@ -5947,12 +5982,14 @@ impl Transaction {
     /// set (SQL's `ROLLBACK TO SAVEPOINT`): each key written since holds
     /// this transaction's own write before again, or none — its intent,
     /// if it spilled since, deleted.  What it read stays read (a
-    /// serializable transaction's reads are validated still).
+    /// serializable transaction's reads are validated still); the rows it
+    /// came to hold since ([`premise`](Self::premise)) are let go of.
     pub fn rollback_to_savepoint(&mut self) -> Result<()> {
         let Some(top) = self.savepoints.last_mut() else {
             return Ok(());
         };
         self.appends.truncate(top.appends);
+        lock(&self.premises).truncate(top.premises);
         let undo = std::mem::take(&mut top.undo);
         if undo.is_empty() {
             return Ok(());

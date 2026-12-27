@@ -23027,6 +23027,15 @@ has the feature), DOCS, changelog.
   - 126 records of the script as PostgreSQL 18's; 8 workers drain 400
     jobs in three ways of the job libraries, each once and without a
     conflict; 40 runs of random transactions against a model.
+  - *A premise outlived its claim* (found by CI, 2026-12-27; one run in
+    two hundred of the lost workers' test): a row held by a first round
+    under the `LIMIT` and not returned by the second, or passed over for
+    its other table, was let go of, taken by another, and the commit of
+    the first failed `40001`.  So was a row after `ROLLBACK TO SAVEPOINT`.
+    Now all of a row's claims come before its first premise and are undone
+    only until then; a row passed over stays so for the statement; and the
+    premises are kept apart from what was read, those since a savepoint
+    let go of with its rollback.
   Not done: `SKIP LOCKED` on a cluster (`0A000` until claims live with the
   ranges); a plain `UPDATE` claims nothing.
 - **A6 — types.** ✅ 2026-12-26  Arrays of enums, `CREATE DOMAIN`, composite types,

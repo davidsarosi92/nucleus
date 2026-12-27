@@ -119,10 +119,17 @@ impl<'a> Holder<'a> {
         })
     }
 
-    /// Holds what `row` is of each table, the keys to `keys`; `false`: it
-    /// is passed over, and nothing of it held.
-    fn hold(&mut self, row: &[Value], mut keys: Option<&mut HashSet<Vec<u8>>>) -> Result<bool> {
+    /// Holds what `row` is of each table; `false`: it is passed over, as a
+    /// row of it is another's or has changed — which goes to `passed`, and
+    /// a row there already is passed over whatever became of it since.
+    ///
+    /// A premise cannot be taken back, so a claim whose row is one is kept
+    /// to the transaction's end: let go of, another would take the row, and
+    /// its commit would fail this one's.  So every claim comes first, and
+    /// is undone only while nothing is a premise yet.
+    fn hold(&mut self, row: &[Value], passed: Option<&mut HashSet<Vec<u8>>>) -> Result<bool> {
         let mark = claims::current(|c| c.made()).unwrap_or(0);
+        let mut keys = Vec::with_capacity(self.rows.len());
         for ((r, held), parts) in self.rows.iter().zip(&mut self.held).zip(&self.parts) {
             if *held > ONE_BY_ONE {
                 continue;
@@ -142,13 +149,15 @@ impl<'a> Holder<'a> {
                 .iter()
                 .find(|p| key.starts_with(&p.prefix))
                 .ok_or_else(|| Error::internal("a row to hold of no table"))?;
-            if !one(r, part, &key, self.ctx, self.tells)? {
+            let gone = passed.as_ref().is_some_and(|p| p.contains(&key));
+            if gone || (self.tells && !claimed(r, &key, self.ctx)?) {
                 claims::current(|c| c.undo_since(mark));
+                if let Some(p) = passed {
+                    p.insert(key);
+                }
                 return Ok(false);
             }
-            if let Some(keys) = &mut keys {
-                keys.insert(key);
-            }
+            keys.push((r, part, key));
             if r.wait == LockWait::Block {
                 *held += 1;
                 if *held > ONE_BY_ONE {
@@ -159,47 +168,49 @@ impl<'a> Holder<'a> {
                 }
             }
         }
+        for (i, (r, part, key)) in keys.into_iter().enumerate() {
+            if part.storage.premise(self.ctx.txn, &part.table, &key)? {
+                continue;
+            }
+            if r.wait != LockWait::Skip {
+                // What its commit would come to.
+                return Err(Error::serialization(
+                    "could not serialize access due to concurrent update",
+                ));
+            }
+            if i == 0 {
+                claims::current(|c| c.undo_since(mark));
+            }
+            if let Some(p) = passed {
+                p.insert(key);
+            }
+            return Ok(false);
+        }
         Ok(true)
     }
 }
 
-/// Holds one row; `false`: it is passed over.
-fn one(r: &LockRows, part: &Part<'_>, key: &[u8], ctx: &Ctx, tells: bool) -> Result<bool> {
-    let premise = || part.storage.premise(ctx.txn, &part.table, key);
-    if !tells {
-        return premise();
-    }
+/// Claims one row; `false`: it is passed over.
+fn claimed(r: &LockRows, key: &[u8], ctx: &Ctx) -> Result<bool> {
     let claimed = claims::current(|c| c.claim(ctx.txn.instance(), key, r.strength));
     match (claimed, r.wait) {
-        (Some(Claimed::Taken), LockWait::Skip) => return Ok(false),
-        (Some(Claimed::Taken), LockWait::Nowait) => {
-            return Err(Error::lock_not_available(format!(
-                "could not obtain lock on row in relation \"{}\"",
-                r.table.name
-            )));
-        }
+        (Some(Claimed::Taken), LockWait::Skip) => Ok(false),
+        (Some(Claimed::Taken), LockWait::Nowait) => Err(Error::lock_not_available(format!(
+            "could not obtain lock on row in relation \"{}\"",
+            r.table.name
+        ))),
         (Some(Claimed::Full), LockWait::Skip | LockWait::Nowait) => {
-            return Err(Error::program_limit(format!(
+            Err(Error::program_limit(format!(
                 "the rows held by locking reads take more than {} MB of memory",
                 claims::MOST >> 20
             ))
-            .with_hint("take fewer rows at once: a smaller LIMIT, shorter transactions"));
+            .with_hint("take fewer rows at once: a smaller LIMIT, shorter transactions"))
         }
         // (On the statement's own thread always: `reads_context`.)
         (None, LockWait::Skip | LockWait::Nowait) => {
-            return Err(Error::internal("a locking read without a transaction"));
+            Err(Error::internal("a locking read without a transaction"))
         }
-        _ => {}
-    }
-    if premise()? {
-        return Ok(true);
-    }
-    match r.wait {
-        LockWait::Skip => Ok(false),
-        // What its commit would come to.
-        _ => Err(Error::serialization(
-            "could not serialize access due to concurrent update",
-        )),
+        _ => Ok(true),
     }
 }
 
@@ -269,22 +280,24 @@ pub(crate) fn run<'a>(
             held.skip(offset).take(count.unwrap_or(usize::MAX)),
         ));
     };
-    let start = claims::current(|c| c.made()).unwrap_or(0);
     let others = claims::current(|c| c.of_others(ctx.txn.instance())).unwrap_or(0);
     let mut take = want + others.min(OTHERS);
-    let mut again = false;
+    // What was passed over stays so in the rounds after, though its holder
+    // let go of it meanwhile: a round then returns what the ones before it
+    // held, and more.  (But for rows the order leaves equal: one held and
+    // not returned is held to the end, see [`Holder::hold`].)
+    let mut passed = HashSet::new();
     loop {
         crate::budget::check_cancelled()?;
         ctx.takes
             .borrow_mut()
             .insert(node as *const Plan as usize, Some(take));
         let mut out: Vec<Row> = Vec::new();
-        let mut keys = HashSet::new();
         let mut seen = 0;
         for r in build(input, ctx, outer)? {
             let row = r?;
             seen += 1;
-            if holder.hold(&row, Some(&mut keys))? {
+            if holder.hold(&row, Some(&mut passed))? {
                 out.push(row);
                 if out.len() == want {
                     break;
@@ -292,13 +305,8 @@ pub(crate) fn run<'a>(
             }
         }
         if out.len() == want || seen < take {
-            if again {
-                // What an earlier round held and this one did not return.
-                claims::current(|c| c.keep_since(start, &keys));
-            }
             return Ok(Box::new(out.into_iter().skip(offset).map(Ok)));
         }
-        again = true;
         take = take.saturating_mul(4).max(64);
     }
 }

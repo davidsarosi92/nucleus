@@ -28,7 +28,7 @@
 //! [`KvTxn::premise`]: nucleus_kv::KvTxn::premise
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
@@ -241,15 +241,6 @@ impl Claims {
 
     /// Releases the claims made since `mark`, the last first.
     pub fn undo_since(&mut self, mark: usize) {
-        self.release_from(mark, None);
-    }
-
-    /// Releases the claims made since `mark` but those of the rows `keep`.
-    pub fn keep_since(&mut self, mark: usize, keep: &HashSet<Vec<u8>>) {
-        self.release_from(mark, Some(keep));
-    }
-
-    fn release_from(&mut self, mark: usize, keep: Option<&HashSet<Vec<u8>>>) {
         if self.log.len() <= mark {
             return;
         }
@@ -258,12 +249,7 @@ impl Claims {
         };
         let mut rows = lock(space);
         let rows = &mut *rows;
-        let mut kept = Vec::new();
         for (key, before) in self.log.drain(mark..).rev() {
-            if keep.is_some_and(|k| k.contains(&*key)) {
-                kept.push((key, before));
-                continue;
-            }
             let Some(holders) = rows.map.get_mut(&key) else {
                 continue;
             };
@@ -287,7 +273,6 @@ impl Claims {
             }
             rows.bytes -= EACH;
         }
-        self.log.extend(kept.into_iter().rev());
         if rows.map.is_empty() {
             // (A burst's room is given back.)
             rows.map.shrink_to(1024);
@@ -393,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn savepoints_and_rows_not_kept() {
+    fn savepoints_and_claims_undone() {
         let db = instance();
         let (mut a, mut b) = (Claims::default(), Claims::default());
         a.claim(db, b"1", Strength::Update);
@@ -413,9 +398,9 @@ mod tests {
         let mark = b.made();
         b.claim(db, b"4", Strength::Update);
         b.claim(db, b"5", Strength::Update);
-        b.keep_since(mark, &HashSet::from([b"5".to_vec()]));
-        assert_eq!(a.claim(db, b"4", Strength::Update), Claimed::New);
-        assert_eq!(a.claim(db, b"5", Strength::Update), Claimed::Taken);
+        b.undo_since(mark + 1);
+        assert_eq!(a.claim(db, b"4", Strength::Update), Claimed::Taken);
+        assert_eq!(a.claim(db, b"5", Strength::Update), Claimed::New);
     }
 
     #[test]
