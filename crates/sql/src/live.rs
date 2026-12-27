@@ -614,6 +614,23 @@ pub(crate) fn refuse_timed(plan: &Plan) -> Result<()> {
             walk(c, bad);
         }
     }
+    // (What another database commits wakes nothing here.)
+    fn beside(plan: &Plan) -> bool {
+        let mut found = matches!(plan, Plan::Beside { .. });
+        plan.for_each_expr(&mut |e| {
+            e.walk(&mut |x| {
+                if let Expr::Subquery(s) = x {
+                    found |= beside(&s.plan);
+                }
+            })
+        });
+        found || plan.children().into_iter().any(beside)
+    }
+    if beside(plan) {
+        return Err(Error::feature(
+            "a live query cannot read another database: its changes are not followed",
+        ));
+    }
     let mut bad = None;
     walk(plan, &mut bad);
     match bad {

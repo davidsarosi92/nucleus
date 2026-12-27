@@ -446,6 +446,8 @@ struct HeldRemote {
 #[derive(Default)]
 pub struct Held {
     remotes: Vec<HeldRemote>,
+    /// The snapshots of this server's other databases it reads.
+    pub(crate) beside: Vec<crate::beside::Snapshot>,
     /// The local savepoints now.
     depth: usize,
 }
@@ -457,12 +459,13 @@ fn savepoint_name(n: usize) -> String {
 impl Held {
     /// Whether the transaction reached no remote one.
     pub(crate) fn is_empty(&self) -> bool {
-        self.remotes.is_empty()
+        self.remotes.is_empty() && self.beside.is_empty()
     }
 
     /// Commits each remote transaction (the first failure rolls back the
     /// rest and is the error); whether one of them wrote.
     pub(crate) fn commit(&mut self) -> Result<bool> {
+        self.beside.clear();
         let mut wrote = false;
         let mut failed = None;
         for mut r in std::mem::take(&mut self.remotes) {
@@ -480,6 +483,7 @@ impl Held {
 
     /// Rolls each back.
     pub(crate) fn rollback(&mut self) {
+        self.beside.clear();
         for mut r in std::mem::take(&mut self.remotes) {
             r.remote.rollback();
         }
@@ -736,12 +740,20 @@ impl<'a> Context<'a> {
         key: &str,
         open: &mut dyn FnMut() -> Result<Box<dyn Remote>>,
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        // (Another database's server of the same name is another.)
+        let key = &match crate::beside::inside() {
+            true => format!(
+                "{}\0{key}",
+                crate::datetime::current_kv().map_or(0, |kv| kv.instance())
+            ),
+            false => key.to_string(),
+        };
         HELD.with(|h| {
             let mut h = h.borrow_mut();
             let Some(held) = h.as_mut() else {
                 return Ok(None);
             };
-            if let Some(r) = held.remotes.iter().find(|r| r.key == key) {
+            if let Some(r) = held.remotes.iter().find(|r| r.key == *key) {
                 return Ok(Some(r.remote.handle()));
             }
             let remote = open()?;

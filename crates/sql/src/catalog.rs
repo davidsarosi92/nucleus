@@ -2403,6 +2403,14 @@ pub fn with_hypothetical<T>(table: Table, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Runs `f` with no such table: in another database.
+pub(crate) fn without_hypothetical<T>(f: impl FnOnce() -> T) -> T {
+    let before = HYPOTHETICAL.with(std::cell::RefCell::take);
+    let out = f();
+    HYPOTHETICAL.with(|h| *h.borrow_mut() = before);
+    out
+}
+
 /// The table named `name`, or `42P01`.
 pub fn table(txn: &dyn KvTxn, name: &str) -> Result<Table> {
     match get_table(txn, name)? {

@@ -102,6 +102,7 @@ impl Sides {
     fn source_scope(&self) -> Scope {
         Scope {
             cols: self.scope.cols[self.width..].to_vec(),
+            star: Vec::new(),
         }
     }
 }
@@ -962,6 +963,7 @@ fn bind_merge(
     // PostgreSQL's `*`), and what was done.
     let mut scope = Scope {
         cols: sides.scope.cols.clone(),
+        star: Vec::new(),
     };
     let n = scope.cols.len();
     scope.cols.push(ScopeCol {

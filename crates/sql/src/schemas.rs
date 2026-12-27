@@ -94,7 +94,11 @@ pub fn column_of(t: &str, table: Option<&str>, origin: Option<&str>) -> bool {
     if let Some(full) = table.filter(|q| q.contains(SEPARATOR)) {
         return full
             .strip_suffix(t)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with(SEPARATOR));
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(SEPARATOR))
+            // (`database.schema.t`, this database's: `schema.t`.)
+            || t.strip_suffix(full)
+                .and_then(|db| db.strip_suffix(SEPARATOR))
+                .is_some_and(|db| crate::databases::current_name().is_ok_and(|n| n == db));
     }
     match t.split_once(SEPARATOR) {
         None => table == Some(t),

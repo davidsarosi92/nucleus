@@ -246,7 +246,7 @@ pub(crate) fn apply(
                 input: Box::new(base.plan),
                 exprs: base_exprs,
             },
-            scope: Scope { cols },
+            scope: Scope::of(cols),
         },
         step: SetExpr::Select(Box::new(step)),
         added: named,

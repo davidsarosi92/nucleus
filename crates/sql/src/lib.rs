@@ -15,6 +15,7 @@ pub mod asof;
 pub mod ast;
 pub mod audit;
 pub mod backup;
+pub mod beside;
 pub mod bigint;
 pub mod binder;
 pub mod bits;

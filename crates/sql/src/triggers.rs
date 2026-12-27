@@ -1097,6 +1097,18 @@ pub(crate) fn transition(name: &str) -> Option<(Fields, crate::ext::TableFnRef)>
     })
 }
 
+/// Runs `f`, which knows no such rows: another database's views.
+pub(crate) fn without_transitions<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Vec<Transition>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TABLES.with(|t| *t.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(TABLES.with(RefCell::take));
+    f()
+}
+
 /// Whether the running function has such rows: what is bound may read
 /// them, and is not to be kept.
 pub(crate) fn has_transitions() -> bool {

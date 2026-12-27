@@ -182,6 +182,20 @@ pub enum Plan {
         /// The table's read.
         plan: Box<Plan>,
     },
+    /// A table of another database of this server (`db.schema.t`, PLAN.md
+    /// §M30 A8): `plan` — its read as bound against that database's
+    /// catalog — run there, its rows materialized (as a CTE's).
+    Beside {
+        /// The database.
+        there: std::sync::Arc<crate::beside::There>,
+        /// The table's read; the statement's conditions that can be asked
+        /// there are in it.
+        plan: Box<Plan>,
+        /// How many rows, by that database's statistics.
+        estimate: Option<f64>,
+        /// Whether `plan` is optimized, conditions and all.
+        ready: bool,
+    },
     /// `WITH RECURSIVE`: `base`, then `step` run again and again over the
     /// rows the previous round produced (the work table `id`) until a round
     /// produces none.
@@ -1065,7 +1079,9 @@ impl Plan {
             Plan::Keyed { table, .. } => table.columns.len() + 1,
             Plan::SetOp { left, .. } => left.width(),
             Plan::Append { inputs, .. } => inputs.first().map_or(0, Plan::width),
-            Plan::Cte { plan, .. } | Plan::Past { plan, .. } => plan.width(),
+            Plan::Cte { plan, .. } | Plan::Past { plan, .. } | Plan::Beside { plan, .. } => {
+                plan.width()
+            }
             Plan::Recursive { base, .. } => base.width(),
             Plan::WorkTable { width, .. } | Plan::Function { width, .. } => *width,
             Plan::View { view } => view.columns().len(),
@@ -1367,6 +1383,7 @@ impl Plan {
             ),
             Plan::Cte { name, .. } => format!("CTE {name}"),
             Plan::Past { at, .. } => format!("As Of commit {at}"),
+            Plan::Beside { there, .. } => format!("Database {}", there.name),
             Plan::Recursive { all, key, .. } => {
                 let mut s = format!("Recursive Union{}", if *all { " All" } else { "" });
                 if let Some(k) = key {
@@ -1542,7 +1559,9 @@ impl Plan {
             | Plan::AsOf { left, right, .. } => vec![left, right],
             Plan::Append { inputs, .. } | Plan::Graph { inputs, .. } => inputs.iter().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
-            Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
+            Plan::Cte { plan, .. } | Plan::Past { plan, .. } | Plan::Beside { plan, .. } => {
+                vec![plan]
+            }
             Plan::Filter { input, .. }
             | Plan::Secure { input, .. }
             | Plan::Project { input, .. }
@@ -1600,7 +1619,9 @@ impl Plan {
             | Plan::AsOf { left, right, .. } => vec![left, right],
             Plan::Append { inputs, .. } | Plan::Graph { inputs, .. } => inputs.iter_mut().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
-            Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
+            Plan::Cte { plan, .. } | Plan::Past { plan, .. } | Plan::Beside { plan, .. } => {
+                vec![plan]
+            }
             Plan::Filter { input, .. }
             | Plan::Secure { input, .. }
             | Plan::Project { input, .. }
@@ -1669,6 +1690,7 @@ impl Plan {
             | Plan::SetOp { .. }
             | Plan::Cte { .. }
             | Plan::Past { .. }
+            | Plan::Beside { .. }
             | Plan::Recursive { .. }
             | Plan::WorkTable { .. }
             | Plan::View { .. } => {}
@@ -1761,6 +1783,7 @@ impl Plan {
             | Plan::SetOp { .. }
             | Plan::Cte { .. }
             | Plan::Past { .. }
+            | Plan::Beside { .. }
             | Plan::Recursive { .. }
             | Plan::WorkTable { .. }
             | Plan::View { .. } => {}

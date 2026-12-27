@@ -204,12 +204,58 @@ pub fn count(kv: &Arc<dyn Kv>) -> usize {
     sessions().get(&database(kv)).map_or(0, BTreeMap::len)
 }
 
-/// Ends every session of `kv`'s database (it is dropped).
+type Readers = BTreeMap<u64, BTreeMap<u64, Option<Arc<Requests>>>>;
+
+static READERS: Mutex<Readers> = Mutex::new(BTreeMap::new());
+
+/// A session of another database reads this one ([`crate::beside`]), until
+/// it is dropped.
+pub(crate) struct Reading {
+    database: u64,
+    id: u64,
+}
+
+/// The current session is a reader of `kv`'s database.
+pub(crate) fn read_beside(kv: &Arc<dyn Kv>) -> Reading {
+    let (database, id) = (database(kv), NEXT.fetch_add(1, Ordering::Relaxed));
+    READERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(database)
+        .or_default()
+        .insert(id, crate::budget::requests());
+    Reading { database, id }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut all = READERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(of) = all.get_mut(&self.database) {
+            of.remove(&self.id);
+            if of.is_empty() {
+                all.remove(&self.database);
+            }
+        }
+    }
+}
+
+/// How many statements and blocks of other databases read `kv`'s.
+pub(crate) fn readers(kv: &Arc<dyn Kv>) -> usize {
+    let all = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&database(kv)).map_or(0, BTreeMap::len)
+}
+
+/// Ends every session of `kv`'s database (it is dropped), and those of
+/// others that read it.
 pub(crate) fn end_all(kv: &Arc<dyn Kv>) {
     // (Ended with the list let go: ending one may take it off the list.)
-    let all: Vec<Arc<Requests>> = sessions()
+    let mut all: Vec<Arc<Requests>> = sessions()
         .get(&database(kv))
         .map_or_else(Vec::new, |t| t.values().map(|(_, r)| r.clone()).collect());
+    let readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let of = readers.get(&database(kv));
+    all.extend(of.into_iter().flat_map(BTreeMap::values).flatten().cloned());
+    drop(readers);
     for r in all {
         r.end();
     }

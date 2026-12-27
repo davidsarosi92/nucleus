@@ -1611,6 +1611,20 @@ fn routines_on_a_cluster() {
     assert!(b.execute("COMMIT", &[]).is_err());
     assert_eq!(one(&mut b, "SELECT count(*) FROM stock WHERE n = 99"), 0);
     assert_eq!(one(&mut b, "SELECT count(*) FROM audit"), 3);
+    // One database on a cluster, for now (§M30 A11): neither made nor read,
+    // the word being that and not that a table is missing.
+    for sql in [
+        "CREATE DATABASE shop",
+        "SELECT * FROM shop.public.stock",
+        "INSERT INTO shop.public.stock VALUES (1, 1)",
+    ] {
+        let e = b.execute(sql, &[]).unwrap_err();
+        assert!(e.to_string().contains("0A000"), "{sql}: {e}");
+    }
+    assert_eq!(
+        one(&mut b, "SELECT count(*) FROM nucleus.public.stock"),
+        300
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

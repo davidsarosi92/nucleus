@@ -23236,6 +23236,21 @@ has the feature), DOCS, changelog.
     documentation, with `EXPLAIN` naming the database of each scan; on a
     cluster `0A000` until its databases are there, not a table of the
     wrong one.
+    ✅ 2026-12-27 (`beside.rs`, `Plan::Beside`; `crates/sql/tests/
+    databases.rs`, a case each, and `docs/databases.md`, a line each).
+    Found by it: (1) a view there whose function *wrote* did so unseen,
+    its writes kept by the statement here: what a thread keeps for a
+    statement goes by numbers and names of one database, so all of it is
+    put away while another is read (`beside::alone`), and `AS OF` had the
+    same fault; (2) `*` with `USING` was not in SQL's order, `NATURAL`
+    missing; (3) a real server's second database was always encrypted,
+    its main one not, so no join went through, and its backups alike: a
+    held root counted as one given (`keyring::Settings::given`); no test
+    of the catalog's part could see it.  The join ran a row at a time at
+    first, 260 ms; its rows in batches to the vectorized join, 128 ms.
+    A materialized view and `CREATE TABLE … AS` over another database
+    keep its rows; a plain view, a policy, a live query, `FOR UPDATE`,
+    `AS OF` and every write are `0A000`.
   - *F5 — a guide*, `docs/procedures.md`: writing one, calling, listing
     and switching one off, binding it to each event, with examples that
     CI runs.  ✅ 2026-12-27: every block of it runs as it stands, those

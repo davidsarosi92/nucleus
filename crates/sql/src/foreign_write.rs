@@ -36,6 +36,7 @@ pub(crate) fn scope(t: &ForeignTable) -> Scope {
                 not_null: !c.nullable,
             })
             .collect(),
+        star: Vec::new(),
     }
 }
 

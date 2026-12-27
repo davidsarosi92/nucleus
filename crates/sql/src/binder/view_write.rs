@@ -399,6 +399,7 @@ impl<'a> Binder<'a> {
                         not_null: false,
                     })
                     .collect(),
+                star: Vec::new(),
             };
             let mut names = vec![None; width];
             let (mut given, mut beside) = (Vec::new(), Vec::new());

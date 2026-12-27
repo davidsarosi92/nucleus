@@ -430,6 +430,12 @@ pub trait Kv: Send + Sync {
         Ok(Box::new(MemoryScratch::default()))
     }
 
+    /// Whether what it writes to disk, scratch files included, is
+    /// encrypted.
+    fn sealed(&self) -> bool {
+        false
+    }
+
     /// Maintenance: removes the versions no snapshot can see, and makes
     /// committed large transactions' intents versions; how many entries it
     /// removed.  The default has nothing to do.
@@ -2236,6 +2242,10 @@ impl Kv for Database {
             .find_bytes(needles, key.as_deref().or(self.page_key.as_ref()))
             .map_err(|e| Error::Storage(Box::new(e)))?;
         Ok(Some(found.len() as u64))
+    }
+
+    fn sealed(&self) -> bool {
+        self.page_key.is_some()
     }
 
     fn scratch(&self) -> Result<Box<dyn Scratch>> {

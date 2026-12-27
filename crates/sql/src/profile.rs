@@ -141,9 +141,14 @@ fn ms(d: Duration) -> String {
 /// `lines` of a plan, and how far it reaches where that is past this
 /// database.
 pub fn with_reach(mut lines: Vec<String>) -> Vec<String> {
-    let far = |l: &String| l.trim_start().starts_with("Foreign Scan on ");
-    if lines.iter().any(far) {
-        lines.push(format!("Reach: {}", crate::access::Reach::Remote.word()));
+    let some = |what: &str| lines.iter().any(|l| l.trim_start().starts_with(what));
+    let far = match (some("Foreign Scan on "), some("Database ")) {
+        (true, _) => Some(crate::access::Reach::Remote),
+        (_, true) => Some(crate::access::Reach::Server),
+        _ => None,
+    };
+    if let Some(far) = far {
+        lines.push(format!("Reach: {}", far.word()));
     }
     lines
 }

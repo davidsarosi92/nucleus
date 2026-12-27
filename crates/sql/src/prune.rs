@@ -225,6 +225,8 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
         Plan::Cte { plan: inner, .. } | Plan::Past { plan: inner, .. } => {
             walk(inner, all(inner), out)
         }
+        // (Its rows are made for this statement alone.)
+        Plan::Beside { plan: inner, .. } => walk(inner, wanted, out),
         Plan::Recursive { base, step, .. } => {
             walk(base, all(base), out);
             walk(step, all(step), out);

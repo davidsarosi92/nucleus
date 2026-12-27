@@ -288,6 +288,14 @@ pub fn current<R>(f: impl FnOnce(&Held) -> R) -> Option<R> {
     LENT.with(|l| l.borrow().as_ref().map(f))
 }
 
+/// Runs `f` with no session to take locks in.
+pub(crate) fn untaken<R>(f: impl FnOnce() -> R) -> R {
+    let before = LENT.with(RefCell::take);
+    let r = f();
+    LENT.with(|l| l.replace(before));
+    r
+}
+
 impl Held {
     /// How many savepoints there are.
     pub fn depth(&self) -> usize {

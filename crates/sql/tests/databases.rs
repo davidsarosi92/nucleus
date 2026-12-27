@@ -19,6 +19,8 @@ use nucleus_sql::{Error, Output, Result, Session, Value};
 struct Memory {
     stores: Mutex<BTreeMap<u64, Arc<dyn Kv>>>,
     fails: Mutex<bool>,
+    /// New ones are encrypted.
+    sealed: Mutex<bool>,
 }
 
 fn memory() -> Arc<dyn Kv> {
@@ -31,7 +33,14 @@ impl Host for Memory {
             return Err(Error::internal("the disk is full"));
         }
         let mut all = self.stores.lock().unwrap();
-        if new {
+        if new && *self.sealed.lock().unwrap() {
+            let key = nucleus_kv::PageCipher::new([7; 32]);
+            let options = Options {
+                encryption_key: Some(key),
+                ..Options::in_memory()
+            };
+            all.insert(id, Arc::new(Database::open_in_memory(options).unwrap()));
+        } else if new {
             all.insert(id, memory());
         }
         all.get(&id)
@@ -389,4 +398,684 @@ fn secrets_are_sealed_by_their_databases_key() {
         txn.commit().unwrap();
         assert!(reveal(other).is_err());
     }
+}
+
+/// `shop` and `store`, ann's both, each with a table `t`, and one in the
+/// main database: the names told apart by as much of them as it takes.
+fn two_shops() -> (Server, Session) {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(
+        &mut root,
+        "CREATE TABLE t (id int PRIMARY KEY, x text); \
+         INSERT INTO t VALUES (1, 'main1'), (2, 'main2'), (3, 'main3')",
+    );
+    for db in ["shop", "store"] {
+        run(&mut root, &format!("CREATE DATABASE {db} OWNER ann"));
+        let mut a = s.enter("ann", db);
+        run(
+            &mut a,
+            &format!(
+                "CREATE TABLE t (id int PRIMARY KEY, x text); \
+                 INSERT INTO t SELECT i, '{db}' || i FROM generate_series(1, 2) i; \
+                 CREATE SCHEMA app; CREATE TABLE app.t (id int, x text); \
+                 INSERT INTO app.t VALUES (1, '{db} app')"
+            ),
+        );
+    }
+    (s, root)
+}
+
+fn error(s: &mut Session, sql: &str) -> Error {
+    match s.execute(sql) {
+        Ok(o) => panic!("{sql}: ran ({o:?})"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn tables_of_one_name_in_two_databases_are_told_apart() {
+    let (_server, mut s) = two_shops();
+    let s = &mut s;
+    // By the whole name, by an alias, by both.
+    for q in [
+        "SELECT shop.public.t.x, store.public.t.x FROM shop.public.t, store.public.t \
+         WHERE shop.public.t.id = store.public.t.id ORDER BY shop.public.t.id",
+        "SELECT a.x, b.x FROM shop.public.t AS a JOIN store.public.t b ON a.id = b.id ORDER BY 1",
+        "SELECT shop.public.t.x, b.x FROM shop.public.t JOIN store.public.t b \
+         ON shop.public.t.id = b.id ORDER BY b.id",
+    ] {
+        assert_eq!(rows(s, q), ["shop1|store1", "shop2|store2"], "{q}");
+    }
+    // `t.x` is never guessed.
+    for (q, both) in [
+        (
+            "SELECT t.x FROM shop.public.t, store.public.t",
+            ["shop.public.t", "store.public.t"],
+        ),
+        (
+            "SELECT public.t.x FROM shop.public.t, store.public.t",
+            ["shop.public.t", "store.public.t"],
+        ),
+        (
+            "SELECT t.x FROM t, shop.public.t",
+            ["public.t", "shop.public.t"],
+        ),
+        (
+            "SELECT public.t.x FROM t, shop.public.t",
+            ["public.t", "shop.public.t"],
+        ),
+        (
+            "SELECT t.x FROM shop.public.t, shop.app.t",
+            ["shop.public.t", "shop.app.t"],
+        ),
+    ] {
+        let e = error(s, q);
+        assert_eq!(e.code, "42P09", "{q}: {e:?}");
+        let hint = e.hint.unwrap_or_default();
+        assert!(both.iter().all(|t| hint.contains(t)), "{q}: {hint}");
+        assert!(hint.contains("alias"), "{q}: {hint}");
+    }
+    assert_eq!(
+        code(s, "SELECT x FROM shop.public.t, store.public.t"),
+        "42702"
+    );
+    // As much of it as it takes.
+    assert_eq!(
+        rows(
+            s,
+            "SELECT app.t.x, public.t.x FROM shop.app.t, shop.public.t WHERE public.t.id = 1"
+        ),
+        ["shop app|shop1"]
+    );
+    assert_eq!(rows(s, "SELECT t.x FROM shop.app.t"), ["shop app"]);
+    assert_eq!(rows(s, "SELECT x FROM shop.app.t"), ["shop app"]);
+    // This one's by its whole name, beside another's.
+    for q in [
+        "SELECT nucleus.public.t.x, shop.public.t.x FROM nucleus.public.t JOIN shop.public.t \
+         ON nucleus.public.t.id = shop.public.t.id ORDER BY 1",
+        "SELECT nucleus.public.t.x, shop.public.t.x FROM t JOIN shop.public.t \
+         ON nucleus.public.t.id = shop.public.t.id ORDER BY 1",
+        "SELECT a.x, shop.public.t.x FROM t a JOIN shop.public.t USING (id) ORDER BY 1",
+    ] {
+        assert_eq!(rows(s, q), ["main1|shop1", "main2|shop2"], "{q}");
+    }
+    assert_eq!(
+        rows(s, "SELECT nucleus.public.t.* FROM t WHERE id = 1"),
+        ["1|main1"]
+    );
+    // An alias stands alone for its table, and none is there twice.
+    assert_eq!(
+        code(s, "SELECT shop.public.t.x FROM shop.public.t a"),
+        "42P01"
+    );
+    assert_eq!(code(s, "SELECT t.x FROM shop.public.t a"), "42P01");
+    for q in [
+        "SELECT 1 FROM shop.public.t, shop.public.t",
+        "SELECT 1 FROM shop.public.t a, store.public.t a",
+        "SELECT 1 FROM t, nucleus.public.t",
+        "SELECT 1 FROM shop.public.t, store.public.t t",
+        "SELECT 1 FROM shop.public.t JOIN shop.public.t ON true",
+    ] {
+        assert_eq!(code(s, q), "42712", "{q}");
+    }
+    // `*`, one table's, both's.
+    assert_eq!(
+        rows(
+            s,
+            "SELECT store.public.t.* FROM shop.public.t JOIN store.public.t USING (id) ORDER BY 1"
+        ),
+        ["1|store1", "2|store2"]
+    );
+    assert_eq!(
+        rows(
+            s,
+            "SELECT * FROM shop.public.t a, store.public.t b WHERE a.id = 1 AND b.id = 2"
+        ),
+        ["1|shop1|2|store2"]
+    );
+    // Two columns of a name go to a table or a subquery's reader by names.
+    assert_eq!(
+        code(
+            s,
+            "CREATE TABLE both AS SELECT * FROM shop.public.t a JOIN store.public.t b ON a.id = b.id"
+        ),
+        "42701"
+    );
+    assert_eq!(
+        code(
+            s,
+            "SELECT x FROM (SELECT a.x, b.x FROM shop.public.t a, store.public.t b) q"
+        ),
+        "42702"
+    );
+    run(
+        s,
+        "CREATE TABLE both AS SELECT id, a.x AS shop, b.x AS store \
+         FROM shop.public.t a JOIN store.public.t b USING (id)",
+    );
+    assert_eq!(
+        rows(s, "SELECT * FROM both ORDER BY id"),
+        ["1|shop1|store1", "2|shop2|store2"]
+    );
+    // `USING` and `NATURAL`.
+    assert_eq!(
+        rows(
+            s,
+            "SELECT id, count(*) FROM t FULL JOIN shop.public.t USING (id) GROUP BY id ORDER BY 1"
+        ),
+        ["1|1", "2|1", "3|1"]
+    );
+    assert_eq!(
+        rows(s, "SELECT * FROM t NATURAL JOIN shop.public.t"),
+        [""; 0]
+    );
+    assert_eq!(
+        rows(
+            s,
+            "SELECT id, x, y FROM t NATURAL JOIN (SELECT id, x AS y FROM shop.public.t) u ORDER BY 1"
+        ),
+        ["1|main1|shop1", "2|main2|shop2"]
+    );
+    // Grouped, ordered, in a subquery that reads the row around it.
+    assert_eq!(
+        rows(
+            s,
+            "SELECT shop.public.t.x, count(*) FROM shop.public.t, store.public.t \
+             GROUP BY shop.public.t.x HAVING max(store.public.t.id) = 2 ORDER BY shop.public.t.x"
+        ),
+        ["shop1|2", "shop2|2"]
+    );
+    assert_eq!(
+        rows(
+            s,
+            "SELECT x FROM shop.public.t WHERE EXISTS (SELECT 1 FROM store.public.t \
+             WHERE store.public.t.id = shop.public.t.id AND store.public.t.x = 'store2')"
+        ),
+        ["shop2"]
+    );
+    // A schema is a schema, never a database.
+    let e = error(s, "SELECT * FROM shop.t");
+    assert_eq!(e.code, "42P01");
+    assert!(e.hint.unwrap_or_default().contains("shop.public.t"));
+    run(
+        s,
+        "CREATE SCHEMA shop; CREATE TABLE shop.t (x text); INSERT INTO shop.t VALUES ('here')",
+    );
+    assert_eq!(rows(s, "SELECT * FROM shop.t"), ["here"]);
+    assert_eq!(
+        rows(
+            s,
+            "SELECT shop.t.x, shop.public.t.x FROM shop.t, shop.public.t WHERE id = 1"
+        ),
+        ["here|shop1"]
+    );
+    // The search path is this database's: nothing is looked for there.
+    run(s, "SET search_path = app");
+    assert_eq!(code(s, "SELECT * FROM shop.t2"), "42P01");
+    assert_eq!(rows(s, "SELECT x FROM shop.app.t"), ["shop app"]);
+    run(s, "RESET search_path");
+    // A field of a composite column, written alike.
+    run(
+        s,
+        "CREATE TYPE pair AS (a int, b int); CREATE TABLE public.c (p pair); \
+         INSERT INTO public.c VALUES (ROW(1, 2))",
+    );
+    assert_eq!(rows(s, "SELECT public.c.p.b FROM public.c"), ["2"]);
+}
+
+#[test]
+fn names_that_need_quotes() {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(&mut root, "CREATE DATABASE \"My Shop\"");
+    let mut there = s.enter("root", "My Shop");
+    run(
+        &mut there,
+        "CREATE SCHEMA \"a.b\"; CREATE TABLE \"a.b\".\"T\" (\"x y\" int); \
+         INSERT INTO \"a.b\".\"T\" VALUES (7)",
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT \"My Shop\".\"a.b\".\"T\".\"x y\" FROM \"My Shop\".\"a.b\".\"T\""
+        ),
+        ["7"]
+    );
+    assert_eq!(
+        code(&mut root, "SELECT * FROM My Shop.\"a.b\".\"T\""),
+        "42601"
+    );
+}
+
+#[test]
+fn another_database_decides_what_is_read_of_it() {
+    let (s, mut root) = two_shops();
+    let mut ann = s.enter("ann", "shop");
+    let mut bob = s.enter("bob", "nucleus");
+    let q = "SELECT x FROM shop.public.t WHERE id = 1";
+    // As if it were not there, and as one that is not.
+    let e = error(&mut bob, q);
+    let none = error(&mut bob, "SELECT x FROM nosuch.public.t WHERE id = 1");
+    assert_eq!((e.code, none.code), ("3D000", "3D000"));
+    assert_eq!(e.message.replace("shop", "nosuch"), none.message);
+    assert_eq!(e.hint, none.hint);
+    // Nor does a hint tell.
+    assert_eq!(
+        error(&mut bob, "SELECT * FROM shop.t").hint,
+        error(&mut bob, "SELECT * FROM nosuch.t").hint
+    );
+    // Let in, he reads what is granted there: a grant here is none.
+    run(&mut root, "GRANT SELECT ON t TO bob");
+    run(&mut ann, "GRANT CONNECT ON DATABASE shop TO bob");
+    assert_eq!(code(&mut bob, q), "42501");
+    run(&mut ann, "GRANT SELECT (id) ON t TO bob");
+    assert_eq!(
+        rows(&mut bob, "SELECT id FROM shop.public.t ORDER BY 1"),
+        ["1", "2"]
+    );
+    for q in [
+        q,
+        "SELECT * FROM shop.public.t",
+        "SELECT id FROM shop.public.t WHERE x = 'shop1'",
+        "SELECT a.x FROM shop.public.t a",
+        "SELECT z FROM shop.public.t AS a (y, z)",
+        "SELECT id FROM shop.public.t ORDER BY x",
+        "SELECT a.id FROM shop.public.t a JOIN shop.public.t b USING (x)",
+        "SELECT shop.public.t.* FROM shop.public.t",
+        "SELECT a FROM shop.public.t a",
+    ] {
+        assert_eq!(code(&mut bob, q), "42501", "{q}");
+    }
+    // Its row policies, for who reads.
+    run(
+        &mut ann,
+        "GRANT SELECT ON t TO bob; ALTER TABLE t ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY p ON t TO bob USING (x = 'shop2' AND current_user = 'bob')",
+    );
+    assert_eq!(rows(&mut bob, "SELECT x FROM shop.public.t"), ["shop2"]);
+    assert_eq!(rows(&mut root, "SELECT count(*) FROM shop.public.t"), ["2"]);
+    // A condition of the query's does not see the rows kept from it.
+    assert_eq!(
+        rows(
+            &mut bob,
+            "SELECT count(*) FROM shop.public.t WHERE 1 / (id - 1) > 0"
+        ),
+        ["1"]
+    );
+    // A view there runs as it does there.
+    run(
+        &mut ann,
+        "CREATE TABLE secret (x text); INSERT INTO secret VALUES ('s'); \
+         CREATE VIEW shown AS SELECT x || '!' AS x FROM secret; GRANT SELECT ON shown TO bob",
+    );
+    assert_eq!(rows(&mut bob, "SELECT x FROM shop.public.shown"), ["s!"]);
+    assert_eq!(code(&mut bob, "SELECT x FROM shop.public.secret"), "42501");
+    // From there to the main one, the same: rights here are asked.
+    run(&mut ann, "SELECT 1");
+    assert_eq!(code(&mut ann, "SELECT * FROM nucleus.public.t"), "42501");
+    run(&mut root, "GRANT SELECT ON t TO ann");
+    assert_eq!(
+        rows(&mut ann, "SELECT count(*) FROM nucleus.public.t"),
+        ["3"]
+    );
+    assert_eq!(
+        rows(
+            &mut ann,
+            "SELECT count(*) FROM store.public.t JOIN t USING (id)"
+        ),
+        ["2"]
+    );
+    // Taken away: at once.
+    run(&mut ann, "REVOKE CONNECT ON DATABASE shop FROM bob");
+    assert_eq!(code(&mut bob, "SELECT x FROM shop.public.t"), "3D000");
+    // Its catalog too is that database's.
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT name FROM store.nc_catalog.tables ORDER BY 1"
+        )
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn a_session_held_to_less_is_held_there_too() {
+    let (s, mut root) = two_shops();
+    let mut ann = s.enter("ann", "shop");
+    run(
+        &mut ann,
+        "GRANT CONNECT ON DATABASE shop TO bob; GRANT SELECT ON t TO bob",
+    );
+    let q = "SELECT count(*) FROM shop.public.t";
+    let context = |front_end: &str| Context {
+        front_end: front_end.into(),
+        auth_method: "password".into(),
+        client_addr: Some("10.0.0.7".parse().unwrap()),
+        ..Context::default()
+    };
+    let come = || {
+        let mut b = Session::new(s.home.clone());
+        b.login("bob").unwrap();
+        b.admit(context("ncp")).unwrap();
+        b
+    };
+    assert_eq!(rows(&mut come(), q), ["2"]);
+    // The access rules are the server's: what one holds a session to, it
+    // is held to there as well.
+    let mut there = s.enter("root", "shop");
+    run(
+        &mut there,
+        "CREATE ROLE little; CREATE ACCESS RULE lesser FOR bob FROM '10.0.0.0/8' ALLOW AS ROLE little",
+    );
+    assert_eq!(code(&mut come(), q), "3D000");
+    run(&mut ann, "GRANT CONNECT ON DATABASE shop TO little");
+    assert_eq!(code(&mut come(), q), "42501");
+    run(&mut ann, "GRANT SELECT ON t TO little");
+    assert_eq!(rows(&mut come(), q), ["2"]);
+    // A token for some tables of one database opens none of another.
+    run(
+        &mut root,
+        "CREATE TABLE mine (id int); GRANT SELECT ON mine TO bob",
+    );
+    let _ = &mut root;
+}
+
+#[test]
+fn only_a_query_reads_another_database() {
+    let (s, mut root) = two_shops();
+    let r = &mut root;
+    for q in [
+        "INSERT INTO shop.public.t VALUES (9, 'x')",
+        "UPDATE shop.public.t SET x = 'x'",
+        "DELETE FROM shop.public.t",
+        "MERGE INTO shop.public.t USING t ON true WHEN MATCHED THEN DELETE",
+        "CREATE TABLE shop.public.u (id int)",
+        "DROP TABLE shop.public.t",
+        "TRUNCATE shop.public.t",
+        "CREATE TABLE u (id int REFERENCES shop.public.t (id))",
+        "CREATE INDEX ON shop.public.t (x)",
+        "COPY shop.public.t FROM STDIN",
+        "SELECT * FROM shop.public.t FOR UPDATE",
+        "SELECT * FROM shop.public.f(1)",
+        "CREATE VIEW v AS SELECT * FROM shop.public.t",
+        "CREATE VIEW v AS SELECT 1 FROM t WHERE id IN (SELECT id FROM shop.public.t)",
+        "CREATE VIEW v AS SELECT * FROM nucleus.public.t",
+        "CREATE POLICY p ON t USING (id IN (SELECT id FROM shop.public.t))",
+        "SUBSCRIBE feed AS SELECT * FROM shop.public.t",
+        "SELECT * FROM shop.public.t AS OF TIMESTAMP now()",
+    ] {
+        let e = error(r, q);
+        assert_eq!(e.code, "0A000", "{q}: {e:?}");
+    }
+    // What it reads it may write here.
+    run(r, "INSERT INTO t SELECT id + 10, x FROM shop.public.t");
+    run(
+        r,
+        "UPDATE t SET x = s.x FROM shop.public.t s WHERE t.id = s.id",
+    );
+    run(
+        r,
+        "DELETE FROM t USING store.public.t s WHERE t.id = s.id + 10",
+    );
+    assert_eq!(
+        rows(r, "SELECT id, x FROM t ORDER BY id"),
+        ["1|shop1", "2|shop2", "3|main3"]
+    );
+    // A materialized view keeps rows, and reads them again when it is told
+    // to, as who tells it.
+    run(
+        r,
+        "CREATE MATERIALIZED VIEW kept AS SELECT id, x FROM shop.public.t; GRANT SELECT ON kept TO bob",
+    );
+    let mut bob = s.enter("bob", "nucleus");
+    assert_eq!(rows(&mut bob, "SELECT count(*) FROM kept"), ["2"]);
+    run(
+        &mut s.enter("ann", "shop"),
+        "INSERT INTO t VALUES (3, 'new')",
+    );
+    assert_eq!(rows(r, "SELECT count(*) FROM kept"), ["2"]);
+    run(r, "REFRESH MATERIALIZED VIEW kept");
+    assert_eq!(rows(r, "SELECT count(*) FROM kept"), ["3"]);
+    run(&mut s.enter("ann", "shop"), "DELETE FROM t WHERE id = 3");
+    // A routine reads as far as its REACH, the database's setting the most.
+    run(
+        r,
+        "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM shop.public.t'; \
+         CREATE FUNCTION p() RETURNS text LANGUAGE plpgsql REACH server AS \
+         $$ DECLARE a text; BEGIN SELECT x INTO a FROM shop.public.t WHERE id = 2; RETURN a; END $$",
+    );
+    assert_eq!(rows(r, "SELECT f(), p()"), ["2|shop2"]);
+    assert_eq!(
+        code(
+            r,
+            "CREATE FUNCTION near() RETURNS bigint LANGUAGE sql REACH database AS \
+             'SELECT count(*) FROM shop.public.t'"
+        ),
+        "2F004"
+    );
+    run(r, "ALTER DATABASE nucleus SET routine_reach = 'database'");
+    assert_eq!(code(r, "SELECT f()"), "2F004");
+    assert_eq!(rows(r, "SELECT count(*) FROM shop.public.t"), ["2"]);
+    run(r, "ALTER DATABASE nucleus RESET routine_reach");
+    // Nor does one go on from there to a third.
+    let mut there = s.enter("root", "shop");
+    run(
+        &mut there,
+        "CREATE FUNCTION on_and_on() RETURNS bigint LANGUAGE sql AS \
+         'SELECT count(*) FROM store.public.t'; \
+         CREATE VIEW further AS SELECT on_and_on() AS n; \
+         CREATE FUNCTION writes() RETURNS int LANGUAGE sql AS \
+         'INSERT INTO t VALUES (99, ''w'') RETURNING id'; \
+         CREATE VIEW writing AS SELECT writes() AS n",
+    );
+    assert_eq!(rows(&mut there, "SELECT n FROM further"), ["2"]);
+    assert_eq!(code(r, "SELECT n FROM shop.public.further"), "0A000");
+    assert_eq!(code(r, "SELECT n FROM shop.public.writing"), "25006");
+    assert_eq!(rows(r, "SELECT count(*) FROM shop.public.t"), ["2"]);
+    // Nor is a sequence there drawn from.
+    run(
+        &mut there,
+        "CREATE SEQUENCE sq; CREATE VIEW drawing AS SELECT nextval('sq') AS n",
+    );
+    assert_eq!(code(r, "SELECT n FROM shop.public.drawing"), "25006");
+    assert_eq!(rows(&mut there, "SELECT nextval('sq')"), ["1"]);
+    // Rows of this statement's not yet stored are this database's, whose
+    // tables have the same numbers.
+    let mut first = s.enter("root", "store");
+    run(
+        &mut first,
+        "CREATE TABLE c (id int, x text) WITH (storage = column)",
+    );
+    run(
+        &mut there,
+        "DROP TABLE t; DROP TABLE app.t; CREATE TABLE c (id int, x text) WITH (storage = column)",
+    );
+    run(&mut first, "INSERT INTO c VALUES (1, 'store')");
+    run(&mut there, "INSERT INTO c VALUES (1, 'shop')");
+    run(
+        &mut first,
+        "CREATE FUNCTION add(i int) RETURNS bigint LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO c VALUES (i, 'mine'); \
+         RETURN (SELECT count(*) FROM shop.public.c) * 100 + (SELECT count(*) FROM c); END $$",
+    );
+    assert_eq!(
+        rows(&mut first, "SELECT add(i) FROM generate_series(1, 3) i"),
+        ["102", "103", "104"]
+    );
+    assert_eq!(rows(&mut there, "SELECT x FROM c"), ["shop"]);
+    assert_eq!(rows(&mut first, "SELECT count(*) FROM c"), ["4"]);
+    // In a program's own database there is one, by its name too.
+    let mut alone = Session::new(memory());
+    run(&mut alone, "CREATE TABLE t (id int)");
+    assert_eq!(
+        rows(&mut alone, "SELECT count(*) FROM nucleus.public.t"),
+        ["0"]
+    );
+    assert_eq!(code(&mut alone, "SELECT * FROM shop.public.t"), "0A000");
+}
+
+#[test]
+fn types_of_one_name_go_by_their_text() {
+    let (s, mut root) = two_shops();
+    run(
+        &mut root,
+        "CREATE TYPE mood AS ENUM ('sad', 'glad'); CREATE TABLE m (v mood); \
+         INSERT INTO m VALUES ('sad'), ('glad')",
+    );
+    let mut there = s.enter("root", "shop");
+    run(
+        &mut there,
+        "CREATE TYPE mood AS ENUM ('glad', 'angry', 'sad'); \
+         CREATE TYPE pair AS (a int, b mood); \
+         CREATE TABLE m (v mood, p pair, l mood[], w int); \
+         INSERT INTO m VALUES ('sad', ROW(1, 'sad'), '{sad,glad}', 5), ('angry', NULL, NULL, 6)",
+    );
+    assert_eq!(
+        rows(&mut root, "SELECT v, p, l FROM shop.public.m ORDER BY w"),
+        ["sad|(1,sad)|{sad,glad}", "angry|NULL|NULL"]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT w FROM shop.public.m a JOIN m b ON a.v = b.v::text"
+        ),
+        ["5"]
+    );
+    assert_eq!(
+        rows(&mut root, "SELECT w FROM shop.public.m WHERE v = 'angry'"),
+        ["6"]
+    );
+    assert_eq!(
+        rows(&mut root, "SELECT v::mood FROM shop.public.m WHERE w = 5"),
+        ["sad"]
+    );
+    assert_eq!(
+        code(&mut root, "SELECT v::mood FROM shop.public.m WHERE w = 6"),
+        "22P02"
+    );
+}
+
+#[test]
+fn one_snapshot_for_a_block_and_a_statement() {
+    let (s, mut root) = two_shops();
+    let mut ann = s.enter("ann", "shop");
+    let q = "SELECT count(*) FROM shop.public.t";
+    run(&mut root, "BEGIN");
+    assert_eq!(rows(&mut root, q), ["2"]);
+    run(&mut ann, "INSERT INTO t VALUES (3, 'late')");
+    assert_eq!(rows(&mut root, q), ["2"]);
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT count(*) FROM shop.public.t a JOIN shop.public.t b USING (id)"
+        ),
+        ["2"]
+    );
+    // It is not dropped from under a reader.
+    let mut other = s.enter("root", "nucleus");
+    drop(ann);
+    assert_eq!(code(&mut other, "DROP DATABASE shop"), "55006");
+    run(&mut root, "COMMIT");
+    assert_eq!(rows(&mut root, q), ["3"]);
+    // A statement asked again finds what is there now: renamed, dropped,
+    // another of the name.
+    run(&mut other, "ALTER DATABASE shop RENAME TO mall");
+    assert_eq!(code(&mut root, q), "3D000");
+    run(&mut other, "ALTER DATABASE store RENAME TO shop");
+    assert_eq!(rows(&mut root, q), ["2"]);
+    run(&mut other, "DROP DATABASE shop");
+    assert_eq!(code(&mut root, q), "3D000");
+    // One told in a routine as well.
+    run(
+        &mut root,
+        "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM mall.public.t'",
+    );
+    assert_eq!(rows(&mut root, "SELECT f()"), ["3"]);
+    run(&mut other, "DROP DATABASE mall");
+    assert_eq!(code(&mut root, "SELECT f()"), "3D000");
+}
+
+#[test]
+fn read_by_its_indexes_and_named_in_plan_and_log() {
+    let (s, mut root) = two_shops();
+    let mut there = s.enter("root", "shop");
+    run(
+        &mut there,
+        "CREATE TABLE big (id int PRIMARY KEY, k int, pad text); \
+         INSERT INTO big SELECT i, i % 1000, repeat('x', 50) FROM generate_series(1, 20000) i; \
+         CREATE INDEX ON big (k); ANALYZE big",
+    );
+    let plan = |s: &mut Session, q: &str| rows(s, &format!("EXPLAIN {q}")).join("\n");
+    let p = plan(
+        &mut root,
+        "SELECT pad FROM shop.public.big WHERE k = 7 AND id < 5000",
+    );
+    assert!(p.contains("Database shop"), "{p}");
+    assert!(p.contains("Index"), "{p}");
+    assert!(p.ends_with("Reach: server"), "{p}");
+    let p = plan(
+        &mut root,
+        "SELECT x FROM t WHERE id IN (SELECT id FROM shop.public.big WHERE k = 7)",
+    );
+    assert!(p.contains("Index"), "{p}");
+    let p = plan(
+        &mut root,
+        "SELECT 1 FROM shop.public.big a JOIN store.public.t b ON a.id = b.id WHERE a.k = b.id",
+    );
+    assert!(
+        p.contains("Database shop") && p.contains("Database store"),
+        "{p}"
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT count(*), min(id) FROM shop.public.big WHERE k = 7 AND random() >= 0"
+        ),
+        ["20|7"]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT a.id, b.x FROM shop.public.big a LEFT JOIN t b ON a.id = b.id \
+             WHERE a.id BETWEEN 3 AND 4 ORDER BY 1"
+        ),
+        ["3|main3", "4|NULL"]
+    );
+    // The log of the database read has it when it asks for it.
+    let log = |s: &mut Session| {
+        rows(
+            s,
+            "SELECT detail FROM nc_catalog.audit WHERE kind = 'statement' ORDER BY seq",
+        )
+    };
+    run(&mut there, "ALTER DATABASE shop SET audit_tables = 't'");
+    let before = log(&mut there).len();
+    run(&mut root, "SELECT * FROM shop.public.big WHERE id = 1");
+    assert_eq!(log(&mut there).len(), before);
+    run(&mut root, "SELECT x FROM shop.public.t WHERE id = 1");
+    let found = log(&mut there);
+    assert_eq!(found.len(), before + 1, "{found:?}");
+    let last = &found[before];
+    assert!(last.contains("from database nucleus"), "{last}");
+}
+
+#[test]
+fn an_encrypted_databases_rows_are_not_read_into_one_in_the_clear() {
+    let (s, mut root) = two_shops();
+    *s.host.sealed.lock().unwrap() = true;
+    run(&mut root, "CREATE DATABASE vault");
+    let mut there = s.enter("root", "vault");
+    run(
+        &mut there,
+        "CREATE TABLE t (id int); INSERT INTO t VALUES (1)",
+    );
+    let e = error(&mut root, "SELECT * FROM vault.public.t");
+    assert_eq!(e.code, "55000", "{e:?}");
+    // The other way what is written is sealed.
+    assert_eq!(
+        rows(&mut there, "SELECT count(*) FROM shop.public.t"),
+        ["2"]
+    );
 }

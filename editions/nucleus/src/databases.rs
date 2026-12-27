@@ -127,7 +127,8 @@ pub fn keys_at(dir: &str, id: u64) -> String {
 /// keyring is `ring`.  Their keyrings' root is a key of that one,
 /// `databases`: so there is one root key to keep, however many they are,
 /// and `nucleus keys <dir> rotate-root` reaches them all by wrapping that
-/// one again.  Encrypted if the main one is.
+/// one again.  Encrypted if the main one is, or as the main one would be if
+/// it were made now.
 pub fn settings(
     dir: &str,
     ring: &Keyring,
@@ -138,6 +139,7 @@ pub fn settings(
         .ok_or("no key for the databases' keyrings")?;
     let mut s = keys.settings(dir);
     s.root = crate::keys::held(key, &format!("the keyring of {dir}"));
+    s.given = Some(ring.settings().given());
     if nucleus_kv::is_encrypted(dir).map_err(|e| e.to_string())? == Some(true) {
         s.encrypt_data = Some(true);
     }

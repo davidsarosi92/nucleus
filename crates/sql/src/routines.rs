@@ -2216,6 +2216,27 @@ pub fn untouched<'k>(
     Ok(())
 }
 
+/// Runs `f`, which reads another catalog than the statement's — another
+/// database's, or the past's: what the statement's routines wrote and hold
+/// is not seen there, nor does what one writes there join it.
+pub(crate) fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Vec<Level>, Vec<String>, Option<Arc<Frame>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LEVELS.with(|l| *l.borrow_mut() = std::mem::take(&mut self.0));
+            UNFOLDING.with(|u| *u.borrow_mut() = std::mem::take(&mut self.1));
+            FRAME.with(|x| *x.borrow_mut() = self.2.take());
+        }
+    }
+    let _back = Back(
+        LEVELS.with(std::cell::RefCell::take),
+        UNFOLDING.with(std::cell::RefCell::take),
+        FRAME.with(std::cell::RefCell::take),
+    );
+    let _writes = crate::storage::apart();
+    f()
+}
+
 /// Runs `f`, a routine's body, on `base` with what the statement's
 /// routines wrote before it; what it writes joins that.
 pub fn over<T>(base: &dyn KvTxn, f: impl FnOnce(&mut dyn KvTxn) -> Result<T>) -> Result<T> {
@@ -2230,6 +2251,12 @@ pub fn over<T>(base: &dyn KvTxn, f: impl FnOnce(&mut dyn KvTxn) -> Result<T>) ->
     let mut txn = Over::new(shared, changes);
     let out = f(&mut txn)?;
     let changes = txn.into_changes();
+    if !changes.is_empty() && (crate::beside::inside() || crate::time_travel::in_the_past()) {
+        return Err(Error::read_only(
+            "a routine that writes, called in another database or at a past time: \
+             there a statement only reads",
+        ));
+    }
     if outside && !changes.is_empty() {
         return Err(Error::feature("a routine that writes, called here"));
     }

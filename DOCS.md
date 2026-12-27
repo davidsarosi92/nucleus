@@ -13266,7 +13266,8 @@ of its cluster), `server` another database of the server too, `remote`
 further, it fails (`2F004`), as it runs; what it calls reaches no further
 than it.  `ALTER DATABASE nucleus SET routine_reach = 'database'` is the
 limit for every one of them.  A statement itself is not limited; its
-`EXPLAIN` ends with `Reach: remote` where it reads past this database.
+`EXPLAIN` ends with `Reach: server` or `Reach: remote` where it reads past
+this database.
 
 **Seen.**  `nc_catalog.routines` (§8.11), a row for each; `\df` and `\df
 name` in `nucleus sql`.  For PostgreSQL's clients `pg_proc`,
@@ -13679,6 +13680,34 @@ for them, now 31 — so each database's may be as large as the
 server's; every two seconds they get limits by use (`buffer::share`:
 weighted max-min fairness, the weight being the pages asked for), and
 those above theirs give the memory back (`BufferPool::trim`).
+
+*One read from another* (`beside.rs`; the guide has each case).
+
+> **New in 0.5.0.** `database.schema.table` in `FROM`: a table or view of
+> another database of this server, read; `NATURAL [INNER | LEFT | RIGHT |
+> FULL] JOIN`.
+
+> **Changed in 0.5.0.** `SELECT *` over `JOIN … USING` lists the merged
+> columns first, as SQL and PostgreSQL do, not where the left table has
+> them; `b.*` of a joined table includes its merged column.
+
+The name is bound in the other's catalog, by the same role as it is there
+(`There::within`), into a `Plan::Beside`: a plan of that database's, with
+its indexes and statistics, given the conditions that may go there and the
+columns asked for, run over one snapshot a statement or block; its rows
+are collected (spilled past `work_mem`) and go on in batches.  A thread
+keeps much of its statement's by a table's number, a key or a name — rows
+not yet stored, what routines wrote, a function's arguments, transition
+tables, sequences' values, locks, notifications: `beside::alone` takes all
+of it away for the while, for numbers and names are a database's own.
+Nothing writes there, no function a view calls either (`25006`).  Reading
+another database is of reach `server` (§8.56).  The statement is in the
+audit log of both.  200 000 rows joined with 200 000 of another database
+take 128 ms, of the same one 79 ms on one thread (15 ms on ten; what comes
+from another is read by one).
+
+> ⚠ **Two databases are two snapshots**, not of one moment: a commit in
+> each may be seen in one and not in the other.
 
 *Older releases.*  With the first database made, the main one goes to
 level 2 (`compat::SEVERAL_DATABASES`), which releases before 0.5.0

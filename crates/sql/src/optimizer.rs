@@ -43,10 +43,52 @@ pub fn optimize(plan: Plan, txn: &dyn KvTxn) -> Plan {
     let plan = lookups(crate::eager::eager(plan, &stats), &stats);
     let plan = crate::narrow::narrow(sorted(crate::distinct::two_level(plan)));
     let plan = crate::hybrid::fused(plan);
-    foreign_limits(foreign_aggregates(foreign_joins(postponed(ranked(
-        method_filters(adaptive(same_rows(plan), &stats)),
-        &stats,
-    )))))
+    beside(foreign_limits(foreign_aggregates(foreign_joins(
+        postponed(ranked(
+            method_filters(adaptive(same_rows(plan), &stats)),
+            &stats,
+        )),
+    ))))
+}
+
+/// The reads of other databases ([`Plan::Beside`]) optimized as those
+/// databases would: by their indexes and statistics.
+fn beside(plan: Plan) -> Plan {
+    match map_children(plan, &beside) {
+        Plan::Beside {
+            there,
+            plan,
+            estimate,
+            ready: false,
+        } => {
+            let plan = there
+                .read(|txn| Ok(optimize((*plan).clone(), txn)))
+                .map_or(plan, Box::new);
+            Plan::Beside {
+                there,
+                plan,
+                estimate,
+                ready: true,
+            }
+        }
+        p => p,
+    }
+}
+
+/// Whether `e` means in another database what it means here: made of its
+/// row's columns, constants, parameters and what no catalog defines.
+fn portable(e: &Expr) -> bool {
+    let mut ok = !e.has_subquery();
+    e.walk(&mut |x| match x {
+        Expr::Outer { .. } => ok = false,
+        Expr::Call(f, _) => {
+            ok &= f.routine().is_none() && f.volatility() == crate::ext::Volatility::Immutable;
+        }
+        Expr::Cast(_, t) => ok &= !t.in_catalog(),
+        Expr::Literal(v) => ok &= v.data_type().is_none_or(|t| !t.in_catalog()),
+        _ => {}
+    });
+    ok
 }
 
 /// A join of two foreign tables of one server (inner or left, on
@@ -1479,6 +1521,7 @@ fn push(plan: Plan, st: &Stats) -> Plan {
             fill,
         },
         Plan::AsOf { .. } => push_into(plan, vec![], st),
+        Plan::Beside { ready: false, .. } => push_into(plan, vec![], st),
         // Its inputs each optimized; a filter above stays above (a
         // vertex's value depends on the others').
         Plan::Graph { inputs, run } => Plan::Graph {
@@ -1499,6 +1542,7 @@ fn push(plan: Plan, st: &Stats) -> Plan {
         p @ (Plan::Values { .. }
         | Plan::Cte { .. }
         | Plan::Past { .. }
+        | Plan::Beside { .. }
         | Plan::Recursive { .. }
         | Plan::WorkTable { .. }
         | Plan::Function { .. }
@@ -1640,6 +1684,33 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 },
                 p => p,
             }
+        }
+        // Asked there, where its indexes are; the rest above.
+        Plan::Beside {
+            there,
+            plan,
+            estimate: before,
+            ready,
+        } => {
+            let (asked, stay): (Vec<Expr>, Vec<Expr>) = preds.into_iter().partition(portable);
+            let ready = ready && asked.is_empty();
+            let plan = filtered(*plan, asked);
+            let rows = match ready {
+                true => before,
+                false => there
+                    .read(|txn| {
+                        let st = Stats::new(txn);
+                        Ok(estimate(&push(plan.clone(), &st), &st))
+                    })
+                    .ok(),
+            };
+            let plan = Plan::Beside {
+                there,
+                plan: Box::new(plan),
+                estimate: rows,
+                ready,
+            };
+            filtered(plan, stay)
         }
         Plan::Filter { input, predicate } => {
             conjuncts(predicate, &mut preds);
@@ -2626,6 +2697,7 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         Plan::Values { rows, .. } => rows.len() as f64,
         Plan::Append { inputs, .. } => inputs.iter().map(|p| estimate(p, st)).sum(),
         Plan::Cte { plan, .. } | Plan::Past { plan, .. } => estimate(plan, st),
+        Plan::Beside { estimate, .. } => estimate.unwrap_or(1000.0),
         Plan::Recursive { base, .. } => estimate(base, st) * 10.0,
         Plan::WorkTable { .. } => 10.0,
         Plan::Function { .. } => 100.0,
@@ -3331,6 +3403,7 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
         | Plan::Values { .. }
         | Plan::Cte { .. }
         | Plan::Past { .. }
+        | Plan::Beside { .. }
         | Plan::Recursive { .. }
         | Plan::WorkTable { .. }
         | Plan::Function { .. }

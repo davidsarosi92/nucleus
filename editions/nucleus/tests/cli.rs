@@ -3216,6 +3216,60 @@ fn a_server_from_its_settings_file_and_its_conflicts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server as it comes: its databases are in the clear as its main one is,
+/// and a query reads two of them at once, a table of one name in each.
+#[test]
+fn two_databases_joined_in_a_server_as_it_comes() {
+    let root = temp_dir("databases-joined");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.join("db");
+    let d = dir.to_str().unwrap();
+    let init = [("NUCLEUS_PASSWORD".to_string(), "pw".to_string())];
+    let (ok, out) = nucleus_with(&["init", d, "--user", "root"], "", &init);
+    assert!(ok, "{out}");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+        .args(["server", d, "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = listening_line(server.stderr.take().unwrap());
+    let addr = line
+        .split_whitespace()
+        .find(|w| w.starts_with("127.0.0.1:"))
+        .unwrap_or_else(|| panic!("no address in {line:?}"))
+        .to_string();
+    let sql = |database: &str, text: &str| {
+        let host = ["sql", "-h", &addr, "-U", "root", "--password", "pw"];
+        nucleus(&[&host[..], &["-d", database, "-c", text]].concat(), "")
+    };
+    for (database, text) in [
+        ("nucleus", "CREATE DATABASE shop"),
+        (
+            "nucleus",
+            "CREATE TABLE t (id int, x text); INSERT INTO t VALUES (1, 'here')",
+        ),
+        (
+            "shop",
+            "CREATE TABLE t (id int, x text); INSERT INTO t VALUES (1, 'Tihanyi')",
+        ),
+    ] {
+        let (ok, out) = sql(database, text);
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = sql(
+        "nucleus",
+        "SELECT nucleus.public.t.x || '+' || shop.public.t.x AS both \
+         FROM t JOIN shop.public.t USING (id)",
+    );
+    assert!(ok && out.contains("here+Tihanyi"), "{out}");
+    let (ok, out) = sql("nucleus", "SELECT t.x FROM t, shop.public.t");
+    assert!(!ok && out.contains("42P09"), "{out}");
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(!files_holding(&root, b"Tihanyi").is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Several databases in one server (PLAN.md §M30 A11): each with its files
 /// and its keys, there after a hard stop and after the root key was
 /// changed, encrypted as the main one is, and gone with all it had.

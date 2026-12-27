@@ -47,6 +47,14 @@ pub struct ScopeCol {
 }
 
 impl ScopeCol {
+    /// Hidden from its table's `t.*` too: not one of its columns (a
+    /// function's name beside its column's), or none a view's query knew.
+    fn unseen(&self) -> bool {
+        self.hidden
+            && (self.name.starts_with('\u{1}')
+                || self.origin.is_none() && self.table.as_ref() == Some(&self.name))
+    }
+
     /// Whether `t.column` (or `schema.t.column`) names it, by its table.
     pub fn of_table(&self, t: &str) -> bool {
         crate::schemas::column_of(
@@ -62,9 +70,29 @@ impl ScopeCol {
 pub struct Scope {
     /// The columns.
     pub cols: Vec<ScopeCol>,
+    /// Which `*` is, in its order, where a join merged columns (`USING`,
+    /// `NATURAL`: those first, as PostgreSQL has them); empty: all of
+    /// them as they are.  (Hidden ones may be in it.)
+    pub star: Vec<usize>,
 }
 
 impl Scope {
+    /// A scope of these columns.
+    pub fn of(cols: Vec<ScopeCol>) -> Scope {
+        Scope {
+            cols,
+            star: Vec::new(),
+        }
+    }
+
+    /// The columns of `*`, hidden ones too.
+    fn starred(&self) -> Vec<usize> {
+        match self.star.is_empty() {
+            true => (0..self.cols.len()).collect(),
+            false => self.star.clone(),
+        }
+    }
+
     fn find(&self, table: Option<&str>, name: &str) -> Result<Option<usize>> {
         // The table written comes first, whatever is read beside it.
         if table == Some(ast::ASSIGNED) {
@@ -92,7 +120,27 @@ impl Scope {
         };
         // Tables of one name in two schemas: the ways to tell them apart.
         let mut ways: Vec<String> = Vec::new();
-        for c in self.cols.iter().filter(|c| c.name == name && c.of_table(t)) {
+        let named = |c: &&ScopeCol| c.name == name && c.of_table(t);
+        // One of another database: a name of this one's is the end of its.
+        let full = |c: &ScopeCol| {
+            let t = c.table.as_deref()?;
+            t.contains(crate::schemas::SEPARATOR)
+                .then(|| crate::schemas::shown(t))
+        };
+        let whole: Vec<String> = self.cols.iter().filter(named).filter_map(full).collect();
+        if let [a, b, ..] = &whole[..]
+            && whole.iter().any(|t| t.split('.').count() > 2)
+        {
+            return Error::ambiguous_alias(format!(
+                "table reference \"{}\" is ambiguous",
+                crate::schemas::shown(t)
+            ))
+            .with_hint(format!(
+                "It may be {a} or {b}: give them aliases (FROM {a} AS a, {b} AS b), or write the \
+                 columns with their database."
+            ));
+        }
+        for c in self.cols.iter().filter(named) {
             if let Some((o, _)) = &c.origin {
                 let (schema, table) = crate::schemas::split(o);
                 let way = format!("{schema}.{table}.{name}");
@@ -1030,6 +1078,7 @@ impl<'a> Binder<'a> {
                                 not_null: false,
                             })
                             .collect(),
+                        star: Vec::new(),
                     };
                     rename_columns(&mut scope, name, aliases)?;
                     let rows = rows
@@ -1389,7 +1438,7 @@ impl<'a> Binder<'a> {
         // a scalar result is the value — `FROM json_array_elements(x) e
         // WHERE e ->> 'k' = …` — a hidden copy, out of `*`.
         let alias_too = cols.len() == 1 && cols[0].name != qual && columns.is_empty();
-        let mut scope = Scope { cols };
+        let mut scope = Scope::of(cols);
         rename_columns(&mut scope, &qual, columns)?;
         let width = scope.cols.len();
         let mut plan = Plan::Function {
@@ -1521,6 +1570,7 @@ impl<'a> Binder<'a> {
                     not_null: !c.nullable,
                 })
                 .collect(),
+            star: Vec::new(),
         };
         rename_columns(&mut scope, qual, columns)?;
         Ok(Bound {
@@ -1812,6 +1862,7 @@ impl<'a> Binder<'a> {
                     not_null: false,
                 })
                 .collect(),
+            star: Vec::new(),
         };
         Ok(Bound {
             plan: Plan::Values { rows: out, width },
@@ -1826,7 +1877,9 @@ impl<'a> Binder<'a> {
     /// the schema tells them apart.
     fn each_name_once(&self, items: &[TableRef]) -> Result<()> {
         // (name, the table unless it is an alias)
-        type Name<'a> = (&'a str, Option<(Option<&'a str>, &'a str)>);
+        // (its database, its schema, its name)
+        type Table<'a> = (Option<&'a str>, Option<&'a str>, &'a str);
+        type Name<'a> = (&'a str, Option<Table<'a>>);
         fn names<'a>(t: &'a TableRef, out: &mut Vec<Name<'a>>) {
             match t {
                 TableRef::Table {
@@ -1836,13 +1889,19 @@ impl<'a> Binder<'a> {
                     ..
                 } => out.push(match alias {
                     Some(a) => (a, None),
-                    None => (name, Some((schema.as_deref(), name))),
+                    None => (name, Some((None, schema.as_deref(), name))),
                 }),
                 TableRef::Subquery { alias, .. } => out.push((alias, None)),
                 TableRef::Function { name, alias, .. } => {
                     out.push((alias.as_ref().unwrap_or(name), None));
                 }
                 TableRef::Lateral(t) => names(t, out),
+                TableRef::Beside { database, table } => {
+                    names(table, out);
+                    if let Some((_, Some(of))) = out.last_mut() {
+                        of.0 = Some(database);
+                    }
+                }
                 TableRef::Join { left, right, .. } => {
                     names(left, out);
                     names(right, out);
@@ -1862,9 +1921,19 @@ impl<'a> Binder<'a> {
                     continue;
                 }
                 if let (Some(a), Some(b)) = (table, before)
-                    && a.0 != b.0
+                    && a != b
                 {
-                    let id = |(schema, name): (Option<&str>, &str)| {
+                    // (This one's by its whole name is this one's.)
+                    let other = |t: &Table| -> Result<bool> {
+                        Ok(match t.0 {
+                            Some(d) => crate::databases::current_name()? != d,
+                            None => false,
+                        })
+                    };
+                    if other(a)? || other(b)? {
+                        continue;
+                    }
+                    let id = |(_, schema, name): Table| {
                         catalog::get_table(self.txn, &crate::schemas::with_schema(schema, name))
                             .map(|t| t.map(|t| t.id))
                     };
@@ -1910,6 +1979,13 @@ impl<'a> Binder<'a> {
 
     fn join(&mut self, l: Bound, r: Bound, kind: JoinType, on: Option<Expr>) -> Result<Bound> {
         let mut scope = l.scope;
+        if !scope.star.is_empty() || !r.scope.star.is_empty() {
+            let lw = scope.cols.len();
+            scope.star = scope.starred();
+            scope
+                .star
+                .extend(r.scope.starred().into_iter().map(|c| lw + c));
+        }
         scope.cols.extend(r.scope.cols);
         Ok(Bound {
             plan: Plan::Join {
@@ -1948,7 +2024,7 @@ impl<'a> Binder<'a> {
                 s.args.len()
             )));
         }
-        let none = Scope { cols: Vec::new() };
+        let none = Scope::of(Vec::new());
         let mut args = vec![self.expr(&s.args[0], &none)?];
         let name = match &s.seed {
             Some(seed) => {
@@ -2117,16 +2193,7 @@ impl<'a> Binder<'a> {
             })?;
             Ok::<_, Error>((then.checker.take(), b))
         })?;
-        for c in &mut b.scope.cols {
-            if let (Some(checker), Some((t, col))) = (&checker, &c.origin) {
-                let kind = crate::privileges::Kind::Table;
-                match checker.require(&*past, kind, t, crate::privileges::SELECT, Some(col)) {
-                    Err(e) if e.code == "42501" => c.denied = Some(Box::new(e)),
-                    r => r?,
-                }
-            }
-            c.origin = None;
-        }
+        closed(checker.as_ref(), &*past, &mut b.scope)?;
         Ok(Bound {
             plan: Plan::Past {
                 at,
@@ -2136,8 +2203,118 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// `database.schema.t` (PLAN.md §M30 A8): of another database, bound
+    /// against its catalog as the reader is there ([`crate::beside`]) and
+    /// read there ([`Plan::Beside`]); of this one, as `schema.t`.
+    fn beside_ref(&mut self, database: &str, t: &TableRef) -> Result<Bound> {
+        let TableRef::Table {
+            name, alias, as_of, ..
+        } = t
+        else {
+            unreachable!("a table reference")
+        };
+        // What is kept in this database holds no name of another, which
+        // may be renamed or dropped, nor reads it as its owner.
+        if self.viewing.is_some() || self.checker.is_none() {
+            return Err(
+                Error::feature("a table named with its database in a stored definition").with_hint(
+                    "Only a query reads other databases (database.schema.table), and a routine's. \
+                 In this one, leave the database out.",
+                ),
+            );
+        }
+        let mut b = match crate::beside::There::find(self.txn, database)? {
+            None => self.table_ref(t)?,
+            Some(_) if as_of.is_some() => {
+                return Err(Error::feature("AS OF on a table of another database")
+                    .with_hint("Connect to it and read it AS OF that time."));
+            }
+            Some(there) => {
+                let qual = alias.as_deref().unwrap_or(name);
+                self.not_held(qual, "a table of another database")?;
+                let all = |l: &ast::Locking| l.of.is_empty();
+                if let Some(l) = self
+                    .locks
+                    .as_ref()
+                    .and_then(|l| l.clauses.iter().find(|l| all(l)))
+                {
+                    return Err(Error::feature(format!(
+                        "{} cannot be applied to a table of another database",
+                        l.strength.sql()
+                    ))
+                    .with_hint("Name the tables of this one: FOR UPDATE OF t."));
+                }
+                // (Its catalog, its grants and its rules are not watched
+                // from here.)
+                crate::matview::not_kept();
+                let b = there.read(|txn| {
+                    let mut then = Binder::new(txn, self.registry).checked();
+                    let mut b = then.table_ref(t)?;
+                    closed(then.checker.as_ref(), txn, &mut b.scope)?;
+                    // Its own types are not this database's: their text.
+                    let own = |c: &ScopeCol| c.ty.is_some_and(DataType::in_catalog);
+                    if b.scope.cols.iter().any(own) {
+                        let mut exprs = Vec::with_capacity(b.scope.cols.len());
+                        for (i, c) in b.scope.cols.iter_mut().enumerate() {
+                            exprs.push(match own(c) {
+                                true => {
+                                    c.ty = Some(DataType::Text);
+                                    Expr::Cast(Box::new(Expr::Column(i)), DataType::Text)
+                                }
+                                false => Expr::Column(i),
+                            });
+                        }
+                        b.plan = Plan::Project {
+                            input: Box::new(b.plan),
+                            exprs,
+                        };
+                    }
+                    Ok(b)
+                });
+                let b = b.map_err(|mut e| {
+                    e.message = format!("{} (in database \"{database}\")", e.message);
+                    e
+                })?;
+                Bound {
+                    plan: Plan::Beside {
+                        there: std::sync::Arc::new(there),
+                        plan: Box::new(b.plan),
+                        estimate: None,
+                        ready: false,
+                    },
+                    scope: b.scope,
+                }
+            }
+        };
+        if alias.is_none() {
+            for c in &mut b.scope.cols {
+                if let Some(t) = &mut c.table {
+                    *t = format!("{database}{}{t}", crate::schemas::SEPARATOR);
+                }
+            }
+        }
+        Ok(b)
+    }
+
     fn table_ref(&mut self, t: &TableRef) -> Result<Bound> {
-        let mut b = self.table_ref_plain(t)?;
+        let mut b = self.table_ref_plain(t).map_err(|e| match t {
+            // `a.t` is schema `a`, never database `a`: said where there is
+            // one, to who may enter it.
+            TableRef::Table {
+                schema: Some(a),
+                name,
+                ..
+            } if e.code == "42P01"
+                && !crate::beside::inside()
+                && crate::schemas::exists(self.txn, a).is_ok_and(|there| !there)
+                && crate::databases::entered(self.txn, a) =>
+            {
+                e.with_hint(format!(
+                    "There is no schema {a}; {a} is a database: {a}.public.{name} is its table."
+                ))
+            }
+            _ => e,
+        })?;
         // A table without an alias keeps its schema: `schema.t.column` means
         // it — in a view's query as written, wherever the table has gone —
         // and no alias, subquery or `WITH` query called `t`.
@@ -2169,6 +2346,7 @@ impl<'a> Binder<'a> {
     fn table_ref_plain(&mut self, t: &TableRef) -> Result<Bound> {
         match t {
             TableRef::Lateral(inner) => self.table_ref(inner),
+            TableRef::Beside { database, table } => self.beside_ref(database, table),
             TableRef::Function {
                 name,
                 args,
@@ -2243,6 +2421,7 @@ impl<'a> Binder<'a> {
                                 not_null: false,
                             })
                             .collect(),
+                        star: Vec::new(),
                     };
                     rename_columns(&mut scope, &qual, columns)?;
                     let plan = Plan::Function {
@@ -2349,6 +2528,7 @@ impl<'a> Binder<'a> {
                                         not_null: false,
                                     })
                                     .collect(),
+                                star: Vec::new(),
                             };
                             rename_columns(&mut scope, &qual, columns)?;
                             return Ok(Bound {
@@ -2445,6 +2625,7 @@ impl<'a> Binder<'a> {
                             not_null: !c.nullable,
                         })
                         .collect(),
+                    star: Vec::new(),
                 };
                 self.viewed(&written, &table.name, &mut scope, !columns.is_empty());
                 rename_columns(&mut scope, &qual, columns)?;
@@ -2635,6 +2816,7 @@ impl<'a> Binder<'a> {
                 kind,
                 on,
                 using,
+                natural,
             } => {
                 let items = |b: &Self| b.locks.as_ref().map_or(0, |l| l.items);
                 let none = items(self);
@@ -2657,6 +2839,22 @@ impl<'a> Binder<'a> {
                             .map_or("FOR UPDATE", |c| c.strength.sql())
                     )));
                 }
+                // (In the left side's order; one there twice on a side is
+                // ambiguous, as in `USING`.)
+                let common: Vec<String>;
+                let using = if *natural {
+                    let mut names: Vec<String> = Vec::new();
+                    for c in l.scope.cols.iter().filter(|c| !c.hidden) {
+                        let there = |r: &ScopeCol| !r.hidden && r.name == c.name;
+                        if r.scope.cols.iter().any(there) && !names.contains(&c.name) {
+                            names.push(c.name.clone());
+                        }
+                    }
+                    common = names;
+                    &common
+                } else {
+                    using
+                };
                 if matches!(kind, JoinKind::AsOf | JoinKind::AsOfLeft) {
                     if lateral {
                         return Err(Error::feature("an ASOF JOIN cannot be LATERAL"));
@@ -2686,6 +2884,11 @@ impl<'a> Binder<'a> {
                 };
                 let mut combined = l.scope.clone();
                 combined.cols.extend(r.scope.cols.clone());
+                combined.star.clear();
+                let ordered =
+                    !using.is_empty() || !l.scope.star.is_empty() || !r.scope.star.is_empty();
+                let (of_l, of_r) = (l.scope.starred(), r.scope.starred());
+                let mut lead = Vec::new();
                 // The sides an outer join pads with NULLs.
                 let padded = match jt {
                     JoinType::Left => lw..lw + rw,
@@ -2715,6 +2918,7 @@ impl<'a> Binder<'a> {
                         // side stays addressable by its table but leaves
                         // `*` and unqualified names.
                         combined.cols[lw + ri].hidden = true;
+                        lead.push(li);
                         if jt == JoinType::Full {
                             // Both sides may be NULL-padded: the merged
                             // column is the first non-NULL of the two.
@@ -2769,7 +2973,7 @@ impl<'a> Binder<'a> {
                             input: Box::new(b.plan),
                             exprs,
                         },
-                        scope: Scope { cols },
+                        scope: Scope::of(cols),
                     };
                 }
                 if swapped {
@@ -2786,8 +2990,33 @@ impl<'a> Binder<'a> {
                             input: Box::new(b.plan),
                             exprs,
                         },
-                        scope: Scope { cols },
+                        scope: Scope::of(cols),
                     };
+                }
+                if ordered {
+                    // The merged ones, the left side's rest, the right's.
+                    let n = merged.len();
+                    let at_l = |c: usize| if swapped { rw + c } else { n + c };
+                    let at_r = |c: usize| if swapped { c } else { n + lw + c };
+                    let of_l = of_l.into_iter().map(at_l);
+                    let of_r = of_r.into_iter().map(at_r);
+                    let rest: Vec<usize> = match swapped {
+                        true => of_r.chain(of_l).collect(),
+                        false => of_l.chain(of_r).collect(),
+                    };
+                    let mut star: Vec<usize> = match n {
+                        0 => lead.into_iter().map(at_l).collect(),
+                        n => (0..n).collect(),
+                    };
+                    let led = star.len();
+                    star.extend(rest);
+                    let mut i = 0;
+                    let first: Vec<usize> = star[..led].to_vec();
+                    star.retain(|c| {
+                        i += 1;
+                        i <= led || !first.contains(c)
+                    });
+                    b.scope.star = star;
                 }
                 Ok(b)
             }
@@ -3004,6 +3233,17 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::new();
         let mut cols = Vec::new();
         for item in &s.items {
+            // `database.schema.t.*`, which reads as a column's fields.
+            let whole = match item {
+                SelectItem::Fields(ast::Expr::Column {
+                    table: Some(t),
+                    name,
+                }) => Some(format!("{t}{}{name}", crate::schemas::SEPARATOR))
+                    .filter(|t| scope.has_table(t))
+                    .map(SelectItem::QualifiedWildcard),
+                _ => None,
+            };
+            let item = whole.as_ref().unwrap_or(item);
             match item {
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                     let only = match item {
@@ -3022,8 +3262,19 @@ impl<'a> Binder<'a> {
                             "SELECT * with no tables specified is not valid",
                         ));
                     }
-                    for (i, c) in scope.cols.iter().enumerate() {
-                        if c.hidden || only.is_some_and(|t| !c.of_table(t)) {
+                    let order = match only {
+                        Some(_) => (0..scope.cols.len()).collect(),
+                        None => scope.starred(),
+                    };
+                    for i in order {
+                        let c = &scope.cols[i];
+                        // (A table's own column merged by `USING` is
+                        // among its `t.*`.)
+                        let there = match only {
+                            Some(t) => c.of_table(t) && !c.unseen(),
+                            None => !c.hidden,
+                        };
+                        if !there {
                             continue;
                         }
                         self.read_column(c)?;
@@ -3163,7 +3414,7 @@ impl<'a> Binder<'a> {
                 }
                 (e, u) => (e, u.as_deref()),
             };
-            let output = self.output_position(key, &Scope { cols: cols.clone() })?;
+            let output = self.output_position(key, &Scope::of(cols.clone()))?;
             if let (Some(i), None) = (output, using) {
                 self.require_order(cols[i].ty, "ORDER BY")?;
                 keys.push(SortKey {
@@ -3431,7 +3682,7 @@ impl<'a> Binder<'a> {
         let mut bound = self.limit(
             Bound {
                 plan,
-                scope: Scope { cols: cols.clone() },
+                scope: Scope::of(cols.clone()),
             },
             limit,
             offset,
@@ -3448,7 +3699,7 @@ impl<'a> Binder<'a> {
                 exprs: (0..visible).map(Expr::Column).collect(),
             };
         }
-        bound.scope = Scope { cols };
+        bound.scope = Scope::of(cols);
         Ok(bound)
     }
 
@@ -3647,7 +3898,7 @@ impl<'a> Binder<'a> {
                 )
             })
             .collect();
-        let mut scope = Scope { cols };
+        let mut scope = Scope::of(cols);
         rename_columns(&mut scope, &alias, &call.columns)?;
         Ok(Bound {
             plan: Plan::Graph {
@@ -4671,7 +4922,7 @@ impl<'a> Binder<'a> {
     /// A name of a statement of PL/pgSQL: its variable's value, or the
     /// column of that name.
     fn variable(
-        &self,
+        &mut self,
         column: &ast::Expr,
         place: &crate::parser::Place,
         conflict: crate::plpgsql::Conflict,
@@ -4741,7 +4992,12 @@ impl<'a> Binder<'a> {
         Ok(Some((row, Some(DataType::Record))))
     }
 
-    fn column(&self, table: Option<&str>, name: &str, scope: &Scope) -> Result<Typed> {
+    /// Whether `t` is a table or alias of `scope` or one around it.
+    fn any_scope(&self, scope: &Scope, t: &str) -> bool {
+        scope.has_table(t) || self.outer.iter().any(|s| s.has_table(t))
+    }
+
+    fn column(&mut self, table: Option<&str>, name: &str, scope: &Scope) -> Result<Typed> {
         if let Some(i) = scope.find(table, name)? {
             self.read_column(&scope.cols[i])?;
             return Ok((Expr::Column(i), scope.cols[i].ty));
@@ -4767,6 +5023,23 @@ impl<'a> Binder<'a> {
             && let Some(row) = self.whole_row(name, scope)?
         {
             return Ok(row);
+        }
+        // `schema.t.column.field`, which the parser cannot tell from
+        // `database.schema.t.column`.
+        if let Some(((s, t), c)) = table
+            .and_then(|t| t.rsplit_once(crate::schemas::SEPARATOR))
+            .and_then(|(t, c)| Some((t.split_once(crate::schemas::SEPARATOR)?, c)))
+            && !self.any_scope(scope, table.unwrap_or_default())
+        {
+            let base = ast::Expr::Column {
+                table: Some(format!("{s}{}{t}", crate::schemas::SEPARATOR)),
+                name: c.to_string(),
+            };
+            let field = ast::Expr::Field {
+                expr: Box::new(base),
+                field: name.to_string(),
+            };
+            return self.expr(&field, scope);
         }
         // The names that are there, for the hint.
         let visible = |of: Option<&str>| -> Vec<&str> {
@@ -5765,6 +6038,7 @@ impl<'a> Binder<'a> {
                 denied: None,
                 not_null: false,
             }],
+            star: Vec::new(),
         };
         let ast = crate::parser::parse_expr(text)?;
         let (x, t) = Binder::new(self.txn, self.registry).expr(&ast, &scope)?;
@@ -6670,4 +6944,25 @@ fn parse_query(sql: &str) -> Result<ast::Query> {
         ast::Statement::Query(q) => Ok(q),
         _ => Err(Error::internal("a query written by the binder")),
     }
+}
+
+/// Each column of `scope`, of tables read through `txn` in another
+/// catalog than the statement's, checked there now: told when it is read,
+/// as its origin says nothing here.
+fn closed(
+    checker: Option<&crate::privileges::Checker>,
+    txn: &dyn KvTxn,
+    scope: &mut Scope,
+) -> Result<()> {
+    for c in &mut scope.cols {
+        if let (Some(checker), Some((t, col))) = (checker, &c.origin) {
+            let kind = crate::privileges::Kind::Table;
+            match checker.require(txn, kind, t, crate::privileges::SELECT, Some(col)) {
+                Err(e) if e.code == "42501" => c.denied = Some(Box::new(e)),
+                r => r?,
+            }
+        }
+        c.origin = None;
+    }
+    Ok(())
 }

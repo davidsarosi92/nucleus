@@ -1090,6 +1090,7 @@ fn reads_context(plan: &Plan) -> bool {
             | Plan::WorkTable { .. }
             | Plan::View { .. }
             | Plan::Past { .. }
+            | Plan::Beside { .. }
             | Plan::Foreign { .. }
             | Plan::Lock { .. }
     );

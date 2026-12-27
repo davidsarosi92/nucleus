@@ -47,6 +47,7 @@ pub fn table_scope_as(table: &Table, alias: Option<&str>) -> Scope {
                 not_null: !c.nullable,
             })
             .collect(),
+        star: Vec::new(),
     }
 }
 

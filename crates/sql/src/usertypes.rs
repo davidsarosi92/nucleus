@@ -354,6 +354,7 @@ pub(crate) fn condition(txn: &dyn KvTxn, reg: &Registry, ty: DataType, text: &st
             denied: None,
             not_null: false,
         }],
+        star: Vec::new(),
     };
     let e = Binder::new(txn, reg).condition(&crate::parser::parse_expr(text)?, &scope)?;
     if e.has_subquery() {

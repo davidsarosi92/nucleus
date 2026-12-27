@@ -635,7 +635,7 @@ fn drop_database(
             crate::sessions::end_all(&kv);
         }
         let started = home.elapsed();
-        while crate::sessions::count(&kv) > 0 {
+        while crate::sessions::count(&kv) + crate::sessions::readers(&kv) > 0 {
             if !force || home.elapsed().saturating_sub(started) > ENDING {
                 set(State::Ready)?;
                 return Err(in_use(name).with_hint(if force {
@@ -860,6 +860,26 @@ pub fn visible(txn: &dyn KvTxn) -> Result<Vec<(String, Option<Database>)>> {
         }
     }
     Ok(out)
+}
+
+/// Whether `name` is another database of the server, which the current role
+/// may enter.
+pub(crate) fn entered(txn: &dyn KvTxn, name: &str) -> bool {
+    let Some(kv) = crate::datetime::current_kv() else {
+        return false;
+    };
+    let there = match home_of(kv.instance()) {
+        Some(_) if name == crate::privileges::DATABASE => Ok(true),
+        Some(home) => named(&home, name).map(|d| d.is_some()),
+        None => named(&kv, name).map(|d| d.is_some()),
+    };
+    there.is_ok_and(|t| t) && crate::beside::may_enter(txn, name).is_ok_and(|e| e)
+}
+
+/// Whether `home` is the main database of a server that can have others:
+/// not a cluster's, nor a program's own.
+pub(crate) fn serves(home: &Arc<dyn Kv>) -> bool {
+    servers().contains_key(&home.database_instance())
 }
 
 /// Whether `home`'s server has a database beside its main one.

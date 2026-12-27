@@ -123,6 +123,7 @@ fn tables_of(plan: &Plan) -> String {
             Plan::Cte { name, .. } | Plan::WorkTable { name, .. } => out.push(name.clone()),
             Plan::View { view } => out.push(format!("{}.{}", view.schema(), view.name())),
             Plan::Foreign { source, .. } => out.push(source.name.clone()),
+            Plan::Beside { there, .. } => out.push(format!("database {}", there.name)),
             p => p.children().into_iter().for_each(|c| walk(c, out)),
         }
     }
@@ -162,7 +163,9 @@ fn nullable(plan: &Plan, col: usize) -> bool {
         | Plan::Sort { input, .. }
         | Plan::Limit { input, .. }
         | Plan::Distinct { input } => nullable(input, col),
-        Plan::Cte { plan, .. } | Plan::Past { plan, .. } => nullable(plan, col),
+        Plan::Cte { plan, .. } | Plan::Past { plan, .. } | Plan::Beside { plan, .. } => {
+            nullable(plan, col)
+        }
         Plan::Window { input, .. } if col < input.width() => nullable(input, col),
         Plan::Project { input, exprs } => match &exprs[col] {
             Expr::Column(i) => nullable(input, *i),

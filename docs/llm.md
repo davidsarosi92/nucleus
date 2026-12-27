@@ -440,7 +440,12 @@ the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
 to who needs it, give it `SET search_path = …` and an owner with few rights.
 **WARNING:** a function or procedure cannot write a foreign table (`0A000`).
 `REACH database` on one keeps it from reading other systems too (`2F004`).
-**Another database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
+**Another database of the same server** is read by its whole name,
+`FROM shop.public.t AS s JOIN t USING (id)`: only in `FROM`, all three
+parts, never written; needs `CONNECT` there; its snapshot is its own.
+With a `t` in both give aliases: `t.x` is ambiguous (`42P09`); `shop.t` is
+a schema's table, not a database's.
+**Another server's database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
 nucleus | postgres OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
 r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
 FROM SERVER s INTO local`.  The link is encrypted and the certificate

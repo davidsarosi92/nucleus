@@ -516,7 +516,10 @@ fn right_side(s: &SubPlan, lw: usize) -> Option<(Plan, Expr)> {
                     }
                     (Source::Table(table), parts)
                 }
-                rows @ (Plan::Cte { .. } | Plan::Past { .. } | Plan::Limit { .. })
+                rows @ (Plan::Cte { .. }
+                | Plan::Past { .. }
+                | Plan::Beside { .. }
+                | Plan::Limit { .. })
                     if rows.outer_depth() == 0 =>
                 {
                     (Source::Rows(rows), parts)

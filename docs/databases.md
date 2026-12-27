@@ -81,6 +81,111 @@ If nobody can log in as an administrator any more: stop the server, and on
 its machine `nucleus admin password <dir> <name>`, or `nucleus admin add
 <dir> <name>` for another one.
 
+## Reading one database from another
+
+> **New in 0.5.0.** `database.schema.table` in `FROM`: a table or view of
+> another database of the same server.
+
+```sql
+-- in the database nucleus
+SELECT o.id, c.name
+FROM shop.public.orders AS o
+JOIN crm.public.customers AS c ON c.id = o.customer;
+```
+
+All three parts are written: the schema too, `public` as well.  In psql
+or a driver nothing is set up; no server is defined, no password kept.
+Nothing goes over a network: both are this server's.
+
+### Two tables of one name
+
+The same as with two schemas, a part longer.
+
+| Written | What it means |
+|---|---|
+| `shop.public.t`, `store.public.t` | two tables |
+| `shop.public.t.x` | the column of that one |
+| `FROM shop.public.t AS a` … `a.x` | the shortest way.  The alias stands alone: `shop.public.t.x` no longer does |
+| `t.x`, `public.t.x` where both have a `t` | refused (`42P09`), naming both: it is **never guessed** |
+| `x` where both have an `x` | refused (`42702`) |
+| `shop.app.t` beside `shop.public.t`: `app.t.x` | enough: as much of the name as tells them apart |
+| the same table twice without an alias; one alias twice | refused (`42712`) |
+| `shop.t` | table `t` of the **schema** `shop`, never of the database.  Where there is no such schema the error says how to write the database's |
+| `nucleus.public.t` in `nucleus` itself | its own `t`, by its whole name: `nucleus.public.t JOIN shop.public.t` |
+| `"My Shop".public."T"` | each part quoted on its own |
+| an attached server called as a database is | not confused: a server's tables have two parts (`server.table`), a database's three |
+
+`SELECT *` over both gives both `x` columns.  To make a table or a
+subquery of it, name them: `SELECT a.x AS shop_x, b.x AS store_x`
+(`CREATE TABLE … AS` with two of one name is `42701`).  `USING (id)` and
+`NATURAL JOIN` go by the names, as ever.
+
+`search_path` is this database's and is not looked along there.
+
+### Who may read what
+
+The database read decides, not the one read from:
+
+- `CONNECT` on it, else it "does not exist" (`3D000`), as at a login;
+- its grants, on tables and on columns, its row-level security, its
+  views' owners.  A right in this database opens nothing there;
+- its audit log has the statement, with `-- from database …` after it, if
+  its settings ask for what was read; so has this one's, with `-- read:
+  database shop`.
+
+A session held to certain tables (a token's) reads no other database.
+Rows of an encrypted database are not read into one in the clear
+(`55000`), whose temporary files would hold them.
+
+### ⚠ Two databases are two snapshots
+
+No transaction spans two databases.  Each is read at one snapshot of its
+own, the same for the whole statement, and for the whole block after
+`BEGIN`; but **the two are not of the same moment**.  Money moved from
+`shop` to `store` by two commits may be seen in both, or in neither.
+What must always agree belongs in one database, in two schemas.
+
+### Only read
+
+- **Nothing is written there**: `INSERT`, `UPDATE`, `DELETE`, `CREATE` and
+  the like take no database's name (`0A000`); connect to it.  A function
+  that a view there calls does not write either (`25006`).  What is read
+  may be written here: `INSERT INTO t SELECT … FROM shop.public.t`.
+- **A view does not read another database**, nor does a row policy: it
+  would lend its owner's rights there, and break when the other is
+  renamed.  A **materialized view** does: it keeps the rows, and reads
+  them again at `REFRESH`, as who says it.
+- **A function or procedure** may, as far as its `REACH` lets it
+  (`server`, or `remote`, the default; the setting `routine_reach` bounds
+  them all).  One `SECURITY DEFINER` reads as its owner, **there too**.
+- A live query, `FOR UPDATE`, `AS OF`, a routine or a trigger that goes on
+  from there to a third database: `0A000`.  So is it all from a branch of
+  the main database, and on a cluster, which has one database.
+- `DROP DATABASE` waits for no reader: `55006` while a statement or a block
+  of another database reads it; `WITH (FORCE)` ends those sessions too.
+
+### What comes over
+
+Rows, as any table's.  Types that a database defines itself — an enum, a
+composite type — are its own even where this one has one of the same
+name: their values come as **text**.  Compare them as text (`a.mood =
+b.mood::text`) or convert them (`a.mood::mood`, `22P02` for a label this
+one has not).  An enum's order is not the text's.
+
+Conditions on its columns are asked there, by its indexes; then its rows
+are collected here, and joined.  So a join of two databases is best led by
+a condition on each.  A condition that calls a function of yours is
+checked here.  `EXPLAIN` shows which is where:
+
+```
+Hash Join …
+  Database shop
+    Index Scan using orders_day on orders …
+  Database crm
+    Seq Scan on customers …
+Reach: server
+```
+
 ## Changing and removing
 
 ```sql

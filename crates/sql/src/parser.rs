@@ -96,6 +96,14 @@ pub fn mentions(sql: &str) -> Result<Vec<Mention>> {
         .collect())
 }
 
+/// `0A000`: what is written with its database where only this one's goes.
+fn elsewhere(what: &str) -> Error {
+    Error::feature(what).with_hint(
+        "Of another database (database.schema.table) a query reads tables and views, in FROM; \
+         to do more there, connect to it. In this one, leave the database out.",
+    )
+}
+
 /// Whether columns of `r` may be named `t.column`.
 fn names_table(r: &TableRef, t: &str) -> bool {
     match r {
@@ -103,7 +111,7 @@ fn names_table(r: &TableRef, t: &str) -> bool {
             crate::schemas::plain(alias.as_ref().unwrap_or(name)) == t
         }
         TableRef::Subquery { alias, .. } => alias == t,
-        TableRef::Lateral(r) => names_table(r, t),
+        TableRef::Lateral(r) | TableRef::Beside { table: r, .. } => names_table(r, t),
         TableRef::Join { left, right, .. } => names_table(left, t) || names_table(right, t),
         // (Their aliases are not looked for: the name is theirs.)
         TableRef::GraphTable(_) | TableRef::GraphCall(_) => true,
@@ -1648,6 +1656,9 @@ impl<'a> Parser<'a> {
             return Ok(first);
         }
         let name = self.ident()?;
+        if self.peek_op(".") && matches!(self.peek_at(1), Some(Token::Word(_) | Token::Quoted(_))) {
+            return Err(elsewhere("a table named with its database here"));
+        }
         match first.as_str() {
             "pg_catalog" | "information_schema" | "nc_catalog" => {
                 Err(Error::insufficient_privilege(format!(
@@ -7321,6 +7332,9 @@ impl<'a> Parser<'a> {
         if self.peek_kw("asof") && (self.peek_kw_at(1, "join") || self.peek_kw_at(1, "left")) {
             return Ok(None);
         }
+        if self.peek_natural() {
+            return Ok(None);
+        }
         match self.peek() {
             Some(Token::Word(w)) if !RESERVED.contains(&w.as_str()) => Ok(Some(self.ident()?)),
             Some(Token::Quoted(_)) => Ok(Some(self.ident()?)),
@@ -7331,6 +7345,10 @@ impl<'a> Parser<'a> {
     fn table_ref(&mut self) -> Result<TableRef> {
         let mut left = self.table_primary()?;
         loop {
+            let natural = self.peek_natural();
+            if natural {
+                self.pos += 1;
+            }
             let kind = if self.eat_kw("join") || self.eat_kws(&["inner", "join"]) {
                 JoinKind::Inner
             } else if self.eat_kws(&["left", "join"]) || self.eat_kws(&["left", "outer", "join"]) {
@@ -7338,7 +7356,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kws(&["right", "join"]) || self.eat_kws(&["right", "outer", "join"])
             {
                 JoinKind::Right
-            } else if self.eat_kws(&["cross", "join"]) {
+            } else if !natural && self.eat_kws(&["cross", "join"]) {
                 let right = self.table_primary()?;
                 self.link(1)?;
                 left = TableRef::Join {
@@ -7347,6 +7365,7 @@ impl<'a> Parser<'a> {
                     kind: JoinKind::Inner,
                     on: None,
                     using: vec![],
+                    natural: false,
                 };
                 continue;
             } else if self.eat_kws(&["full", "join"]) || self.eat_kws(&["full", "outer", "join"]) {
@@ -7361,7 +7380,9 @@ impl<'a> Parser<'a> {
                 return Ok(left);
             };
             let right = self.table_primary()?;
-            let (on, using) = if self.eat_kw("on") {
+            let (on, using) = if natural {
+                (None, vec![])
+            } else if self.eat_kw("on") {
                 (Some(self.expr()?), vec![])
             } else if self.eat_kw("using") {
                 (None, self.ident_list()?)
@@ -7375,8 +7396,19 @@ impl<'a> Parser<'a> {
                 kind,
                 on,
                 using,
+                natural,
             };
         }
+    }
+
+    /// Whether `NATURAL [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN` is next.
+    fn peek_natural(&self) -> bool {
+        self.peek_kw("natural")
+            && (self.peek_kw_at(1, "join")
+                || ["inner", "left", "right", "full"]
+                    .iter()
+                    .any(|k| self.peek_kw_at(1, k))
+                    && (self.peek_kw_at(2, "join") || self.peek_kw_at(2, "outer")))
     }
 
     fn table_primary(&mut self) -> Result<TableRef> {
@@ -7432,11 +7464,20 @@ impl<'a> Parser<'a> {
             });
         }
         let mut schema = None;
+        let mut database = None;
         let at = self.pos;
         let mut name = self.ident()?;
         if self.eat_op(".") {
             schema = Some(name);
             name = self.ident()?;
+        }
+        // A table of another database of the server.
+        if self.eat_op(".") {
+            database = schema.replace(name);
+            name = self.ident()?;
+            if self.peek_op("(") {
+                return Err(elsewhere("a function of another database"));
+            }
         }
         if schema.is_none() && name == "graph_table" && self.eat_op("(") {
             return self.graph_table();
@@ -7531,7 +7572,10 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        if !is_with && let Some(r) = &mut self.read {
+        if !is_with
+            && database.is_none()
+            && let Some(r) = &mut self.read
+        {
             let name = crate::schemas::with_schema(schema.as_deref(), &name);
             r.relations.push((at, past, name, alias.is_some()));
         }
@@ -7555,13 +7599,20 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(TableRef::Table {
+        let table = TableRef::Table {
             schema,
             name,
             alias,
             columns,
             sample,
             as_of,
+        };
+        Ok(match database {
+            Some(database) => TableRef::Beside {
+                database,
+                table: Box::new(table),
+            },
+            None => table,
         })
     }
 
@@ -8767,6 +8818,19 @@ impl<'a> Parser<'a> {
             if self.eat_op(".") {
                 self.read_qualified(self.pos - 4);
                 let column = self.ident()?;
+                // database.schema.table.column (or, as the binder finds,
+                // a field of schema.table.column).
+                if !self.stored
+                    && self.peek_op(".")
+                    && matches!(self.peek_at(1), Some(Token::Word(_) | Token::Quoted(_)))
+                {
+                    self.pos += 1;
+                    let table = format!("{first}{0}{name}{0}{column}", crate::schemas::SEPARATOR);
+                    return Ok(Expr::Column {
+                        table: Some(table),
+                        name: self.ident()?,
+                    });
+                }
                 let names = [first.as_str(), &name, &column];
                 let x = Expr::Column {
                     table: Some(self.table_of(&first, name.clone())),
@@ -10006,6 +10070,7 @@ fn jt_level(
         kind: JoinKind::Left,
         on: Some(boolean(true)),
         using: vec![],
+        natural: false,
     };
     (from, items)
 }

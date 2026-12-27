@@ -209,6 +209,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   in (`new_database_access`).  Not on a cluster or with replicas yet.  A
   release before 0.5.0 refuses a server that has had a second database.
   `docs/databases.md`.
+- `database.schema.table` in `FROM` reads another database of the server
+  (§M30 A8, A11), joined with this one's like any table, also where both
+  have one of the same name; by the role's rights there, never written,
+  at a snapshot of its own.  `docs/databases.md` has every case.
+- `NATURAL [INNER | LEFT | RIGHT | FULL] JOIN`.
+- **Changed:** `SELECT *` over `JOIN … USING (k)` begins with the merged
+  columns, as PostgreSQL's; they were where the left table has them.
+  `b.*` of a joined table includes its merged column (it was left out).
+- One name or alias twice in a `FROM` is refused (`42712`) with schemas
+  too; `t.x` where two tables called `t` are read names both in its hint.
 - **Changed:** once a server has several databases, a PostgreSQL client
   that names one that is not there is refused (`3D000`); the user's name
   and `postgres`, clients' defaults, still mean the main one, as every

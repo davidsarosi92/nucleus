@@ -343,6 +343,14 @@ pub fn current<R>(f: impl FnOnce(&Channels) -> R) -> Option<R> {
     LENT.with(|l| l.borrow().as_ref().map(f))
 }
 
+/// Runs `f` with no session to send notifications in.
+pub(crate) fn unsent<R>(f: impl FnOnce() -> R) -> R {
+    let before = LENT.with(RefCell::take);
+    let r = f();
+    LENT.with(|l| l.replace(before));
+    r
+}
+
 impl Channels {
     /// How many savepoints there are.
     pub fn depth(&self) -> usize {

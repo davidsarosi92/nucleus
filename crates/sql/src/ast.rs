@@ -2036,6 +2036,14 @@ pub enum TableRef {
         /// AS OF expr`): the table as it was then (PLAN.md §M14.14).
         as_of: Option<Box<AsOf>>,
     },
+    /// `database.schema.t`: a table of another database of this server, or
+    /// of this one by its whole name (PLAN.md §M30 A8).
+    Beside {
+        /// The database.
+        database: String,
+        /// The rest: a [`TableRef::Table`] with its schema.
+        table: Box<TableRef>,
+    },
     /// `(query) AS alias [(columns)]`.
     Subquery {
         /// The query.
@@ -2083,6 +2091,8 @@ pub enum TableRef {
         on: Option<Expr>,
         /// `USING (columns)`: equal columns, resolved by the binder.
         using: Vec<String>,
+        /// `NATURAL`: `USING` every column name both sides have.
+        natural: bool,
     },
 }
 

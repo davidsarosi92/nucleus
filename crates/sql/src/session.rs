@@ -1266,19 +1266,55 @@ impl Session {
     /// Appends `record` to the audit log in a transaction of its own (a
     /// refusal, a read, a login), retried on conflicts.
     fn audit_apart(&self, record: crate::audit::Record) -> Result<()> {
+        Self::audit_in(&self.kv, record)
+    }
+
+    /// Records the statement in the audit logs of the databases it read
+    /// beside its own ([`crate::beside`]), where their settings ask for it.
+    fn audit_beside(&self, stmt: &Statement, r: &Result<Output>) -> Result<()> {
+        let all = crate::audit::end_beside();
+        if all.is_empty() {
+            return Ok(());
+        }
+        let from = crate::databases::here(&*self.kv.begin(TxnOptions::read_only())?)?;
+        for b in all {
+            let now = crate::datetime::from_system(b.kv.wall_clock());
+            let record = crate::datetime::with_now(now, &b.kv, || -> Result<_> {
+                let txn = b.kv.begin(TxnOptions::read_only())?;
+                let wanted = crate::catalog_cache::with(Default::default(), || {
+                    crate::audit::wanted(&*txn, &b.who, &b.tables)
+                });
+                if !wanted.0? {
+                    return Ok(None);
+                }
+                let mut record = Self::statement_record(&b.who, stmt, self.text.as_deref(), r);
+                record
+                    .detail
+                    .push_str(&format!("\n-- from database {from}"));
+                Ok(Some(record))
+            })?;
+            if let Some(record) = record {
+                Self::audit_in(&b.kv, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `record` to the audit log of `kv`'s database.
+    fn audit_in(kv: &Arc<dyn Kv>, record: crate::audit::Record) -> Result<()> {
         // A replica's own records cannot join the chain its primary
         // writes: they go to the server's log (PLAN.md §M17.5).
-        if self.kv.is_replica() {
+        if kv.is_replica() {
             crate::audit::to_log(&record);
             return Ok(());
         }
         let mut attempt = 0;
         loop {
             // In turn with this process's other appends to the chain.
-            let _turn = crate::audit::turn(self.kv.instance());
+            let _turn = crate::audit::turn(kv.instance());
             // Not waiting for synchronous replicas: a replica's own login
             // writes one (PLAN.md §M17.5 R3).
-            let mut txn = self.kv.begin_local()?;
+            let mut txn = kv.begin_local()?;
             let r = crate::audit::append(txn.as_mut(), record.clone()).and_then(|()| {
                 txn.commit()?;
                 Ok(())
@@ -1286,13 +1322,13 @@ impl Session {
             match r {
                 // It stopped taking writes meanwhile (its lease ran out,
                 // it stepped down): as a replica's.
-                Err(e) if e.code == "25006" && self.kv.is_replica() => {
+                Err(e) if e.code == "25006" && kv.is_replica() => {
                     crate::audit::to_log(&record);
                     return Ok(());
                 }
                 Err(e) if e.code == "40001" && attempt < 20 => {
                     attempt += 1;
-                    self.kv.back_off(attempt);
+                    kv.back_off(attempt);
                 }
                 r => return r,
             }
@@ -1417,8 +1453,9 @@ impl Session {
                     let (resolved, planned) = resolved.unzip();
                     s.planned_text = planned;
                     let stmt = resolved.as_ref().unwrap_or(stmt);
-                    s.run_statement(stmt, params, sink)
-                        .and_then(|out| deliver(stmt, out, sink))
+                    let r = s.run_statement(stmt, params, sink);
+                    s.audit_beside(stmt, &r)?;
+                    r.and_then(|out| deliver(stmt, out, sink))
                         .map_err(crate::hint::complete)
                 })
             })

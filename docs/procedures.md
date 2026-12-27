@@ -490,6 +490,10 @@ RESET ROLE;
 `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` takes
 it from those made later as well.
 
+The same holds for another database of this server that the function reads
+(`database.schema.table`, `docs/databases.md`): it is read with the
+owner's rights there.
+
 ## Other systems: read, never written
 
 > **WARNING — a function, procedure or trigger may read a foreign table
@@ -498,8 +502,9 @@ it from those made later as well.
 > transaction tried again would send it twice.  Write into a table or a
 > queue here, and let a program carry it over.
 
-`REACH database` on a function keeps it from reading other systems too
-(`2F004`), and the database's setting `routine_reach` limits all of them.
+`REACH database` on a function keeps it to its own database (`2F004` for
+anything else), `REACH server` lets it read the server's other databases
+but no other system, and the database's setting `routine_reach` limits all of them.
 The nodes of a cluster are one database: all of this works there, wherever
 the rows are.
 

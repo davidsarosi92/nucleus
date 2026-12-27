@@ -147,6 +147,10 @@ pub struct Settings {
     /// existing database is as it was made, or as `nucleus keys <dir>
     /// encrypt` made it.
     pub encrypt_data: Option<bool>,
+    /// Whether the owner gave the root explicitly, where `root` alone does
+    /// not say: a server's other databases' is always held, by the main
+    /// one's keyring (PLAN.md §M30 A11).
+    pub given: Option<bool>,
 }
 
 impl Settings {
@@ -157,14 +161,19 @@ impl Settings {
             old_files: OldFiles::Remove,
             encrypt_backups: None,
             encrypt_data: None,
+            given: None,
         }
+    }
+
+    /// Whether the owner gave the root: not the database-managed one.
+    pub fn given(&self) -> bool {
+        self.given.unwrap_or(!matches!(self.root, Root::Managed(_)))
     }
 
     /// Whether a new database is created encrypted: the owner's setting,
     /// by default yes when the root was given explicitly.
     pub fn encrypt_new_data(&self) -> bool {
-        self.encrypt_data
-            .unwrap_or(!matches!(self.root, Root::Managed(_)))
+        self.encrypt_data.unwrap_or(self.given())
     }
 }
 
@@ -1073,9 +1082,9 @@ impl Custody for Keyring {
     /// explicitly, or once backups were encrypted with the hierarchy's key
     /// (a chain is not dropped back to plaintext).
     fn encrypt_backups(&self) -> bool {
-        self.settings.encrypt_backups.unwrap_or_else(|| {
-            !matches!(self.settings.root, Root::Managed(_)) || self.has("backup").unwrap_or(false)
-        })
+        self.settings
+            .encrypt_backups
+            .unwrap_or_else(|| self.settings.given() || self.has("backup").unwrap_or(false))
     }
 
     fn list(&self) -> Result<Vec<KeyInfo>, String> {
@@ -1206,6 +1215,26 @@ mod tests {
     }
 
     #[test]
+    fn a_root_that_is_held_encrypts_as_the_owner_set() {
+        let held = Settings {
+            root: Root::Env("X".into()),
+            ..Settings::default_for("db")
+        };
+        assert!(held.given() && held.encrypt_new_data());
+        // Another database's of a server whose own root nobody gave.
+        let beside = Settings {
+            given: Some(Settings::default_for("db").given()),
+            ..held
+        };
+        assert!(!beside.given() && !beside.encrypt_new_data());
+        let asked = Settings {
+            encrypt_data: Some(true),
+            ..beside
+        };
+        assert!(asked.encrypt_new_data());
+    }
+
+    #[test]
     fn a_passphrase_root_and_a_rotation() {
         let d = dir("passphrase");
         let db = d.join("db");
@@ -1214,9 +1243,7 @@ mod tests {
         let env = |v: &str| (v == "PASSPHRASE").then(|| "correct horse battery staple".to_string());
         let s = Settings {
             root: Root::Passphrase(var.clone()),
-            old_files: OldFiles::Remove,
-            encrypt_backups: None,
-            encrypt_data: None,
+            ..Settings::default_for(db)
         };
         let k = Keyring::new(db, s.clone(), kv()).with_env(env);
         assert!(

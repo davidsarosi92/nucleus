@@ -357,10 +357,17 @@ fn plan(s: &mut Session, sql: &str) -> String {
         .join("\n")
 }
 
+/// What this thread sent before is forgotten; the other tests, which run
+/// at the same time, still look for theirs.
+fn forget() {
+    let me = std::thread::current().id();
+    seen().lock().unwrap().retain(|(t, ..)| *t != me);
+}
+
 /// The requests this thread sent while `f` ran.
 fn sent(f: impl FnOnce()) -> Vec<(Request, Option<String>)> {
     let me = std::thread::current().id();
-    seen().lock().unwrap().retain(|(t, ..)| *t != me);
+    forget();
     f();
     let mut all = seen().lock().unwrap();
     let mine = all
@@ -754,7 +761,7 @@ fn many_keys_go_as_a_bloom_filter_and_reads_are_timed() {
     s.execute("CREATE TABLE near (k int)").unwrap();
     s.execute("INSERT INTO near SELECT g * 4 FROM generate_series(1, 3000) g")
         .unwrap();
-    seen().lock().unwrap().clear();
+    forget();
     assert_eq!(
         rows(
             &mut s,
@@ -796,7 +803,7 @@ fn many_keys_go_as_a_bloom_filter_and_reads_are_timed() {
     // A few keys go as IN still.
     s.execute("CREATE TABLE few (k int)").unwrap();
     s.execute("INSERT INTO few VALUES (2), (3), (5)").unwrap();
-    seen().lock().unwrap().clear();
+    forget();
     assert_eq!(
         rows(
             &mut s,

@@ -679,6 +679,50 @@ thread_local! {
     /// A read being recorded (PLAN.md §M14.24 R5): the tables its checks
     /// looked at, and the commit its transaction read.
     static READ: RefCell<Option<(BTreeSet<String>, Option<String>)>> = const { RefCell::new(None) };
+    /// What the statement read of other databases of the server.
+    static BESIDE: RefCell<Vec<Beside>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What a statement read of another database: for its audit log.
+pub(crate) struct Beside {
+    pub(crate) kv: std::sync::Arc<dyn nucleus_kv::Kv>,
+    pub(crate) who: std::sync::Arc<crate::access::Who>,
+    /// The tables its checks looked at.
+    pub(crate) tables: BTreeSet<String>,
+}
+
+/// `f`, run in database `name`, whose store is `kv`, as `who`: the tables
+/// its checks look at are that database's, noted for its log
+/// ([`end_beside`]); the statement's own notes name the database.
+pub(crate) fn beside<T>(
+    name: &str,
+    kv: &std::sync::Arc<dyn nucleus_kv::Kv>,
+    who: &std::sync::Arc<crate::access::Who>,
+    f: impl FnOnce() -> T,
+) -> T {
+    read_from(&format!("database {name}"));
+    let outer = TOUCHED.with(|t| t.replace(Some(BTreeSet::new())));
+    let read = READ.with(|r| r.take());
+    let out = f();
+    let tables = TOUCHED.with(|t| t.replace(outer)).unwrap_or_default();
+    READ.with(|r| *r.borrow_mut() = read);
+    BESIDE.with(|b| {
+        let mut b = b.borrow_mut();
+        match b.iter_mut().find(|b| b.kv.instance() == kv.instance()) {
+            Some(b) => b.tables.extend(tables),
+            None => b.push(Beside {
+                kv: kv.clone(),
+                who: who.clone(),
+                tables,
+            }),
+        }
+    });
+    out
+}
+
+/// What the ended statement read of other databases.
+pub(crate) fn end_beside() -> Vec<Beside> {
+    BESIDE.with(|b| b.take())
 }
 
 /// Starts noting what the next statement reads, for a read record.

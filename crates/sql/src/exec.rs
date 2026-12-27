@@ -637,9 +637,13 @@ fn build_node<'a>(
                 ..nucleus_kv::TxnOptions::read_only()
             })?;
             let past = Ctx::new(&*txn, ctx.registry, ctx.params);
-            let rows = Rc::new(stash(build(plan, &past, outer)?)?);
+            let rows = crate::time_travel::past(|| {
+                crate::routines::apart(|| stash(build(plan, &past, outer)?))
+            });
+            let rows = Rc::new(rows?);
             rows.iter()
         }
+        Plan::Beside { there, plan, .. } => Rc::new(read_beside(there, plan, ctx)?).iter(),
         Plan::WorkTable { id, .. } => match ctx.work.borrow().get(id).cloned() {
             Some(rows) => rows.iter(),
             None => Box::new(std::iter::empty()),
@@ -1264,6 +1268,19 @@ pub(crate) fn series(vals: &[Value]) -> Result<Box<dyn Iterator<Item = Result<Ro
 }
 
 /// `rows` materialised: in memory, or past work_mem in scratch space.
+/// The rows of `plan`, of the database `there`.
+pub(crate) fn read_beside(
+    there: &crate::beside::There,
+    plan: &Plan,
+    ctx: &Ctx,
+) -> Result<crate::spill::Stored> {
+    there.read(|txn| {
+        let mut here = Ctx::new(txn, ctx.registry, ctx.params);
+        here.needed = ctx.needed.clone();
+        stash(build(plan, &here, None)?)
+    })
+}
+
 fn stash(rows: Rows) -> Result<crate::spill::Stored> {
     let mut s = crate::spill::Stash::new();
     for r in rows {

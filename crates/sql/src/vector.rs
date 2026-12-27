@@ -3151,6 +3151,8 @@ fn chain<'p>(
             let steps = filter.iter().map(|f| (Step::Filter(f), plan)).collect();
             Some((plan, steps))
         }
+        // Another database's rows, collected.
+        Plan::Beside { .. } => Some((plan, Vec::new())),
         Plan::Scan { access, filter, .. } => {
             // (A backward scan is read row by row: `exec::scan_where`.)
             if access.secondary().is_some() || access.is_backward() {
@@ -3235,6 +3237,29 @@ impl crate::storage::BatchSource for InTurn<'_> {
                 return Ok(None);
             }
         }
+    }
+}
+
+/// Another database's rows as batches: read there when the first is asked
+/// for.
+struct BesideBatches<'a> {
+    there: &'a crate::beside::There,
+    plan: &'a Plan,
+    ctx: &'a Ctx<'a>,
+    rows: Option<Box<dyn Iterator<Item = Result<Row>>>>,
+}
+
+impl crate::storage::BatchSource for BesideBatches<'_> {
+    fn next_batch(&mut self, max: usize) -> Result<Option<Batch>> {
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            none => {
+                let read = crate::exec::read_beside(self.there, self.plan, self.ctx)?;
+                none.insert(Rc::new(read).iter())
+            }
+        };
+        let some = rows.take(max).collect::<Result<Vec<Row>>>()?;
+        Ok(batch_of_rows(some))
     }
 }
 
@@ -3343,6 +3368,15 @@ impl<'a> Pipeline<'a> {
         }
         let cx = Cx { ctx, outer };
         let (source, dict, late) = match scan {
+            Plan::Beside { there, plan, .. } => {
+                let source: Box<dyn crate::storage::BatchSource + 'a> = Box::new(BesideBatches {
+                    there,
+                    plan,
+                    ctx,
+                    rows: None,
+                });
+                (Some(source), None, None)
+            }
             Plan::Foreign { source, .. } => {
                 let parts = match range {
                     Some(Morsel::Part(p)) => {
@@ -4780,8 +4814,9 @@ impl<'a> Morsels<'a> {
                 tables: snapshot(&ctx.join_tables.borrow()),
             }));
         }
+        // (Another database's rows are read by one thread.)
         let Plan::Scan { table, access, .. } = scan else {
-            unreachable!("a chain ends in a scan")
+            return Ok(None);
         };
         let Some((start, end, _)) = crate::exec::key_range(table, access, &env(&[], ctx, outer))?
         else {
@@ -6991,6 +7026,7 @@ fn probing(kind: JoinType) -> bool {
 fn shaped(plan: &Plan) -> bool {
     match plan {
         Plan::Scan { access, .. } => access.secondary().is_none(),
+        Plan::Beside { .. } => true,
         Plan::Filter { input, .. } | Plan::Secure { input, .. } | Plan::Project { input, .. } => {
             shaped(input)
         }

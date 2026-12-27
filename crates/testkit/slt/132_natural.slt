@@ -1,0 +1,189 @@
+# NATURAL joins, and a table's own `t.*` beside a merged column
+# (PLAN.md §M30 A8, names).
+
+statement ok
+CREATE TABLE a (id int, x text, only_a int)
+
+statement ok
+CREATE TABLE b (id int, x text, only_b int)
+
+statement ok
+INSERT INTO a VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30)
+
+statement ok
+INSERT INTO b VALUES (1, 'one', 100), (2, 'other', 200), (4, 'four', 400)
+
+query ITII
+SELECT * FROM a NATURAL JOIN b
+----
+1 one 10 100
+
+query ITII
+SELECT * FROM a NATURAL LEFT JOIN b ORDER BY id
+----
+1 one 10 100
+2 two 20 NULL
+3 three 30 NULL
+
+query ITII
+SELECT * FROM a NATURAL LEFT OUTER JOIN b ORDER BY id
+----
+1 one 10 100
+2 two 20 NULL
+3 three 30 NULL
+
+query ITII
+SELECT * FROM a NATURAL RIGHT JOIN b ORDER BY id
+----
+1 one 10 100
+2 other NULL 200
+4 four NULL 400
+
+query ITII
+SELECT * FROM a NATURAL FULL JOIN b ORDER BY id, x
+----
+1 one 10 100
+2 other NULL 200
+2 two 20 NULL
+3 three 30 NULL
+4 four NULL 400
+
+query ITII
+SELECT * FROM a NATURAL INNER JOIN b
+----
+1 one 10 100
+
+query I
+SELECT count(*) FROM a NATURAL JOIN (SELECT only_b FROM b) q
+----
+9
+
+statement error 42601
+SELECT * FROM a NATURAL JOIN b ON true
+
+statement error 42702
+SELECT * FROM (a CROSS JOIN b) NATURAL JOIN b AS c
+
+query ITI
+SELECT b.* FROM a JOIN b USING (id) ORDER BY 1
+----
+1 one 100
+2 other 200
+
+query ITIITI
+SELECT b.*, a.* FROM a JOIN b USING (id, x)
+----
+1 one 100 1 one 10
+
+query ITI
+SELECT b.* FROM a FULL JOIN b USING (id) ORDER BY b.id
+----
+1 one 100
+2 other 200
+4 four 400
+NULL NULL NULL
+
+query ITI
+SELECT a.* FROM a FULL JOIN b USING (id) ORDER BY a.id
+----
+1 one 10
+2 two 20
+3 three 30
+NULL NULL NULL
+
+query ITITI
+SELECT * FROM a FULL JOIN b USING (id) ORDER BY id
+----
+1 one 10 one 100
+2 two 20 other 200
+3 three 30 NULL NULL
+4 NULL NULL four 400
+
+query I
+SELECT f.* FROM generate_series(1, 2) f ORDER BY 1
+----
+1
+2
+
+statement ok
+CREATE VIEW v AS SELECT b.*, a.only_a FROM a NATURAL JOIN b
+
+query ITII
+SELECT * FROM v
+----
+1 one 100 10
+
+# The merged columns come first, whatever their place in their tables.
+statement ok
+CREATE TABLE l (id int, x text, k int)
+
+statement ok
+CREATE TABLE r (y int, k int, x text)
+
+statement ok
+CREATE TABLE z (z int, y int)
+
+statement ok
+INSERT INTO l VALUES (1, 'a', 5), (2, 'b', 6)
+
+statement ok
+INSERT INTO r VALUES (7, 5, 'a'), (8, 9, 'c')
+
+statement ok
+INSERT INTO z VALUES (9, 7)
+
+query IITIT
+SELECT * FROM l JOIN r USING (k)
+----
+5 1 a 7 a
+
+query IITIT
+SELECT * FROM l RIGHT JOIN r USING (k) ORDER BY k
+----
+5 1 a 7 a
+9 NULL NULL 8 c
+
+query IITIT
+SELECT * FROM l LEFT JOIN r USING (k) ORDER BY k
+----
+5 1 a 7 a
+6 2 b NULL NULL
+
+query IITIT
+SELECT * FROM l FULL JOIN r USING (k) ORDER BY k
+----
+5 1 a 7 a
+6 2 b NULL NULL
+9 NULL NULL 8 c
+
+query IITII
+SELECT * FROM l JOIN r USING (k, x) JOIN z USING (y)
+----
+7 5 a 1 9
+
+query IIIITT
+SELECT * FROM z JOIN (l JOIN r USING (k)) USING (y)
+----
+7 9 5 1 a a
+
+query IITITII
+SELECT * FROM l JOIN r USING (k), z
+----
+5 1 a 7 a 9 7
+
+query IITITII
+SELECT * FROM l JOIN r USING (k) JOIN z ON z.y = r.y
+----
+5 1 a 7 a 9 7
+
+query IITITII
+SELECT * FROM l FULL JOIN r USING (k) LEFT JOIN z ON z.y = r.y ORDER BY k
+----
+5 1 a 7 a 9 7
+6 2 b NULL NULL NULL NULL
+9 NULL NULL 8 c NULL NULL
+
+query IT
+SELECT q.k, q.x FROM (SELECT * FROM l JOIN (SELECT k FROM r) r USING (k)) q
+----
+5 a

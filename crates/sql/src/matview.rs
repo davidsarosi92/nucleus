@@ -213,6 +213,7 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
                 not_null: !c.nullable,
             })
             .collect(),
+        star: Vec::new(),
     };
     let (bound, _) = crate::binder::Binder::new(txn, reg).expr(&call, &scope)?;
     let crate::expr::Expr::Call(_, bargs) = &bound else {
