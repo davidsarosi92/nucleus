@@ -23711,7 +23711,11 @@ has the feature), DOCS, changelog.
   Tried with volumes that 0.3.0's and 0.4.9's images wrote.
   The chart ✅ 2026-12-27, on a real Kubernetes 1.37 (kind): one server,
   its pod lost, upgraded; three nodes with TLS made in the two steps, a pod
-  lost, upgraded node by node under writes, no row answered for lost.
+  lost, upgraded under writes, no row answered for lost.  Found by it: an
+  upgrade within `minReadySeconds` of the last restarts all nodes at once
+  (Kubernetes' `Parallel` sets; the README says to wait); a secret made on
+  one node is unreadable on the others unless they share `--secrets-key`
+  (`cluster.secretsKeySecret`; `docs/cluster.md`).
   The dashboard on grafana.com is the owner's to upload.
 
 ---

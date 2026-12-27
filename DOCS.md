@@ -14981,7 +14981,8 @@ clear).  **TLS** (the `tls` module, `modules/tls`, over rustls):
 clients that ask — `ncp` clients by starting a TLS handshake (§10),
 PostgreSQL clients by `SSLRequest` (`sslmode=require`, `verify-full`);
 clients that do not ask still connect in plain text until access rules
-can require it (§M14.25 T5).  TLS 1.2 and 1.3.  **Client certificates**
+can require it (§M14.25 T5).  The files are read at start: a renewed
+certificate is used from the next one.  TLS 1.2 and 1.3.  **Client certificates**
 (mutual TLS): `--tls-client-ca <pem>` asks clients for a certificate of
 that CA — not required, but one that is sent must verify, or the
 handshake fails; a verified certificate whose subject common name is the

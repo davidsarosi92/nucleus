@@ -6,6 +6,11 @@
 #   helm install nucleus <chart> -f cluster.yaml --set cluster.initialize=true --wait --wait-for-jobs
 #   helm upgrade nucleus <chart> -f cluster.yaml
 #
+# with a key for the database's secrets, the same on each node:
+#
+#   openssl rand -hex 32 | tr -d '\n' |
+#     kubectl create secret generic nucleus-secrets-key --from-file=secrets-key=/dev/stdin
+#
 # The certificate names the pods and the Service, for a release `nucleus`
 # in the namespace `db`:
 #   *.nucleus-headless.db.svc.cluster.local
@@ -14,6 +19,7 @@ mode: cluster
 
 cluster:
   replicas: 3
+  secretsKeySecret: nucleus-secrets-key
 
 auth:
   existingSecret: nucleus-admin

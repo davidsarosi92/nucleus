@@ -52,6 +52,11 @@ new node, rather than begin a second, empty cluster.
 - **Ready means started,** not caught up: `/health/ready` answers 200 on a
   node that cannot reach the others.  `cluster.minReadySeconds` leaves
   each restarted node some time before the next one.
+- **One upgrade after another:** wait until the first is done
+  (`kubectl rollout status statefulset/nucleus`) and `cluster.minReadySeconds`
+  more.  Kubernetes counts a node younger than that as away, and an upgrade
+  begun then restarts all such nodes at once: no data is lost, but for some
+  seconds nothing is answered.
 - **Zones:** the nodes are not told which zone they are in, so copies of a
   range may share one.
 
@@ -111,6 +116,20 @@ the chart refuses the first two itself (`auth`, `extraArgs`).  Do not add
 
 `/metrics` and the health checks ask for no password: anything that
 reaches the pods reads them.
+
+## Secrets
+
+What `CREATE SECRET` keeps is sealed under a key of the server's.  Each node
+of a cluster makes its own, and then only the node a secret was made on can
+read it.  Give them all one, before the first start:
+
+```sh
+openssl rand -hex 32 | tr -d '\n' |
+  kubectl create secret generic nucleus-secrets-key --from-file=secrets-key=/dev/stdin
+```
+
+and `cluster.secretsKeySecret: nucleus-secrets-key`.  A node that has a key of
+its own already does not start with another.
 
 ## Storage
 

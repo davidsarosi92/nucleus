@@ -29,6 +29,11 @@ A shell:
 The nodes:
 
   kubectl -n {{ $ns }} exec -it {{ $name }}-0 -- nucleus cluster nodes -h localhost:20041 -U {{ .Values.auth.username }}
+{{- if not .Values.cluster.secretsKeySecret }}
+
+Each node has its own key for secrets: what CREATE SECRET makes on one the
+others cannot read (cluster.secretsKeySecret, README.md).
+{{- end }}
 {{- if .Release.IsInstall }}
 
 A new cluster is made in two steps, cluster.initialize=true first.  Unless

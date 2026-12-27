@@ -43,6 +43,26 @@ once, at any node:
 nucleus sql -h 10.0.0.1:20041 -c "CREATE USER admin SUPERUSER PASSWORD '…'"
 ```
 
+**Secrets.**  What `CREATE SECRET` keeps, a node seals under a key of its
+own keyring: the others say `there is no key for secrets`.  Give every node
+the same one at its first start, each a copy of the file, which it takes into
+its keyring and removes:
+
+```sh
+openssl rand -hex 32 > secrets.key          # one for the cluster; keep it apart
+nucleus server … --secrets-key /etc/nucleus/secrets.key
+```
+
+A node that has made a key of its own refuses another: begin so.
+
+**PostgreSQL's protocol** (`--pg-compat`) and the other front ends
+(`--web`, `--grpc`, `--mongo-compat`, `--console`) serve a node's own store,
+not the cluster's tables: on a cluster, applications speak nucleus's own
+protocol, at `--cluster-sql`.
+
+**Certificates** are read when a node starts.  After renewing one, restart
+the nodes, one at a time.
+
 ## Moving a database into it
 
 `BACKUP` and `nucleus restore` make a server's directory again, not a

@@ -22,6 +22,11 @@ imagePullSecrets: []
 mode: single
 
 cluster:
+  # A Secret of yours whose `secrets-key` (64 hex digits) is the key every
+  # node keeps the database's secrets under: what CREATE SECRET made on one
+  # is readable on the others only so.  From the first start on: a node that
+  # made a key of its own takes no other (README.md, "Secrets").
+  secretsKeySecret: ""
   # Nodes; each range is kept on votersPerRange of them.
   replicas: 3
   # The first of a new cluster's two steps (README.md, "A cluster"): true

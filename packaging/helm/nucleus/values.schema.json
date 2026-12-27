@@ -53,6 +53,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "secretsKeySecret": {
+          "type": "string"
+        },
         "replicas": {
           "type": "integer",
           "minimum": 3,

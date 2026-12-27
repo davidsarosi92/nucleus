@@ -125,6 +125,13 @@ spec:
             - --peer-tls-ca
             - /tls/ca.crt
             {{- end }}
+            {{- if .Values.cluster.secretsKeySecret }}
+            # (Kept: the file is the Secret's, not the server's to remove.)
+            - --secrets-key
+            - /secrets-key/secrets-key
+            - --old-key-files
+            - keep
+            {{- end }}
             {{- end }}
             {{- if .Values.pgCompat.enabled }}
             - --pg-compat
@@ -208,6 +215,11 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+            {{- if and $cluster .Values.cluster.secretsKeySecret }}
+            - name: secrets-key
+              mountPath: /secrets-key
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -218,6 +230,11 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+        {{- if and $cluster .Values.cluster.secretsKeySecret }}
+        - name: secrets-key
+          secret:
+            secretName: {{ .Values.cluster.secretsKeySecret }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

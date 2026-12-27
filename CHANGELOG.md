@@ -96,7 +96,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
   default one.
 - A Helm chart (`packaging/helm/nucleus`, §M30 B4): a single server or a
   cluster of three nodes or more, with TLS, health checks, and the
-  Prometheus Operator's scrape job and alerts.
+  Prometheus Operator's scrape job and alerts, and one key for the
+  secrets of all nodes.
 - The Grafana dashboard is in the form grafana.com takes; its Version
   panel shows the version, not 1.
 - Drivers for Go (`nucleus-go`: an API of its own and `database/sql`) and
