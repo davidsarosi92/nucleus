@@ -38,6 +38,7 @@ nucleus-ldap.workspace = true
 nucleus-mcp = { workspace = true, features = ["http"] }
 nucleus-console.workspace = true
 nucleus-prometheus.workspace = true
+nucleus-announce.workspace = true
 nucleus-signals.workspace = true
 nucleus-service.workspace = true
 nucleus-otlp.workspace = true

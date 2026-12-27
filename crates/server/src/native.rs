@@ -779,20 +779,25 @@ fn cancel(body: &[u8], log: &dyn Fn(&str, &str)) -> Vec<u8> {
 /// databases, roles or cluster, and its release where the setting
 /// `show_release` lets it (not where that cannot be read).
 fn identity(kv: &dyn Kv, config: &Config) -> Vec<u8> {
+    nucleus_wire::frame(
+        nucleus_wire::kind::IDENTIFY,
+        &nucleus_wire::identify::body(&who(kv, config)),
+    )
+}
+
+/// What this server says of itself to anybody.
+pub fn who(kv: &dyn Kv, config: &Config) -> nucleus_wire::identify::Identity {
     let shown = kv
         .begin(nucleus_kv::TxnOptions::read_only())
         .map_err(nucleus_sql::Error::from)
         .and_then(|txn| nucleus_sql::dbsettings::get(&*txn, nucleus_sql::dbsettings::SHOW_RELEASE))
         .is_ok_and(|v| v == "on");
-    nucleus_wire::frame(
-        nucleus_wire::kind::IDENTIFY,
-        &nucleus_wire::identify::body(&nucleus_wire::identify::Identity {
-            oldest: MIN_VERSION,
-            newest: VERSION,
-            tls: config.tls.is_some(),
-            release: shown.then(|| env!("CARGO_PKG_VERSION").to_string()),
-        }),
-    )
+    nucleus_wire::identify::Identity {
+        oldest: MIN_VERSION,
+        newest: VERSION,
+        tls: config.tls.is_some(),
+        release: shown.then(|| env!("CARGO_PKG_VERSION").to_string()),
+    }
 }
 
 /// Welcome (the version agreed, the server, the session's id, its secret)

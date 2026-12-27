@@ -66,6 +66,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut user = DEFAULT_USER.to_string();
     let mut log_queries = false;
     let mut insecure = false;
+    let mut announce = false;
     let mut confidential = false;
     let mut upgrade = nucleus_kv::UpgradeOptions::default();
     let (mut tls_cert, mut tls_key, mut tls_client_ca) = (None, None, None::<String>);
@@ -275,6 +276,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 upgrade.set(&f[2..], v)?;
             }
             "--insecure" => insecure = true,
+            "--announce" => announce = true,
             "--confidential" => confidential = true,
             // Under a service manager (PLAN.md §M14.35): read by
             // `supervise::serve` before this.
@@ -1264,6 +1266,37 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if let Some(a) = metrics_addr {
         shown.push(format!("{a} (metrics and health checks)"));
     }
+    // Found on the local network, when asked (§M30 A12).
+    if announce {
+        let at: Vec<_> = (listeners.iter().take(1))
+            .filter_map(|(_, l)| l.local_addr().ok())
+            .collect();
+        let (kv, config) = (Arc::clone(&kv), config.clone());
+        let said = Box::new(move || {
+            let w = nucleus_server::who(&*kv, &config);
+            nucleus_announce::Said {
+                oldest: w.oldest,
+                newest: w.newest,
+                tls: w.tls,
+                release: w.release,
+            }
+        });
+        match nucleus_announce::announce(&at, said) {
+            Ok(a) => {
+                nucleus_platform::log!(
+                    "nucleus: announced on the local network as {} ({})",
+                    a.name(),
+                    nucleus_announce::SERVICE
+                );
+                *ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(format!("--announce: {e}"));
+            }
+            // (The database serves without it.)
+            Err(e) => nucleus_platform::log!("nucleus: WARNING: not announced: {e}"),
+        }
+    }
     // Recovered, open, listening (connections wait in the listeners'
     // backlogs until they are served): ready (`/health/ready`,
     // `nucleus_ready`) — before the line saying so, which whoever started
@@ -1421,6 +1454,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     serve_front_end(first, first_listener, kv, config).map_err(|e| e.to_string())
 }
 
+/// This server announced (`--announce`), until it stops.
+static ANNOUNCED: std::sync::Mutex<Option<nucleus_announce::Announced>> =
+    std::sync::Mutex::new(None);
+
 /// A stop request (issue #17), as PostgreSQL's fast shutdown: not ready
 /// any more; every statement refused and the running ones stopped
 /// (`57P01`, [`nucleus_sql::budget::stop_all`]); the commits under way
@@ -1438,6 +1475,7 @@ fn shut_down(db: &nucleus_kv::Database, files: Option<&crate::databases::Files>,
     if STOPPING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    drop(ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner()).take());
     let started = Instant::now();
     nucleus_platform::metrics::set_ready(false);
     crate::supervise::stopping();

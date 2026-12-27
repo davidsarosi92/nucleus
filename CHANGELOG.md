@@ -325,6 +325,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `NUCLEUS_REPLICA_PASSWORD` are given; before, as `nucleus` / `nucleus`,
   so a cluster started with `NUCLEUS_PASSWORD` did not come together.  A
   node refused by another says so in its log.
+- `nucleus server --announce`: found on the local network by DNS-SD, saying
+  no more than the protocol's answer to who it is.  Off unless asked for.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

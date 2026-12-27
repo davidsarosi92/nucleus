@@ -52,6 +52,7 @@
 | `modules/console` | `nucleus-console` | the web console: a front end serving a page to browse tables, run SQL, see plans drawn and the linter's findings (§9) | §M14.17 |
 | `modules/prometheus` | `nucleus-prometheus` | Prometheus: the metrics as `GET /metrics` (text format, OpenMetrics) and the health checks `/health/live`, `/health/ready`, `/health/primary`, `/health/replica` (§8.38, §9) | §M14.18, §M17.5 |
 | `modules/otlp` | `nucleus-otlp` | OpenTelemetry: the metrics pushed to a collector over OTLP/HTTP (§8.38) | §M14.18 |
+| `modules/announce` | `nucleus-announce` | a server found on the local network (`--announce`): DNS-SD over multicast DNS |
 | `modules/signals` | `nucleus-signals` | stop requests: `SIGTERM`, `SIGINT`, `SIGHUP` (Ctrl-C, Ctrl-Break, a console closing on Windows) handed to the server as a call, through the `ctrlc` crate — the core has no signal handling (§9) | issue #17 |
 | `modules/aws` | `nucleus-aws` | what the AWS modules share: Signature Version 4, credentials, region and endpoint from the AWS SDKs' variables | §M14.18, §M14.30 |
 | `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30); ranged reads, `HEAD` and ListObjectsV2 pages for file sources | §M14.18, §M24 |
@@ -13806,7 +13807,7 @@ nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<add
                      [--mongo-compat [<addr:port>]] [--console [<addr:port>]] [--web [<addr:port>]]
                      [--front-end <name> [<addr:port>]]
                      [--metrics [<addr:port>]] [--otlp <endpoint>]
-                     [--user <name>] [--password <pw>] [--no-auth] [--no-schedules] [--no-database-metrics] [--log-queries]
+                     [--user <name>] [--password <pw>] [--no-auth] [--no-schedules] [--no-database-metrics] [--announce] [--log-queries]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>]
                      [--subject-keys <file>] [--history <duration>]
@@ -13830,6 +13831,23 @@ backup (default 7) a full one, the last `--backup-keep` full ones kept;
 `--metrics` serves Prometheus's `GET /metrics` and the health checks
 `/health/live`, `/health/ready` (default `127.0.0.1:20037`), `--otlp`
 pushes the metrics to an OpenTelemetry collector (§8.38).
+
+**Found on the local network** (§M30 A12; `modules/announce`), only when
+asked: `nucleus server --announce` answers DNS-SD (RFC 6763) over
+multicast DNS (RFC 6762) as `_nucleus._tcp.local`, so that a client lists
+the servers near it (`dns-sd -B _nucleus._tcp`, `avahi-browse -r
+_nucleus._tcp`).  It says what the protocol tells anybody who asks (§10,
+"What a server is") and where: `protocol=1-18`, `tls=1`, `release=…` where
+`show_release` is on, the address and the port of `--listen`.  Not the
+machine's name, nor anything of its databases, roles or cluster; it goes
+by a random name, another at each start.  IPv4, on the interface listened
+on, or, listening everywhere, on the one the system uses for multicast;
+routers and containers' networks do not pass it on.  Listening on this
+machine alone, there is nothing to announce: refused.  It is no
+protection to leave it off, nor a danger by itself to have it on: a
+server is found by its open port too.
+
+> **New in 0.5.0.** `nucleus server --announce`.
 
 **Stopping** (issue #17; `modules/signals`).  `SIGTERM` — what `docker
 stop`, systemd, launchd and Kubernetes send —, `SIGINT` (Ctrl-C) and

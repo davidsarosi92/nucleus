@@ -868,6 +868,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-announce"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "socket2 0.6.5",
+]
+
+[[package]]
 name = "nucleus-aws"
 version = "0.1.3"
 dependencies = [
@@ -901,6 +909,7 @@ dependencies = [
 name = "nucleus-cli"
 version = "0.4.9"
 dependencies = [
+ "nucleus-announce",
  "nucleus-aws-kms",
  "nucleus-azure-kv",
  "nucleus-client",

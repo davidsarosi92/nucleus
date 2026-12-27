@@ -115,7 +115,7 @@ usage:
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--mcp-allow-writes] [--mcp-memory] [--mcp-allow-erasure] [--mcp-origin <origin> …]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--no-database-metrics] [--otlp <url>]
-                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--superuser-from local|<networks>|any (or NUCLEUS_SUPERUSER_FROM)] [--no-schedules] [--log-queries]
+                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--superuser-from local|<networks>|any (or NUCLEUS_SUPERUSER_FROM)] [--no-schedules] [--announce] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
                      [--oidc-issuer <url> --oidc-audience <name> [--oidc-jwks <file>]
                       [--oidc-user-claim <claim>] [--oidc-role-claim <claim>]]
@@ -198,6 +198,8 @@ usage:
                                     unclaimed database and --no-auth unless --insecure;
                                     --no-schedules runs no CREATE SCHEDULE's
                                     statements here;
+                                    --announce tells the local network that a
+                                    nucleus server is here (DNS-SD);
                                     --sync full flushes the drive's cache at each
                                     commit (on macOS; the default, ordered, keeps
                                     writes in order without it); --wal full logs

@@ -23441,7 +23441,9 @@ has the feature), DOCS, changelog.
     `show_release` (off);
   - *announced on the local network*, only when asked (`--announce`):
     DNS-SD over multicast DNS (RFC 6762, 6763), saying no more than the
-    message above and the port;
+    message above and the port.  ✅ 2026-12-27: `modules/announce`, its own
+    responder beside the system's (port 5353 shared, `socket2`), under a
+    random name so that the machine's is not told;
   - *a link tried from the server that uses it:* whether a foreign
     server (§M24) answers, in how long, or why not — the network, TLS,
     the login, the release told apart — with the mapping of the role that

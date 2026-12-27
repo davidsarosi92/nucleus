@@ -49,7 +49,7 @@ pub use native::handle_carried as handle_native_carried;
 pub use native::handle_carried_over as handle_native_carried_over;
 pub use native::handle_in_process as handle_native_in_process;
 pub use native::handle_stream as handle_native_stream;
-pub use native::{Caller, Credential, Exchange, session_for, session_for_reusing};
+pub use native::{Caller, Credential, Exchange, session_for, session_for_reusing, who};
 /// SCRAM-SHA-256 (RFC 5802 / 7677), for front ends and their clients.
 pub use nucleus_crypto::{ScramClient, ScramError, ScramServer};
 /// A log line to stderr that never fails (for front-end modules).

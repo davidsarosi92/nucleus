@@ -1,0 +1,28 @@
+[package]
+name = "nucleus-announce"
+description = "A nucleus server found on the local network: DNS-SD over multicast DNS (RFC 6762, 6763), only when asked, saying no more than the protocol's own answer to who it is"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
+[dependencies]
+# The name it goes by, random at each start.
+getrandom = "0.4.3"
+# Port 5353 is shared with the system's own responder: the socket options
+# for that (SO_REUSEPORT) behind a safe API, which std does not have.
+socket2 = { version = "0.6", features = ["all"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -3896,3 +3896,13 @@ fn servers_speak_to_each_other_encrypted() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `--announce` where there is nobody to announce to: said, not passed over.
+#[test]
+fn nothing_to_announce_on_loopback() {
+    let dir = std::env::temp_dir().join(format!("nucleus-announce-{}", std::process::id()));
+    let d = dir.to_str().unwrap();
+    let (ok, out) = nucleus(&["server", d, "--listen", "127.0.0.1:0", "--announce"], "");
+    assert!(!ok && out.contains("this machine alone"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
