@@ -372,6 +372,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Schedule>> {
 }
 
 fn put(txn: &mut dyn KvTxn, s: &Schedule) -> Result<()> {
+    txn.sql_objects()?;
     Ok(txn.put(&key(&s.name), &s.encode())?)
 }
 

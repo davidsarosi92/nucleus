@@ -351,7 +351,7 @@ def cmd_check():
         bad.append("the levels not found (crates/storage/src/compat.rs: LEVEL, OLDEST_LEVEL)")
     else:
         known = set(srv["formats"]) | {"protocol", "store"}
-        for g, top in ([(g, lv["writes"]) for g in lv["gates"]]
+        for g, top in ([(g, lv["reads"]) for g in lv["gates"]]
                        + [(g, lv["cluster"]) for g in lv["cluster_gates"]]):
             for f in g["formats"]:
                 if f not in known:
@@ -472,12 +472,16 @@ def docs_text():
         "A database keeps its level: the newest formats it may be written in.  Each",
         "new version of a format, a Raft command or a message between nodes is",
         "behind a gate, written only once the level reaches it — raised by",
-        "finalization, until when the release before still opens the database:",
+        "finalization, or, for a gate above the level of a new database, when",
+        "what it guards is first made (from 0.5.0: a view, schema, domain,",
+        "composite type, function, trigger or schedule, a deferrable or unvalidated",
+        "foreign key, a role's setting, a token held to databases, a second",
+        "database); until then the release before still opens the database:",
         "",
         (table(["gate", "level", "kind", "formats"],
                [[f"`{g['name']}`", g["level"], g["kind"], ", ".join(g["formats"])]
                 for g in srv["level"]["gates"]])
-         if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats; level 2 is a server's that made a second database (`CREATE DATABASE`, 0.5.0), which a release before refuses."),
+         if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats."),
         "",
         "A cluster has a level of its own, raised once every node runs a release",
         "that reads it; its nodes' databases stay at theirs:",
@@ -688,7 +692,9 @@ def cmd_release(tag):
                 gate = next((g for g in (nl or {}).get("gates", []) if r in g["formats"]
                              and g["level"] > (ol or {}).get("writes", 0)), None)
                 if gate:
-                    after = f" (gate `{gate['name']}`: written from level {gate['level']}, after finalization)"
+                    when = ("after finalization" if gate["level"] <= nl["writes"]
+                            else "raised to when it is first needed")
+                    after = f" (gate `{gate['name']}`: written from level {gate['level']}, {when})"
                 elif kind == "disk":
                     after = " (no downgrade: an older release does not read it)"
                 else:
@@ -755,6 +761,16 @@ def cmd_release(tag):
     return 0
 
 
+def one_way(level, prev):
+    """What `prev` opens of what a build at `level` writes."""
+    top = level.get("reads", level.get("writes", 1))
+    if top == level.get("writes", 1):
+        return f"{prev} still opens what this release writes."
+    return (f"{prev} still opens a database until something it does not know is first made there "
+            f"(compatibility.md lists it): that raises the database to level {top}, and {prev} "
+            "refuses it from then on.  Make a backup first if you may want to go back.")
+
+
 def upgrade_notes(old, tree, prev):
     """The release notes' upgrade part (PLAN.md §M29 U7): what the
     release does to a database and to a deployment, from the levels."""
@@ -779,9 +795,9 @@ def upgrade_notes(old, tree, prev):
             # A cluster's level is apart from its nodes' databases'.
             gates = ", ".join(f"`{g['name']}`" for g in nl.get("cluster_gates", [])
                               if g["level"] > ol.get("cluster", 1))
-            out.append(f"A single database: no level change (level {nl.get('writes', 1)}), {prev} "
-                       "still opens what this release writes; a primary and its replicas are "
-                       "upgraded one by one, nothing to finalize.")
+            out.append(f"A single database: nothing to finalize (level {nl.get('writes', 1)}), "
+                       "a primary and its replicas upgraded one by one, replicas first; "
+                       + one_way(nl, prev))
             out.append("")
             out.append(f"**A cluster**: its level rises from {ol.get('cluster', 1)} to {nl['cluster']}"
                        + (f" ({gates})" if gates else "") + ".  Upgrade it node by node; schema "
@@ -790,9 +806,9 @@ def upgrade_notes(old, tree, prev):
                        "the cluster.  To keep the way back open, start one node with "
                        "`--upgrade hold`.")
         else:
-            out.append(f"No level change (level {nl.get('writes', 1)}): {prev} still opens what "
-                       "this release writes.  Replicas and clusters are upgraded node by node, "
-                       "nothing to finalize.")
+            out.append(f"Nothing to finalize (level {nl.get('writes', 1)}); replicas and "
+                       "clusters are upgraded node by node, replicas first; "
+                       + one_way(nl, prev))
         if nl.get("oldest", 1) > ol.get("oldest", 1):
             out.append("")
             out.append(f"Databases below level {nl['oldest']} are not opened: upgrade them with "

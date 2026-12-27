@@ -245,6 +245,9 @@ fn by_name(txn: &dyn KvTxn, name: &str) -> Result<Option<Token>> {
 }
 
 fn put(txn: &mut dyn KvTxn, t: &Token) -> Result<()> {
+    if t.databases.is_some() {
+        txn.sql_objects()?;
+    }
     txn.put(&key(&t.login), &t.encode())?;
     Ok(())
 }

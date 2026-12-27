@@ -2594,7 +2594,7 @@ pub fn create_table(txn: &mut dyn KvTxn, mut table: Table) -> Result<Table> {
     for (c, n) in table.columns.iter_mut().zip(numbers) {
         c.number = n;
     }
-    txn.put(&table_key(&table.name), &table.encode())?;
+    put_table(txn, &table)?;
     Ok(table)
 }
 
@@ -2667,6 +2667,15 @@ pub fn set_moving(txn: &mut dyn KvTxn, id: u32, to: Option<u32>) -> Result<()> {
 /// gives up finding one of the table's engine.
 const PASSED_OVER: usize = 1000;
 
+/// Writes a table's definition.
+fn put_table(txn: &mut dyn KvTxn, table: &Table) -> Result<()> {
+    let record = table.encode();
+    if record[0] == TIMED_VERSION {
+        txn.sql_objects()?;
+    }
+    Ok(txn.put(&table_key(&table.name), &record)?)
+}
+
 /// Replaces a table's definition (same name).  Refused while a column's
 /// type is being changed online, but for the conversion's own switches
 /// ([`crate::retype::allows_change`]).
@@ -2680,7 +2689,7 @@ pub fn update_table(txn: &mut dyn KvTxn, table: &Table) -> Result<()> {
         crate::validating::allows_change(&old, table)?;
     }
     crate::sealed::check_table(&*txn, table)?;
-    txn.put(&table_key(&table.name), &table.encode())?;
+    put_table(txn, table)?;
     Ok(())
 }
 

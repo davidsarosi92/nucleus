@@ -195,6 +195,7 @@ fn get(txn: &dyn KvTxn, name: &str) -> Result<Option<EventTrigger>> {
 }
 
 pub(crate) fn put(txn: &mut dyn KvTxn, t: &EventTrigger) -> Result<()> {
+    txn.sql_objects()?;
     Ok(txn.put(&key(&t.name), &t.encode())?)
 }
 

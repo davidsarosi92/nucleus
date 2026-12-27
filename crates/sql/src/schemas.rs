@@ -192,6 +192,7 @@ fn decode(name: &str, b: &[u8]) -> Result<Schema> {
 }
 
 fn put(txn: &mut dyn KvTxn, s: &Schema) -> Result<()> {
+    txn.sql_objects()?;
     let mut w = Writer::default();
     w.u8(VERSION).str(&s.owner);
     txn.put(&key(&s.name), &w.0)?;

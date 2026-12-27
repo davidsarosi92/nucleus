@@ -128,6 +128,10 @@ func TestALateCancellationStopsNothing(t *testing.T) {
 	}
 	// Contexts that end around when their statement does: whatever the race
 	// gives that one, the statement after is never touched.
+	// (A limit of their own: what came before may have taken most of the
+	// test's on a busy machine, and its end would stop a statement too.)
+	ctx, done := context.WithTimeout(context.Background(), 60*time.Second)
+	defer done()
 	about := "SELECT count(*) FROM generate_series(1, 40000) a WHERE a.a % 7 = 3"
 	began := time.Now()
 	for range 20 {
@@ -136,7 +140,7 @@ func TestALateCancellationStopsNothing(t *testing.T) {
 	takes := time.Since(began) / 20
 	cut, late, ran := 0, 0, 0
 	for i := range 600 {
-		// (Enough by then on a slow machine: the test's own limit is 30 s.)
+		// (Enough by then on a slow machine.)
 		if time.Since(began) > 12*time.Second && i >= 60 && cut+late > 0 {
 			break
 		}
@@ -153,6 +157,9 @@ func TestALateCancellationStopsNothing(t *testing.T) {
 		}
 		stop()
 		r, err := c.Exec(ctx, about+" OR a.a = $1", 7*i+7)
+		if ctx.Err() != nil {
+			t.Fatalf("too slow a machine: %d statements in %v", ran, time.Since(began))
+		}
 		if err != nil {
 			t.Fatalf("the statement after was stopped: %v", err)
 		}

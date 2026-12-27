@@ -126,6 +126,7 @@ fn decode(name: &str, b: &[u8]) -> Result<UserType> {
 }
 
 pub(crate) fn put(txn: &mut dyn KvTxn, t: &UserType) -> Result<()> {
+    txn.sql_objects()?;
     let d = &t.domain;
     let mut w = Writer::default();
     w.u8(VERSION).u8(DOMAIN).str(&t.owner);

@@ -787,6 +787,20 @@ impl KvTxn for ClusterTxn {
         self.ts
     }
 
+    fn sql_objects(&self) -> Result<()> {
+        use nucleus_storage::compat;
+        let level = self.t.node.status().level;
+        // (0: the driver has not told it yet, as it has not told an upgrade.)
+        if level == 0 || compat::open(level, &compat::CLUSTER_SQL_OBJECTS) {
+            return Ok(());
+        }
+        Err(Error::Storage(format!(
+            "the cluster is at level {level}: this needs level {}, reached once every node runs \
+             nucleus 0.5.0 or later and none holds the upgrade (nc_catalog.nodes)",
+            compat::CLUSTER_SQL_OBJECTS.level
+        ).into()))
+    }
+
     fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
         Some(self)
     }

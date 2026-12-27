@@ -2158,16 +2158,23 @@ the last release that opened it (21 bits each of major, minor and patch).
 A new database starts at the build's `LEVEL`; a file from before levels
 (slot 4 zero) reads as level 1 and is given it.  `Store::open` reads the
 level before anything is replayed or written and refuses one above
-`LEVEL` (`Error::Newer`, naming the release that raised it and this
+`READS` (`Error::Newer`, naming the release that raised it and this
 build's), or below `OLDEST_LEVEL`.  Each new version of a format, a Raft
 command or a message between nodes is behind a `Gate` (name, level, kind
 — `Wire`, `Persisted`, `External` —, the formats it changes); its writer
-checks `compat::open(level, gate)`.  None yet: level 1 is the first
-release's formats.  A cluster's level is a ladder of its own
+checks `compat::open(level, gate)`.  Level 1 is the first release's
+formats; no gate is opened at an open yet.  A gate of `WHEN_USED` is above
+a new database's level: the database is raised to it, durably, before the
+first commit that needs it (`KvTxn::sql_objects`, called where a view,
+schema, type, routine, trigger, schedule, role's setting, deferrable or
+unvalidated foreign key or token held to databases is written).  Found
+before 0.5.0's release: 0.4.8 opened a database with a trigger and wrote
+its table without running it.  A cluster refuses such a write below its
+level 3.  A cluster's level is a ladder of its own
 (`CLUSTER_LEVEL`, `CLUSTER_GATES`; below): what only a cluster's nodes
 write is no reason to back up and raise every database.  `scripts/compat.py` reads `LEVEL`, `OLDEST_LEVEL` and
 `GATES`: `check` fails on a gate naming no known format or outside
-2…`LEVEL`; `release` fails on a format whose version rose since the
+2…`READS`; `release` fails on a format whose version rose since the
 release before without a gate above that release's level, and asks a
 minor version for a raised level, a major one for a raised oldest level.
 `docs/compatibility.md` and `nucleus --version` show the level.

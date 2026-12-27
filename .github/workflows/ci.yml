@@ -736,8 +736,19 @@ jobs:
           - { os: windows-latest,   target: x86_64-pc-windows-msvc,     test: true, rustflags: -D warnings -C target-feature=+crt-static }
     env:
       RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
+      # The lines of a panic, no more: with whole debug information the test
+      # programs filled the runner's disk (0.5.0).
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
+      # This job also pulls the images of other systems' servers: room for
+      # them, from SDKs of the runner's image that nothing here uses.
+      - name: Room on the disk
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --target ${{ matrix.target }}
       - name: Install system packages

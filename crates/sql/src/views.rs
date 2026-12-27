@@ -157,6 +157,7 @@ fn decode(name: &str, b: &[u8]) -> Result<View> {
 
 /// Writes a view's record.
 pub fn put(txn: &mut dyn KvTxn, v: &View) -> Result<()> {
+    txn.sql_objects()?;
     let mut w = Writer::default();
     w.u8(VIEW_VERSION).str(&v.owner).str(&v.query);
     w.u8(u8::from(v.invoker) | u8::from(v.barrier) << 1);

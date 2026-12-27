@@ -327,6 +327,7 @@ pub fn get(txn: &dyn KvTxn, table: &str, name: &str) -> Result<Option<Trigger>> 
 
 /// Stores a trigger's record.
 pub fn put(txn: &mut dyn KvTxn, t: &Trigger) -> Result<()> {
+    txn.sql_objects()?;
     Ok(txn.put(&key(&t.table, &t.name), &t.encode())?)
 }
 

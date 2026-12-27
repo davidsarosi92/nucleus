@@ -750,3 +750,38 @@ fn current_user_is_who_runs_it() {
         run(&mut s, sql);
     }
 }
+
+/// What a release before 0.5.0 would miss raises the database to the level
+/// they refuse, when the first is made and not before (`compat::SQL_OBJECTS`).
+#[test]
+fn what_an_older_release_would_miss_raises_the_level() {
+    let raising = [
+        "CREATE VIEW v AS SELECT id FROM p",
+        "CREATE SCHEMA s",
+        "CREATE DOMAIN d AS int CHECK (VALUE > 0)",
+        "CREATE TYPE c AS (a int)",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TABLE r (p int REFERENCES p DEFERRABLE)",
+        "ALTER TABLE q ADD CONSTRAINT k CHECK (p > 0) NOT VALID",
+        "CREATE SCHEDULE e EVERY '1 day' AS SELECT 1",
+        "ALTER ROLE ALL SET work_mem = '8MB'",
+        "CREATE TOKEN t FOR worker IN DATABASE nucleus",
+    ];
+    for sql in raising {
+        let db = Database::open_in_memory(Options::in_memory()).unwrap();
+        let kv: Arc<dyn Kv> = Arc::new(db.clone());
+        let mut s = Session::new(kv);
+        for plain in [
+            "CREATE ROLE worker",
+            "CREATE TABLE p (id int PRIMARY KEY)",
+            "CREATE TABLE q (p int REFERENCES p, CHECK (p > 1))",
+            "CREATE TYPE mood AS ENUM ('ok')",
+            "CREATE INDEX part ON p (id) WHERE id > 5",
+        ] {
+            s.execute(plain).unwrap();
+            assert_eq!(db.versions().level, 1, "{plain}");
+        }
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(db.versions().level, 2, "{sql}");
+    }
+}

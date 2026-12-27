@@ -360,6 +360,10 @@ impl KvTxn for Over<'_> {
         self.base.instance()
     }
 
+    fn sql_objects(&self) -> Result<()> {
+        self.base.sql_objects()
+    }
+
     fn first(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if self.changes.none_in(start, end) {
             return self.base.first(start, end);

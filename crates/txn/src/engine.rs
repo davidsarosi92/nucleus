@@ -4392,6 +4392,11 @@ fn check_key(key: &[u8]) -> Result<()> {
 }
 
 impl Transaction {
+    /// The store it reads and writes.
+    pub fn store(&self) -> &Store {
+        &self.engine.store
+    }
+
     /// The snapshot this transaction reads.
     pub fn read_ts(&self) -> Timestamp {
         Timestamp(self.start)

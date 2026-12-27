@@ -181,6 +181,7 @@ fn decode(name: &str, b: &[u8]) -> Result<Composite> {
 }
 
 pub(crate) fn put(txn: &mut dyn KvTxn, t: &Composite) -> Result<()> {
+    txn.sql_objects()?;
     let mut w = Writer::default();
     w.u8(VERSION).str(&t.owner);
     w.opt_str(t.comment.as_deref());

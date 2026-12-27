@@ -398,6 +398,7 @@ fn decode(k: &[u8], b: &[u8]) -> Result<Routine> {
 
 /// Writes a routine's record.
 pub fn put(txn: &mut dyn KvTxn, r: &Routine) -> Result<()> {
+    txn.sql_objects()?;
     txn.put(&key(&r.name, r.number), &encode(r))?;
     Ok(())
 }

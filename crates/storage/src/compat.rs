@@ -40,7 +40,7 @@ pub const OLDEST_LEVEL: u32 = 1;
 /// raised at its next open, and the nodes' stores stay at the databases'
 /// level, so a node of a cluster not yet finalized goes back to the
 /// release before.
-pub const CLUSTER_LEVEL: u32 = 2;
+pub const CLUSTER_LEVEL: u32 = 3;
 
 /// Where a gate's formats go, which decides when it may open (YugabyteDB's
 /// AutoFlags' classes; PLAN.md §M29).
@@ -75,6 +75,27 @@ pub struct Gate {
 /// (none gated: there was nothing before it).
 pub const GATES: &[Gate] = &[];
 
+/// What a release before 0.5.0 would miss and go on without (PLAN.md §M30):
+/// a trigger not run, a view, schema, domain or function not there, a
+/// foreign key taken for one checked at once, a token taken for one of
+/// every database.  A database is raised to it when the first of them is
+/// made, as by [`SEVERAL_DATABASES`]; one that has none stays at [`LEVEL`].
+pub const SQL_OBJECTS: Gate = Gate {
+    name: "sql-objects",
+    level: 2,
+    kind: GateKind::Persisted,
+    formats: &["tables", "tokens"],
+};
+/// The gates a database is raised to when it first needs one, not at its
+/// open: up to [`READS`].
+pub const WHEN_USED: &[Gate] = &[SQL_OBJECTS];
+/// [`SQL_OBJECTS`] on a cluster: refused until its level is there.
+pub const CLUSTER_SQL_OBJECTS: Gate = Gate {
+    name: "cluster-sql-objects",
+    level: 3,
+    kind: GateKind::Persisted,
+    formats: &["tables", "tokens"],
+};
 /// MVCC collection on a cluster (gh #61): the command that collects a
 /// range, and the threshold kept in its state.
 pub const COLLECT: Gate = Gate {
@@ -85,7 +106,7 @@ pub const COLLECT: Gate = Gate {
 };
 
 /// Every gate on a cluster's level ([`CLUSTER_LEVEL`]), oldest first.
-pub const CLUSTER_GATES: &[Gate] = &[COLLECT];
+pub const CLUSTER_GATES: &[Gate] = &[COLLECT, CLUSTER_SQL_OBJECTS];
 
 /// Whether a database — a cluster, for its gates — at `level` may write what `gate` guards.
 pub fn open(level: u32, gate: &Gate) -> bool {
@@ -228,7 +249,11 @@ mod tests {
     #[test]
     fn gates_are_unique_ordered_and_within_the_level() {
         let mut names = std::collections::HashSet::new();
-        for (gates, top) in [(GATES, LEVEL), (CLUSTER_GATES, CLUSTER_LEVEL)] {
+        for (gates, top) in [
+            (GATES, LEVEL),
+            (WHEN_USED, READS),
+            (CLUSTER_GATES, CLUSTER_LEVEL),
+        ] {
             let mut last = 0;
             for g in gates {
                 assert!(names.insert(g.name), "{} twice", g.name);

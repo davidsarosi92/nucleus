@@ -1205,6 +1205,14 @@ pub trait KvTxn: Send {
         0
     }
 
+    /// Said before it writes what releases before 0.5.0 would miss and go
+    /// on without (a trigger, a view, …: `compat::SQL_OBJECTS`): the
+    /// database is raised to the level they refuse, durably and before the
+    /// commit; a cluster whose level is not there refuses.
+    fn sql_objects(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// The first entry of the range `[start, end)` (bounds as [`scan`]'s),
     /// for a reader that wants just it: by default the scan's first; an
     /// implementation may skip the read-ahead a scan does, and may answer
@@ -1876,6 +1884,23 @@ pub fn encrypt(dir: impl AsRef<Path>, opts: &Options, key: &PageCipher) -> Resul
         .map_err(|e| Error::Storage(Box::new(e)))
 }
 
+/// [`Database::raise_level`] of the database in `store`.
+fn raise_level(store: &nucleus_storage::Store, level: u32) -> Result<()> {
+    use nucleus_storage::compat;
+    if store.versions().level >= level {
+        return Ok(());
+    }
+    let failed = |e: nucleus_storage::Error| Error::Storage(Box::new(e));
+    let pager = store.pool().pager();
+    pager
+        .set_meta(compat::META_LEVEL, u64::from(level))
+        .map_err(failed)?;
+    pager
+        .set_meta(compat::META_RAISED_BY, compat::this_release())
+        .map_err(failed)?;
+    store.checkpoint().map_err(failed)
+}
+
 impl Database {
     /// The database's level and the releases that raised it and last
     /// opened it (PLAN.md §M29): the formats it may be written in.
@@ -1886,19 +1911,7 @@ impl Database {
     /// Raises the database's level to `level`, durably, if it is below it:
     /// what is written from then on an older release does not read.
     pub fn raise_level(&self, level: u32) -> Result<()> {
-        use nucleus_storage::compat;
-        if self.versions().level >= level {
-            return Ok(());
-        }
-        let store = |e: nucleus_storage::Error| Error::Storage(Box::new(e));
-        let pager = self.engine.store().pool().pager();
-        pager
-            .set_meta(compat::META_LEVEL, u64::from(level))
-            .map_err(store)?;
-        pager
-            .set_meta(compat::META_RAISED_BY, compat::this_release())
-            .map_err(store)?;
-        self.checkpoint()
+        raise_level(self.engine.store(), level)
     }
 
     /// The page cache: its pages in memory, and those asked for and read
@@ -2646,6 +2659,10 @@ impl KvTxn for LocalTxn {
 
     fn instance(&self) -> u64 {
         self.1
+    }
+
+    fn sql_objects(&self) -> Result<()> {
+        raise_level(self.0.store(), nucleus_storage::compat::SQL_OBJECTS.level)
     }
 
     fn split_points(&self, start: &[u8], end: Option<&[u8]>, parts: usize) -> Result<Vec<Vec<u8>>> {

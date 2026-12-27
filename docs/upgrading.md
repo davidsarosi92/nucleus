@@ -35,6 +35,15 @@ own level:
 Until the level is raised, the release before still opens the database:
 that is the window to go back in.  After it, the way back is the backup.
 
+> **New in 0.5.0.** A database stays at level 1 until something a release
+> before 0.5.0 would miss is first made in it: a view, a schema, a domain
+> or composite type, a function, a trigger, a schedule, a deferrable or
+> unvalidated foreign key, a role's setting (`ALTER ROLE … SET`), a token
+> held to databases, a second database.  That raises it to level 2 at once,
+> without a backup, and 0.4.9 refuses it from then on.  Make a backup
+> (`BACKUP TO`) before if you may want to go back.  A cluster takes them
+> once it is finalized (its level 3).
+
 A release **refuses** a database whose level is above its own, naming
 the release that raised it — it never reads a format it does not know.
 

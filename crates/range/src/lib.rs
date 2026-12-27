@@ -978,6 +978,10 @@ impl KvTxn for RangedTxn {
         self.inner.instance()
     }
 
+    fn sql_objects(&self) -> Result<()> {
+        self.inner.sql_objects()
+    }
+
     fn first(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut p = self.pieces(start, end, false);
         while let Some((s, e)) = p.advance() {

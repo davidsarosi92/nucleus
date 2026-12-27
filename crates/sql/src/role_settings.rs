@@ -171,7 +171,10 @@ pub(crate) fn change(txn: &mut dyn KvTxn, c: &Change) -> Result<()> {
         value: c.value.clone().unwrap_or_default(),
     };
     match c.value {
-        Some(_) => txn.put(&key(&s), &s.encode())?,
+        Some(_) => {
+            txn.sql_objects()?;
+            txn.put(&key(&s), &s.encode())?;
+        }
         None => {
             txn.delete(&key(&s))?;
         }
