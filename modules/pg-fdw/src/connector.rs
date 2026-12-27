@@ -98,9 +98,24 @@ fn here(o: &Options) -> bool {
         .is_none_or(|h| h.starts_with('/') || nucleus_client::is_loopback(h))
 }
 
-/// `sslmode`: `verify-full` unless said, `prefer` on this machine.
+/// `sslmode`, or `tls` as the other systems' servers have it:
+/// `verify-full` unless said, `prefer` on this machine.
 fn sslmode(o: &Options) -> Result<SslMode> {
-    match o.get("sslmode") {
+    let tls = match o.get("tls") {
+        None => None,
+        Some(_) if o.get("sslmode").is_some() => {
+            return Err(Error::invalid_parameter("tls or sslmode, not both"));
+        }
+        Some("verify") => Some("verify-full"),
+        Some("unverified") => Some("require"),
+        Some("off") => Some("disable"),
+        Some(t) => {
+            return Err(Error::invalid_parameter(format!(
+                "option tls: \"{t}\" is not verify, unverified or off"
+            )));
+        }
+    };
+    match tls.or(o.get("sslmode")) {
         Some(m) => m.parse().map_err(Error::invalid_parameter),
         None if o.get("tls_ca").is_some() || o.get("tls_pin").is_some() => Ok(SslMode::VerifyFull),
         None if here(o) => Ok(SslMode::Prefer),
@@ -568,7 +583,7 @@ impl Postgres {
     /// read holds none.
     fn held(&self, cx: &Context, o: &Options) -> Result<Option<Arc<Held>>> {
         let id: Vec<&str> = [
-            "host", "port", "dbname", "user", "sslmode", "tls_ca", "tls_pin", "secret",
+            "host", "port", "dbname", "user", "tls", "sslmode", "tls_ca", "tls_pin", "secret",
         ]
         .iter()
         .map(|k| o.get(k).unwrap_or(""))
@@ -592,7 +607,7 @@ impl Postgres {
     /// that wrote (none is begun to find out).
     fn wrote_there(&self, cx: &Context, o: &Options) -> bool {
         let id: Vec<&str> = [
-            "host", "port", "dbname", "user", "sslmode", "tls_ca", "tls_pin", "secret",
+            "host", "port", "dbname", "user", "tls", "sslmode", "tls_ca", "tls_pin", "secret",
         ]
         .iter()
         .map(|k| o.get(k).unwrap_or(""))
@@ -677,7 +692,7 @@ impl Connector for Postgres {
     fn secured(&self, o: &Options) -> Option<&'static str> {
         Some(match sslmode(o) {
             Err(_) => "refused",
-            Ok(_) if here(o) && o.get("sslmode").is_none() => "local",
+            Ok(SslMode::Prefer) if here(o) && o.get("sslmode").is_none() => "local",
             Ok(SslMode::VerifyFull) if o.get("tls_pin").is_some() => "pinned",
             Ok(SslMode::VerifyFull) => "verified",
             Ok(SslMode::Require) => "unverified",
@@ -687,16 +702,21 @@ impl Connector for Postgres {
     }
 
     fn server_options(&self) -> &[&str] {
-        &["host", "port", "sslmode", "tls_ca", "tls_pin"]
+        &["host", "port", "tls", "sslmode", "tls_ca", "tls_pin"]
     }
 
     fn check_server(&self, o: &Options, admin: bool) -> Result<()> {
         let m = sslmode(o)?;
         if !admin && m != SslMode::VerifyFull && !here(o) {
+            let (said, full) = match (o.get("tls"), o.get("sslmode")) {
+                (Some(t), _) => (format!("tls '{t}'"), "verify"),
+                (_, m) => (
+                    format!("sslmode '{}'", m.unwrap_or_default()),
+                    "verify-full",
+                ),
+            };
             return Err(Error::insufficient_privilege(format!(
-                "sslmode '{}' to another machine: only an administrator may ask for less than \
-                 verify-full",
-                o.get("sslmode").unwrap_or_default()
+                "{said} to another machine: only an administrator may ask for less than {full}"
             ))
             .with_hint(
                 "For a certificate of your own authority or making: tls_ca '<its PEM>' or \
@@ -1245,6 +1265,13 @@ mod tests {
                 false,
             ),
             (vec![("host", "db"), ("sslmode", "disable")], "none", false),
+            (vec![("host", "db"), ("tls", "verify")], "verified", true),
+            (
+                vec![("host", "db"), ("tls", "unverified")],
+                "unverified",
+                false,
+            ),
+            (vec![("host", "db"), ("tls", "off")], "none", false),
             (vec![("host", "127.0.0.1")], "local", true),
             (vec![("host", "[::1]")], "local", true),
             (vec![("host", "/var/run/postgresql")], "local", true),
@@ -1264,8 +1291,14 @@ mod tests {
                 assert_eq!(e.code, "42501");
             }
         }
-        let e = p.check(&o(&[("sslmode", "require"), ("tls_pin", &pin)]));
-        assert_eq!(e.unwrap_err().code, "22023");
+        for wrong in [
+            [("sslmode", "require"), ("tls_pin", &pin)],
+            [("tls", "off"), ("tls_pin", &pin)],
+            [("tls", "off"), ("sslmode", "disable")],
+            [("tls", "no"), ("host", "db")],
+        ] {
+            assert_eq!(p.check(&o(&wrong)).unwrap_err().code, "22023", "{wrong:?}");
+        }
     }
 
     #[test]

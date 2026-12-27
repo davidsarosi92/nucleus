@@ -13003,6 +13003,73 @@ encrypted, or not sent:
 
 > **New in 0.5.0.** `tls_ca`, `tls_pin`; `nc_catalog.foreign_servers.secured`.
 
+**MySQL and MariaDB** (`modules/mysql-fdw`, on `modules/sql-fdw`, which
+the other SQL systems share).
+
+```sql
+CREATE SERVER shop FOREIGN DATA WRAPPER mysql OPTIONS (host 'db.internal', dbname 'shop');
+CREATE SECRET shop_pw VALUE '…';
+CREATE USER MAPPING FOR reporting SERVER shop OPTIONS (user 'reader', secret 'shop_pw');
+IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public;   -- a database there is a schema
+```
+
+Options: `host`, `port` (3306), `dbname`, `tls`, `tls_ca`, `tls_pin`
+(below), `connect_timeout` (10); `user`, `secret`; `schema_name` (the
+database there; else `dbname`), `table_name`, or `table 'database.name'`;
+any other is refused (`22023`).  The address is `mysql://host:port/dbname`
+to `external_urls`.
+
+- *Types.*  As themselves; an unsigned one as the next wider (`BIGINT
+  UNSIGNED`: `numeric`), `TINYINT` and `YEAR` as `smallint` (declare the
+  column `boolean` for a `BOOL`: any number but 0 is true), `BIT(1)` as
+  `boolean`, a longer one as a number, `DATETIME` as `timestamp`,
+  `TIMESTAMP` as `timestamptz`, `ENUM` and `SET` as `text`, binary strings
+  and geometries as `bytea`, `JSON` as `json` (MariaDB's is a `text`).  A
+  value nucleus has none for fails the read, with a hint: a date
+  `0000-00-00` (declare the column `text`), a `TIME` past 24 hours
+  (`interval`).
+- *Text is compared as here*, by its bytes, where MySQL's collations by
+  default take `'a'`, `'A'`, `'á'` and `'a '` for equal.  Conditions,
+  groups and joins are sent so that they mean the same; an equality still
+  finds its row by an index there.
+- *Sent*: `=`, `<>`, ranges, `IN`, `IS [NOT] NULL`, `LIKE`; `ORDER BY …
+  LIMIT` but by a text (MySQL sorts by its first bytes alone); `count`, exact `sum`s,
+  `min`, `max` with `GROUP BY`; joins of two of its tables on equal
+  columns.  `ILIKE` and the rest are worked out here.
+- *Transactions.*  One there for the local one, `REPEATABLE READ`: one
+  snapshot for its reads, its own writes seen, savepoints, committed just
+  before the local one.  A deadlock there is `40001` and undoes all of it.
+  A table of an engine without transactions (MyISAM) undoes nothing.
+- *Logins*: `caching_sha2_password`, `sha256_password`,
+  `mysql_native_password`; `mysql_clear_password` over a checked link
+  alone.  Not MariaDB's `ed25519` and `parsec`.  A server's request for a
+  local file (`LOAD DATA LOCAL`) is refused.
+
+> **New in 0.5.0.** The foreign data wrapper `mysql`.
+
+**How the links to other systems are secured.**  One option for all of
+them, `tls` (PostgreSQL's servers take it too, in place of `sslmode`):
+
+| `tls` | | `secured` |
+|---|---|---|
+| `verify` | encrypted, the certificate checked: by the public authorities, `tls_ca` (PEM) or `tls_pin` (its SHA-256).  The default to another machine | `verified`, `pinned` |
+| `unverified` | encrypted for whoever answers: someone between the two can pose as the server, and learn the password | `unverified` |
+| `off` | not encrypted | `none` |
+
+The last two, to another machine, are an administrator's to write
+(`42501`), and the server's log names such links as it starts.  To this
+machine, with nothing said, the link is encrypted where the server offers
+it (`local`).  `ALTER DATABASE nucleus SET foreign_tls = 'encrypted' |
+'verified'` refuses what is less, whoever wrote it, at every use
+(`42501`): PostgreSQL's servers, files read over `http://` and MCP servers
+included; a database may ask for more than the server (`ALTER DATABASE
+shop SET …`).  Its default, `any`, takes what the servers' options say.
+Between two nucleus servers there is no such choice: encrypted, or not
+sent.
+
+> **New in 0.5.0.** The option `tls` = `verify`, `unverified`, `off`; the
+> setting `foreign_tls`.
+
 **A link tried.**  `nc_try_server('hq')` connects to foreign server `hq`
 and logs in, as the role that asks would by its mapping, and says how it
 went; reading nothing there:
@@ -14537,7 +14604,8 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 §8.5), `model_urls` (empty; URL prefixes a model not an
 administrator's may call, §8.23), `external_roots` and `external_urls`
 (empty; the directories and URL prefixes a role not an administrator may
-read as foreign tables or by name, §8.53), `write_databases` (`one`; `none`: a transaction writes in its own
+read as foreign tables or by name, §8.53), `foreign_tls` (`any`; the least
+a link to another system may be, §8.53; *New in 0.5.0*), `write_databases` (`one`; `none`: a transaction writes in its own
 database alone; `several`: in all it wrote in or in none; *New in 0.5.0*, §10), `routine_reach` (`remote`;
 how far stored functions may read, §8.56), `schedule_history` (`30 days`;
 how long a schedule's runs are kept, §8.58); a duration

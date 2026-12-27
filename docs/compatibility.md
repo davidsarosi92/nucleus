@@ -112,6 +112,7 @@ extension API it is written for.
 | `local-models` | 0.1.3 | 1 | yes |
 | `mcp` | 0.1.3 | 1 | yes |
 | `mongo-compat` | 0.1.5 | 1 | yes |
+| `mysql-fdw` | 0.1.0 | 1 | yes |
 | `ncp-fdw` | 0.1.2 | 1 | yes |
 | `ndjson` | 0.1.4 | 1 | yes |
 | `oidc` | 0.1.3 | 1 | yes |
@@ -124,6 +125,7 @@ extension API it is written for.
 | `s3` | 0.1.3 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.1 | 1 | yes |
+| `sql-fdw` | 0.1.0 | 1 | yes |
 | `tls` | 0.1.6 | 1 | yes |
 | `tls-client` | 0.1.1 | 1 | yes |
 | `vault-transit` | 0.1.3 | 1 | yes |

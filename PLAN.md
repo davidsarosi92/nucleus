@@ -23602,7 +23602,26 @@ has the feature), DOCS, changelog.
     `nc_catalog.foreign_servers.secured`.  A server's setting says the least
     it takes, from anyone.  Between two nucleus servers nothing changes:
     encrypted, or not sent (A13);
-  - *MySQL and MariaDB:* one module, their documented client protocol;
+  - *What they share, and `tls`:* ✅ 2026-12-27.  `modules/sql-fdw`: a
+    `Dialect` says which types are compared there as here and how a
+    condition is written; a `Link` is its protocol.  One connection holds
+    the remote transaction; a statement that comes while another's rows are
+    on their way sets the rest of them aside.  `foreign_tls` = `any`,
+    `encrypted`, `verified` is the least taken, checked at every use in one
+    place for all connectors, `http://` files included.
+  - *MySQL and MariaDB:* ✅ 2026-12-27.  `modules/mysql-fdw`, one module,
+    their documented client protocol; reads and writes.  Measured against
+    MySQL 8.4 and MariaDB 11.4: nine runs of 1 500 random questions on
+    each, the same rows in a local table, no answer different.  What that
+    took: texts are compared by their bytes, beside the collation's
+    equality for the index's sake, which a `latin1` column refuses for a
+    character it lacks (then by the bytes alone); a `FLOAT` is asked as a
+    double, else it comes with six digits; no order by a text is sent
+    (`max_sort_length`).  A deadlock's loser is rolled back whole there, so
+    nothing more is said in that transaction.  Servers that lie, scripted:
+    one that offers no TLS, answers before it, asks for the password or a
+    file.  Not done: MariaDB's `ed25519` and `parsec` logins, `RETURNING`
+    and computed `SET`s (no connector has them);
   - *ClickHouse, Trino:* over HTTP, by `nucleus-http`;
   - *SQL Server:* TDS, as Microsoft publishes it ([MS-TDS]); TLS from the
     first byte (TDS 8.0) where the server has it;

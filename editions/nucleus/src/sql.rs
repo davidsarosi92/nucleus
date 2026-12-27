@@ -1574,7 +1574,7 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
         r.add(&nucleus_local_models::LocalModels)
             .expect("the local-models module registers");
         // Federation's connectors (PLAN.md §M24): files, PostgreSQL,
-        // another nucleus.
+        // another nucleus, other systems.
         nucleus_files::connect::register(&mut r).expect("the files module registers");
         // (Checked as the options say, §M30 A13; between two nucleus
         // servers TLS 1.3 alone.)
@@ -1598,6 +1598,19 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             Box::new(|c| Ok(std::sync::Arc::new(checked(c)?.latest_only()?))),
         ))))
         .expect("the ncp-fdw module registers");
+        // Other systems (§M30 A15), their links by one rule.
+        let encryption = nucleus_mysql_fdw::Encryption {
+            verified: Some(std::sync::Arc::new(|c: &nucleus_client::Check| {
+                Ok(std::sync::Arc::new(checked(c)?) as std::sync::Arc<dyn nucleus_client::Tls>)
+            })),
+            unverified: Some(std::sync::Arc::new(
+                nucleus_tls::ClientTls::without_verification(),
+            )),
+        };
+        r.add_connector(std::sync::Arc::new(nucleus_mysql_fdw::connector(
+            encryption,
+        )))
+        .expect("the mysql-fdw module registers");
         r.add_view(std::sync::Arc::new(nucleus_server::replication::View))
             .expect("nc_catalog.replication registers");
         r.add_view(std::sync::Arc::new(nucleus_server::cluster::View))

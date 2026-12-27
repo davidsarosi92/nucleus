@@ -16,6 +16,7 @@ batch_size 1024 false
 external_roots (empty) false
 external_urls (empty) false
 foreign_secrets (empty) false
+foreign_tls any false
 login_lock_failures 10 false
 login_lock_time 15 minutes false
 model_urls (empty) false

@@ -926,6 +926,7 @@ dependencies = [
  "nucleus-local-models",
  "nucleus-mcp",
  "nucleus-mongo-compat",
+ "nucleus-mysql-fdw",
  "nucleus-ncp-fdw",
  "nucleus-ndjson",
  "nucleus-oidc",
@@ -1198,6 +1199,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-mysql-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-crypto",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls-client",
+]
+
+[[package]]
 name = "nucleus-ncp-fdw"
 version = "0.1.2"
 dependencies = [
@@ -1378,6 +1393,15 @@ dependencies = [
  "nucleus-testkit",
  "proptest",
  "regex",
+]
+
+[[package]]
+name = "nucleus-sql-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-http",
+ "nucleus-sql",
 ]
 
 [[package]]

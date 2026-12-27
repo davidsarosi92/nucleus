@@ -57,6 +57,8 @@ nucleus-signals = { version = "0.1.1", path = "modules/signals" }
 nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.1.0", path = "modules/pg-fdw" }
 nucleus-ncp-fdw = { version = "0.1.0", path = "modules/ncp-fdw" }
+nucleus-sql-fdw = { version = "0.1.0", path = "modules/sql-fdw" }
+nucleus-mysql-fdw = { version = "0.1.0", path = "modules/mysql-fdw" }
 # Regular expressions for `~`: linear-time matching, so no pattern can
 # stall the server.
 regex = "1.11.1"

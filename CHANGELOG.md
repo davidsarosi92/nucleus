@@ -51,6 +51,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `is_deferrable`, `is_deferred`.  A release before 0.5.0 refuses a table
   that has such a constraint, and writes to the tables it references; the
   others it opens as before.
+- MySQL's and MariaDB's tables as foreign tables (§M30 A15): the foreign
+  data wrapper `mysql`, read and written in one transaction with the local
+  one's; conditions, joins, aggregates sent, texts compared as here
+  whatever their collation.
+- How links to other systems are secured is one option, `tls` = `verify`
+  (the default), `unverified` or `off`, the last two an administrator's;
+  `foreign_tls` = `any`, `encrypted` or `verified` is the least the server
+  takes; weaker links are named in its log as it starts.
 - `SELECT … FOR UPDATE SKIP LOCKED` (§M30 A5), on one server: workers
   each take other rows of a table, without conflicts; under a `LIMIT` it
   goes on past the rows others hold.  `NOWAIT` fails on a row another

@@ -301,6 +301,12 @@ pub const KNOWN: &[Known] = &[
         check: source_list,
     },
     Known {
+        name: crate::foreign::LEAST,
+        default: "any",
+        description: "the least a link to another system may be: any (what its server's options say), encrypted, or verified (its certificate checked or pinned); this machine's own aside; the server's, and a database's own where it is stricter",
+        check: crate::foreign::check_least,
+    },
+    Known {
         name: ROUTINE_REACH,
         default: "remote",
         description: "how far stored functions and procedures may read, whatever their own REACH: database (this one), server (another database of the server too), remote (foreign tables, attached servers and files too)",
@@ -352,7 +358,7 @@ pub const KNOWN: &[Known] = &[
 
 /// The settings that say what a database reaches outside it, and what is
 /// recorded of it: not its owner's to change.
-const AN_ADMINISTRATORS: [&str; 12] = [
+const AN_ADMINISTRATORS: [&str; 13] = [
     "audit_statements",
     "audit_retention",
     "audit_roles",
@@ -363,6 +369,7 @@ const AN_ADMINISTRATORS: [&str; 12] = [
     "model_urls",
     "external_roots",
     "external_urls",
+    crate::foreign::LEAST,
     ROUTINE_REACH,
     crate::beside_write::SETTING,
 ];

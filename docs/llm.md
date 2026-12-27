@@ -440,15 +440,17 @@ the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
 to who needs it, give it `SET search_path = …` and an owner with few rights.
 **WARNING:** a function or procedure cannot write a foreign table (`0A000`).
 `REACH database` on one keeps it from reading other systems too (`2F004`).
-**Another database of the same server** is read by its whole name,
-`FROM shop.public.t AS s JOIN t USING (id)`: only in `FROM`, all three
-parts, never written; needs `CONNECT` there; its snapshot is its own.
+**Another database of the same server** is read and written by its whole
+name, all three parts: `FROM shop.public.t AS s JOIN t USING (id)`, `INSERT
+INTO shop.public.t …` (`UPDATE`, `DELETE`, `MERGE`, `COPY` too; no DDL);
+needs `CONNECT` there; its snapshot is its own.  A transaction writes in one
+database unless `write_databases` is `several` (`0A000`).
 With a `t` in both give aliases: `t.x` is ambiguous (`42P09`); `shop.t` is
 a schema's table, not a database's.
 A role's sessions begin with `ALTER ROLE r [IN DATABASE d] SET name =
 value`; a token is held to a database by `CREATE TOKEN … IN DATABASE d`.
 **Another server's database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
-nucleus | postgres OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
+nucleus | postgres | mysql OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
 r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
 FROM SERVER s INTO local`.  The link is encrypted and the certificate
 checked; for one of your own making give `tls_ca '<PEM>'` or `tls_pin

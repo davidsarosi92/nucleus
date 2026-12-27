@@ -1179,12 +1179,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     // Foreign servers an earlier release defined and this one refuses.
-    let refused = {
+    let (refused, weak) = {
         let txn = kv
             .begin(nucleus_kv::TxnOptions::read_only())
             .map_err(|e| e.to_string())?;
-        nucleus_sql::foreign::refused_servers(&*txn).map_err(|e| e.message)?
+        let mut weak = nucleus_sql::foreign::weak_servers(&*txn).map_err(|e| e.message)?;
+        for (_, db, store) in nucleus_sql::databases::beside(&kv).map_err(|e| e.message)? {
+            let Some(store) = store else { continue };
+            let txn = store
+                .begin(nucleus_kv::TxnOptions::read_only())
+                .map_err(|e| e.to_string())?;
+            let its = nucleus_sql::foreign::weak_servers(&*txn).map_err(|e| e.message)?;
+            weak.extend(
+                its.into_iter()
+                    .map(|(name, how)| (format!("{db}.{name}"), how)),
+            );
+        }
+        (
+            nucleus_sql::foreign::refused_servers(&*txn).map_err(|e| e.message)?,
+            weak,
+        )
     };
+    for (name, how) in weak {
+        nucleus_platform::log!(
+            "nucleus: WARNING: the link to foreign server \"{name}\" {}: ALTER SERVER, or \
+             ALTER DATABASE nucleus SET foreign_tls = 'verified' to refuse such",
+            match how {
+                "unverified" => "is encrypted for whoever answers, its certificate unchecked",
+                "if offered" => "is encrypted only if the other side offers it",
+                _ => "is not encrypted",
+            }
+        );
+    }
     for (name, e) in refused {
         nucleus_platform::log!(
             "nucleus: WARNING: foreign server \"{name}\" is not used until altered (ALTER SERVER): \

@@ -857,12 +857,19 @@ pub trait Connector: Send + Sync {
     /// offered`, `none`, `local` (not beyond this machine) or `refused`
     /// (its options are no longer taken); `None`: no server is spoken to.
     fn secured(&self, options: &Options) -> Option<&'static str> {
+        let of = |u: &str| match u.split_once("://") {
+            Some((s, _)) if s.eq_ignore_ascii_case("https") => Some("verified"),
+            Some((s, rest)) if s.eq_ignore_ascii_case("http") => {
+                Some(if loopback(rest) { "local" } else { "none" })
+            }
+            _ => None,
+        };
+        // (An object store's address is its endpoint's, not its URL's.)
+        if let Some(how) = options.get("endpoint").and_then(of) {
+            return Some(how);
+        }
         self.locations(options).iter().find_map(|l| match l {
-            Location::Url(u) => match u.split_once("://") {
-                Some((s, _)) if s.eq_ignore_ascii_case("https") => Some("verified"),
-                Some((s, _)) if s.eq_ignore_ascii_case("http") => Some("none"),
-                _ => None,
-            },
+            Location::Url(u) => of(u),
             Location::Path(_) => None,
         })
     }
@@ -1533,6 +1540,75 @@ pub fn secured(s: &Server) -> Option<&'static str> {
         Err(_) => Some("refused"),
         Ok(()) => c.secured(&o),
     }
+}
+
+/// Whether the host of `rest`, a URL after its `://`, is this machine's
+/// loopback.
+fn loopback(rest: &str) -> bool {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = match host.strip_prefix('[') {
+        Some(h) => h.split(']').next().unwrap_or(h),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || (host.parse::<std::net::IpAddr>()).is_ok_and(|a| a.to_canonical().is_loopback())
+}
+
+/// The setting: the least a link to another system may be (`any`,
+/// `encrypted`, `verified`).
+pub const LEAST: &str = "foreign_tls";
+
+/// [`LEAST`]'s value checked, as it is kept.
+pub(crate) fn check_least(v: &str) -> Result<String> {
+    match v.to_ascii_lowercase().as_str() {
+        v @ ("any" | "encrypted" | "verified") => Ok(v.to_string()),
+        _ => Err(Error::invalid_parameter("any, encrypted or verified")),
+    }
+}
+
+/// Refuses a link secured `how` where [`LEAST`], the server's or this
+/// database's, asks for more: from anyone, whoever wrote its options.
+fn secured_enough(txn: &dyn KvTxn, how: Option<&str>, to: &str) -> Result<()> {
+    let have = match how {
+        None | Some("local" | "verified" | "pinned") => return Ok(()),
+        Some("unverified") => 1,
+        Some(_) => 0,
+    };
+    let server = crate::databases::at_home(txn, |t| crate::dbsettings::set_to(t, LEAST))?;
+    let own = crate::dbsettings::set_to(txn, LEAST)?;
+    let least = |v: &Option<String>| match v.as_deref() {
+        Some("verified") => 2,
+        Some("encrypted") => 1,
+        _ => 0,
+    };
+    let (whose, least) = match (least(&server), least(&own)) {
+        (s, o) if s >= o => ("the server's", s),
+        (_, o) => ("this database's", o),
+    };
+    if have >= least {
+        return Ok(());
+    }
+    Err(Error::insufficient_privilege(format!(
+        "the link to {to} is not secured enough: {whose} setting {LEAST} is {}",
+        if least == 2 { "verified" } else { "encrypted" }
+    ))
+    .with_hint(
+        "ALTER SERVER … OPTIONS (SET tls 'verify'), with tls_ca or tls_pin for a certificate of \
+         your own.",
+    ))
+}
+
+/// The servers beyond this machine whose link is encrypted for whoever
+/// answers, or not at all, and how.
+pub fn weak_servers(txn: &dyn KvTxn) -> Result<Vec<(String, &'static str)>> {
+    Ok(servers(txn)?
+        .into_iter()
+        .filter_map(|s| match secured(&s)? {
+            how @ ("unverified" | "if offered" | "none") => Some((s.name, how)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// The servers whose options are no longer taken, and why: defined by an
@@ -2433,6 +2509,10 @@ fn context<'a>(
     admin: bool,
 ) -> Result<Context<'a>> {
     crate::access::may_reach(crate::access::Reach::Remote, "another system or a file")?;
+    if let how @ Some(_) = c.secured(options) {
+        let to = shown_address(c, options).unwrap_or_else(|| c.name().to_string());
+        secured_enough(call.txn(), how, &to)?;
+    }
     let name = match options.get("secret") {
         Some(s) => Some(s.to_string()),
         None => scoped_secret(call.txn(), &c.locations(options))?,
