@@ -136,6 +136,7 @@ pub mod rangetypes;
 pub mod regression;
 mod renewal;
 pub mod retype;
+pub mod role_settings;
 pub mod roles;
 pub mod rules;
 pub mod sample;

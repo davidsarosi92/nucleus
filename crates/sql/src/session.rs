@@ -431,6 +431,11 @@ pub struct Session {
     /// The `search_path` the client asked for as it connected
     /// ([`Session::start_search_path`]): what `RESET` goes back to.
     start_path: Option<String>,
+    /// What its role's sessions begin with ([`crate::role_settings`]), and
+    /// what `RESET` goes back to.
+    begins: BTreeMap<String, String>,
+    /// As the login left it ([`Session::reuse`]).
+    begun: Begun,
     /// The next statement's text, for the audit log ([`Session::note_text`]).
     text: Option<String>,
     /// Whether its statements go to the audit log (not a session of the
@@ -550,6 +555,10 @@ fn switch(name: &str, value: &str) -> Result<bool> {
     }
 }
 
+/// A session's settings, default isolation and default read-only as its
+/// login left them.
+type Begun = (BTreeMap<String, String>, IsolationLevel, bool);
+
 /// Whether a statement changes the database in transactions of its own,
 /// outside the one its session would begin for it.  (`SYNC` looks itself:
 /// a device may read through one that writes nothing.  `VACUUM` and
@@ -583,6 +592,7 @@ fn server_wide(stmt: &Statement) -> bool {
     match stmt {
         Statement::CreateRole { .. }
         | Statement::AlterRole { .. }
+        | Statement::AlterRoleSet(_)
         | Statement::RenameRole { .. }
         | Statement::DropRole { .. }
         | Statement::GrantRole { .. }
@@ -721,6 +731,8 @@ impl Session {
             text: None,
             planned_text: None,
             start_path: None,
+            begins: BTreeMap::new(),
+            begun: (BTreeMap::new(), IsolationLevel::Snapshot, false),
             audited: true,
             catalog: Default::default(),
             catalog_who: Arc::new(crate::access::Who::system()),
@@ -742,6 +754,15 @@ impl Session {
     pub fn login(&mut self, user: &str) -> Result<()> {
         let txn = self.kv.begin(TxnOptions::read_only())?;
         let who = Arc::new(crate::roles::login_identity(&*txn, user)?);
+        let number = crate::databases::number(self.kv.instance());
+        if !who.ceiling.admits_database(number) {
+            return Err(match number {
+                0 => Error::insufficient_privilege(
+                    "permission denied: the token is held to other databases",
+                ),
+                _ => crate::databases::unknown(&crate::databases::here(&*txn)?),
+            });
+        }
         // CONNECT on the database (PUBLIC has it unless revoked).
         let database = crate::databases::here(&*txn)?;
         crate::access::with_who(&who, || {
@@ -760,9 +781,63 @@ impl Session {
             }
             _ => e,
         })?;
+        self.begins = crate::role_settings::of(&*txn, &who.user)?;
         self.login = who;
         self.who = self.login.clone();
+        self.start_path = None;
+        self.begin_again();
+        self.begun = (
+            self.settings.clone(),
+            self.default_isolation,
+            self.default_read_only,
+        );
         Ok(())
+    }
+
+    /// The settings as the login's role begins with them.  One that no
+    /// longer holds (its value one of another release's) is left out.
+    fn begin_again(&mut self) {
+        self.settings.clear();
+        self.set_path(None);
+        self.default_isolation = IsolationLevel::Snapshot;
+        self.default_read_only = false;
+        for (name, value) in self.begins.clone() {
+            if let Err(e) = self.begin_with(&name, &value) {
+                nucleus_platform::log!(
+                    "nucleus: role {}: the setting {name} is left out: {}",
+                    self.login.user,
+                    e.message
+                );
+            }
+        }
+    }
+
+    /// Sets what a session begins with.
+    fn begin_with(&mut self, name: &str, value: &str) -> Result<()> {
+        if name == schemas::SEARCH_PATH {
+            // (What a client asks for as it connects comes later, over it.)
+            self.start_path = Some(value.to_string());
+            self.set_path(None);
+            return Ok(());
+        }
+        if name == DEFAULT_READ_ONLY {
+            self.set_default_read_only(switch(name, value)?);
+            return Ok(());
+        }
+        self.set(name, value)
+    }
+
+    /// Whether a session can begin with what `c` sets.
+    fn may_begin_with(&self, c: &crate::role_settings::Change) -> Result<()> {
+        let (Some(name), Some(value)) = (&c.name, &c.value) else {
+            return Ok(());
+        };
+        if [READ_ONLY, READ_AS_OF, TRACEPARENT, REQUEST_ID].contains(&name.as_str()) {
+            return Err(Error::cant_change(format!(
+                "parameter \"{name}\" is one session's own, not a role's"
+            )));
+        }
+        Session::with_registry(self.kv.clone(), self.registry.clone()).begin_with(name, value)
     }
 
     /// Logs the session in as an identity provider's subject
@@ -814,9 +889,9 @@ impl Session {
     /// `false`: not to be reused.
     pub fn reuse(&mut self) -> bool {
         let clean = self.block.is_none()
-            && self.settings.is_empty()
-            && self.default_isolation == IsolationLevel::Snapshot
-            && !self.default_read_only
+            && self.settings == self.begun.0
+            && self.default_isolation == self.begun.1
+            && self.default_read_only == self.begun.2
             && Arc::ptr_eq(&self.who, &self.login)
             && self.live.is_empty()
             && self.presented.is_empty();
@@ -847,10 +922,7 @@ impl Session {
                 "DISCARD ALL cannot run inside a transaction block",
             ));
         }
-        self.settings.clear();
-        self.set_path(None);
-        self.default_isolation = IsolationLevel::Snapshot;
-        self.default_read_only = false;
+        self.begin_again();
         self.who = self.login.clone();
         self.live = Default::default();
         self.prepared = Default::default();
@@ -1120,6 +1192,11 @@ impl Session {
         self.settings
             .get("timezone")
             .map_or(crate::tz::Tz::UTC, |s| crate::tz::of_setting(s))
+    }
+
+    /// The `TimeZone` setting as it was given, if it was.
+    pub fn time_zone_setting(&self) -> Option<&str> {
+        self.settings.get("timezone").map(String::as_str)
     }
 
     /// Sets the session's time zone (a client's start-up `TimeZone`):
@@ -1592,6 +1669,108 @@ impl Session {
         self.set_path(None);
     }
 
+    /// `SET name = value`, of a setting that is no transaction's.
+    fn set(&mut self, name: &str, value: &str) -> Result<()> {
+        // (`DEFAULT`: as the role's sessions begin.)
+        if value.eq_ignore_ascii_case("default")
+            && let Some(value) = self.begins.get(name).cloned()
+            && !name.contains('.')
+            && !value.eq_ignore_ascii_case("default")
+        {
+            return self.set(name, &value);
+        }
+        if crate::access::CONTEXT_SETTINGS.contains(&name) {
+            return Err(Error::cant_change(format!(
+                "parameter \"{name}\" cannot be changed: it is how the session connected"
+            )));
+        }
+        if name.starts_with(crate::access::CLAIMS) {
+            return Err(Error::cant_change(format!(
+                "parameter \"{name}\" cannot be changed: it is a claim of the login"
+            )));
+        }
+        if name == "work_mem" {
+            crate::dbsettings::memory(value)?;
+        }
+        if name == "lock_timeout" {
+            if value.eq_ignore_ascii_case("default") {
+                self.settings.remove("lock_timeout");
+                return Ok(());
+            }
+            crate::dbsettings::duration(value)?;
+        }
+        if name == "timezone" {
+            // `DEFAULT` / `LOCAL`: UTC, the server's.
+            if ["default", "local"].contains(&value.to_ascii_lowercase().as_str()) {
+                self.settings.remove("timezone");
+                return Ok(());
+            }
+            if crate::tz::setting_zone(value).is_none() {
+                return Err(Error::invalid_parameter(format!(
+                    "invalid value for parameter \"TimeZone\": \"{value}\""
+                ))
+                .with_hint(
+                    "A zone's name (Europe/Budapest), UTC, or a POSIX string (UTC+3, EST5EDT).",
+                ));
+            }
+        }
+        if name == TRACEPARENT
+            && !value.is_empty()
+            && nucleus_platform::trace::parse_traceparent(value).is_none()
+        {
+            return Err(Error::invalid_parameter(
+                "traceparent is a W3C trace context: 00-<32 hex>-<16 hex>-<2 hex>",
+            ));
+        }
+        if name == REQUEST_ID && (value.len() > 200 || value.chars().any(char::is_control)) {
+            return Err(Error::invalid_parameter(
+                "a request id is at most 200 bytes, on one line",
+            ));
+        }
+        if name == crate::notices::CLIENT_MIN_MESSAGES {
+            if value.eq_ignore_ascii_case("default") {
+                self.settings.remove(name);
+                return Ok(());
+            }
+            if crate::notices::Level::least(value).is_none() {
+                return Err(Error::invalid_parameter(format!(
+                    "invalid value for parameter \"{name}\": \"{value}\""
+                ))
+                .with_hint(
+                    "Available values: debug5, debug4, debug3, debug2, debug1, log, \
+                     notice, warning, error.",
+                ));
+            }
+        }
+        if name == "batch_size" {
+            crate::dbsettings::batch(value)?;
+        }
+        if name == "parallel_workers" {
+            crate::dbsettings::workers(value)?;
+        }
+        if name == crate::hnsw::EF_SEARCH_SETTING {
+            crate::hnsw::check_ef_search(value)?;
+        }
+        if name == crate::embedding::PENDING_SETTING {
+            crate::embedding::PendingRows::parse(value)?;
+        }
+        if name == "default_transaction_isolation" || name == "transaction_isolation" {
+            self.default_isolation = match value.to_ascii_lowercase().trim_matches('\'') {
+                "serializable" => IsolationLevel::Serializable,
+                "repeatable read" | "read committed" | "read uncommitted" | "snapshot" => {
+                    IsolationLevel::Snapshot
+                }
+                v => {
+                    return Err(Error::invalid_parameter(format!(
+                        "invalid value for parameter \"{name}\": \"{v}\""
+                    )));
+                }
+            };
+        }
+        self.settings.insert(name.to_string(), value.to_string());
+        Ok(())
+    }
+
     /// The session's `search_path` from now on (`None`: the one it
     /// started with, else the default).
     fn set_path(&mut self, path: Option<String>) {
@@ -1762,6 +1941,27 @@ impl Session {
         {
             return Err(crate::access::read_only_here());
         }
+        if let Statement::AlterRoleSet(c) = stmt {
+            self.may_begin_with(c)?;
+        }
+        // (`ON TABLE t` here is this database's `t`.)
+        let held;
+        let stmt = match stmt {
+            Statement::CreateToken {
+                databases: None,
+                tables: Some(_),
+                ..
+            } if crate::databases::number(self.kv.instance()) != 0 => {
+                let here = crate::databases::here(&*self.kv.begin(TxnOptions::read_only())?)?;
+                let mut token = stmt.clone();
+                if let Statement::CreateToken { databases, .. } = &mut token {
+                    *databases = Some(vec![here]);
+                }
+                held = token;
+                &held
+            }
+            stmt => stmt,
+        };
         if let Some(there) = self.kept_elsewhere(stmt)? {
             if self.block.is_some() {
                 return Err(Error::active_txn(
@@ -2390,96 +2590,7 @@ impl Session {
                 self.run_statement(&Statement::SetTransaction(mode), params, sink)
             }
             Statement::Set { name, value } => {
-                if crate::access::CONTEXT_SETTINGS.contains(&name.as_str()) {
-                    return Err(Error::cant_change(format!(
-                        "parameter \"{name}\" cannot be changed: it is how the session connected"
-                    )));
-                }
-                if name.starts_with(crate::access::CLAIMS) {
-                    return Err(Error::cant_change(format!(
-                        "parameter \"{name}\" cannot be changed: it is a claim of the login"
-                    )));
-                }
-                if name == "work_mem" {
-                    crate::dbsettings::memory(value)?;
-                }
-                if name == "lock_timeout" {
-                    if value.eq_ignore_ascii_case("default") {
-                        self.settings.remove("lock_timeout");
-                        return Ok(Output::Command("SET".into()));
-                    }
-                    crate::dbsettings::duration(value)?;
-                }
-                if name == "timezone" {
-                    // `DEFAULT` / `LOCAL`: UTC, the server's.
-                    if ["default", "local"].contains(&value.to_ascii_lowercase().as_str()) {
-                        self.settings.remove("timezone");
-                        return Ok(Output::Command("SET".into()));
-                    }
-                    if crate::tz::setting_zone(value).is_none() {
-                        return Err(Error::invalid_parameter(format!(
-                            "invalid value for parameter \"TimeZone\": \"{value}\""
-                        ))
-                        .with_hint(
-                            "A zone's name (Europe/Budapest), UTC, or a POSIX string (UTC+3, EST5EDT).",
-                        ));
-                    }
-                }
-                if name == TRACEPARENT
-                    && !value.is_empty()
-                    && nucleus_platform::trace::parse_traceparent(value).is_none()
-                {
-                    return Err(Error::invalid_parameter(
-                        "traceparent is a W3C trace context: 00-<32 hex>-<16 hex>-<2 hex>",
-                    ));
-                }
-                if name == REQUEST_ID && (value.len() > 200 || value.chars().any(char::is_control))
-                {
-                    return Err(Error::invalid_parameter(
-                        "a request id is at most 200 bytes, on one line",
-                    ));
-                }
-                if name == crate::notices::CLIENT_MIN_MESSAGES {
-                    if value.eq_ignore_ascii_case("default") {
-                        self.settings.remove(name);
-                        return Ok(Output::Command("SET".into()));
-                    }
-                    if crate::notices::Level::least(value).is_none() {
-                        return Err(Error::invalid_parameter(format!(
-                            "invalid value for parameter \"{name}\": \"{value}\""
-                        ))
-                        .with_hint(
-                            "Available values: debug5, debug4, debug3, debug2, debug1, log, \
-                             notice, warning, error.",
-                        ));
-                    }
-                }
-                if name == "batch_size" {
-                    crate::dbsettings::batch(value)?;
-                }
-                if name == "parallel_workers" {
-                    crate::dbsettings::workers(value)?;
-                }
-                if name == crate::hnsw::EF_SEARCH_SETTING {
-                    crate::hnsw::check_ef_search(value)?;
-                }
-                if name == crate::embedding::PENDING_SETTING {
-                    crate::embedding::PendingRows::parse(value)?;
-                }
-                if name == "default_transaction_isolation" || name == "transaction_isolation" {
-                    self.default_isolation = match value.to_ascii_lowercase().trim_matches('\'') {
-                        "serializable" => IsolationLevel::Serializable,
-                        "repeatable read" | "read committed" | "read uncommitted" | "snapshot" => {
-                            IsolationLevel::Snapshot
-                        }
-                        v => {
-                            return Err(Error::invalid_parameter(format!(
-                                "invalid value for parameter \"{name}\": \"{v}\""
-                            )));
-                        }
-                    };
-                }
-                self.settings.insert(name.clone(), value.clone());
+                self.set(name, value)?;
                 Ok(Output::Command("SET".into()))
             }
             Statement::Prepare {
@@ -2542,15 +2653,15 @@ impl Session {
                         if n == DEFAULT_READ_ONLY {
                             self.default_read_only = false;
                         }
+                        if let Some(value) = self.begins.get(n).cloned() {
+                            self.begin_with(n, &value)?;
+                        }
                     }
                     None => {
-                        self.settings.clear();
-                        self.set_path(None);
+                        self.begin_again();
                         if let Some(b) = &mut self.block {
                             b.path.after = None;
                         }
-                        self.default_isolation = IsolationLevel::Snapshot;
-                        self.default_read_only = false;
                     }
                 }
                 Ok(Output::Command("RESET".into()))
@@ -5697,10 +5808,15 @@ pub(crate) fn execute_statement(
             }
             Output::Command(crate::roles::run(txn, stmt)?)
         }
+        Statement::AlterRoleSet(c) => {
+            crate::role_settings::change(txn, c)?;
+            Output::Command("ALTER ROLE".into())
+        }
         Statement::CreateToken {
             name,
             role,
             read_only,
+            databases,
             tables,
             valid_until,
             budget,
@@ -5709,8 +5825,11 @@ pub(crate) fn execute_statement(
                 txn,
                 name,
                 role.as_deref(),
-                *read_only,
-                tables.as_deref(),
+                &crate::tokens::HeldTo {
+                    read_only: *read_only,
+                    databases: databases.as_deref(),
+                    tables: tables.as_deref(),
+                },
                 valid_until.as_deref(),
                 budget.clone(),
             )?;

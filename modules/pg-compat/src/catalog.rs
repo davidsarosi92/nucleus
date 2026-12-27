@@ -34,7 +34,7 @@
 //! Unique indexes named `…_key` (the names UNIQUE constraints get) are shown
 //! as constraints.  Everything belongs to one role, `nucleus` (oid 10).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -546,6 +546,11 @@ const DEFS: &[Def] = &[
             ("datcollversion", T),
             ("datacl", TA),
         ],
+    },
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_db_role_setting",
+        cols: &[("setdatabase", I), ("setrole", I), ("setconfig", TA)],
     },
     Def {
         ns: NS_CATALOG,
@@ -2705,8 +2710,21 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("rolbypassrls", Value::Bool(true)),
                 ]));
             }
+            let settings = nucleus_sql::ext::role_settings::visible(txn)?;
             for role in roles {
+                let config: Vec<Value> = settings
+                    .iter()
+                    .filter(|(s, _)| s.database.is_none() && s.role.as_ref() == Some(&role.name))
+                    .map(|(s, _)| text(format!("{}={}", s.name, s.value)))
+                    .collect();
                 out.push(r(&[
+                    (
+                        "rolconfig",
+                        match config.is_empty() {
+                            true => Value::Null,
+                            false => Value::Array(config),
+                        },
+                    ),
                     ("oid", int(role_oid(&role.name))),
                     ("rolname", text(&role.name)),
                     ("rolsuper", Value::Bool(role.superuser)),
@@ -2759,6 +2777,29 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("dattablespace", int(1663)),
                     ("datcollate", text("C")),
                     ("datctype", text("C")),
+                ]));
+            }
+        }
+        "pg_db_role_setting" => {
+            // (0: every database, every role.)
+            let ids: BTreeMap<u64, i64> = nucleus_sql::ext::databases::visible(txn)?
+                .into_iter()
+                .filter_map(|(_, d)| d.map(|d| (d.id, database_oid(&d))))
+                .chain([(0, DATABASE_OID)])
+                .collect();
+            let mut of: BTreeMap<(i64, i64), Vec<Value>> = BTreeMap::new();
+            for (s, _) in nucleus_sql::ext::role_settings::visible(txn)? {
+                let database = s.database.and_then(|id| ids.get(&id)).copied();
+                let role = s.role.as_deref().map_or(0, role_oid);
+                of.entry((database.unwrap_or(0), role))
+                    .or_default()
+                    .push(text(format!("{}={}", s.name, s.value)));
+            }
+            for ((database, role), config) in of {
+                out.push(r(&[
+                    ("setdatabase", int(database)),
+                    ("setrole", int(role)),
+                    ("setconfig", Value::Array(config)),
                 ]));
             }
         }

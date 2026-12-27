@@ -65,6 +65,15 @@ pub(crate) struct Snapshot {
 
 /// Whether the current role may enter database `name`, as `txn`'s sees it.
 pub(crate) fn may_enter(txn: &dyn KvTxn, name: &str) -> Result<bool> {
+    let who = crate::access::current();
+    if who.ceiling.databases.is_some() {
+        match crate::databases::id_of(txn, name) {
+            Ok(id) if who.ceiling.admits_database(id) => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.code == "3D000" => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
     Checker::new().has(txn, Kind::Database, name, CONNECT, None)
 }
 

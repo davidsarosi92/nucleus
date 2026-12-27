@@ -73,6 +73,7 @@ pub use crate::inet::Net;
 /// writer `jsonb`'s text is made by — for a module that writes JSON.
 pub use crate::json::text::write_str as json_string;
 pub use crate::parser::{parse, parse_with_text};
+pub use crate::role_settings;
 pub use crate::secrets::Revealed;
 pub use crate::session::{OutColumn, Output, Session, Sink, TxnStatus, command_tag, read_only};
 /// The sessions, what each runs, and stopping one.

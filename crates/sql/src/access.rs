@@ -168,6 +168,9 @@ pub struct Ceiling {
     pub read_only: bool,
     /// The only tables it may touch (`None`: any); none may be created.
     pub tables: Option<std::collections::BTreeSet<String>>,
+    /// The only databases of the server it may enter or read, by number, 0
+    /// the main one (`None`: any its role may).
+    pub databases: Option<std::collections::BTreeSet<u64>>,
     /// Only what this role may do as well (an access rule's `AS ROLE`).
     pub as_role: Option<String>,
     /// The longest a statement may run (µs).
@@ -181,6 +184,11 @@ pub struct Ceiling {
 }
 
 impl Ceiling {
+    /// Whether it lets database `id` be entered.
+    pub fn admits_database(&self, id: u64) -> bool {
+        self.databases.as_ref().is_none_or(|d| d.contains(&id))
+    }
+
     /// Whether it lets `table` be touched.
     pub fn admits_table(&self, table: &str) -> bool {
         self.tables.as_ref().is_none_or(|t| t.contains(table))

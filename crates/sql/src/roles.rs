@@ -397,7 +397,7 @@ use crate::ast::{RoleOption, Statement};
 
 /// What the current role may do to roles: everything (an administrator),
 /// or non-administrator roles (`CREATEROLE`).
-fn may_manage(txn: &dyn KvTxn, target_superuser: bool) -> Result<()> {
+pub(crate) fn may_manage(txn: &dyn KvTxn, target_superuser: bool) -> Result<()> {
     let who = access::current();
     if who.superuser {
         return Ok(());
@@ -611,7 +611,14 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
             for m in members {
                 let rename = |n: &String| if n == name { to.clone() } else { n.clone() };
                 if m.role == *name || m.member == *name {
-                    add_member(txn, &rename(&m.role), &rename(&m.member), m.admin_option)?;
+                    // (Its `WHEN` condition with it.)
+                    put_member(
+                        txn,
+                        &rename(&m.role),
+                        &rename(&m.member),
+                        m.admin_option,
+                        m.condition.as_deref(),
+                    )?;
                 }
             }
             for mut t in crate::catalog::tables(&*txn)? {
@@ -631,6 +638,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
             crate::foreign::rename_role(txn, name, to)?;
             crate::privileges::rename_grantee(txn, name, to)?;
             crate::tokens::rename_role(txn, name, to)?;
+            crate::role_settings::rename_role(txn, name, to)?;
             crate::rules::rename_role(txn, name, to)?;
             Ok("ALTER ROLE".into())
         }
@@ -658,6 +666,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                     )));
                 }
                 crate::tokens::forget_role(txn, name)?;
+                crate::role_settings::forget_role(txn, name)?;
                 crate::rules::forget_role(txn, name)?;
                 drop(txn, name)?;
             }

@@ -1079,3 +1079,231 @@ fn an_encrypted_databases_rows_are_not_read_into_one_in_the_clear() {
         ["2"]
     );
 }
+
+/// `ALTER ROLE … [IN DATABASE …] SET`: the nearest wins, `RESET` and
+/// `DISCARD ALL` go back to it, a session may set another.
+#[test]
+fn a_roles_sessions_begin_with_its_settings() {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(
+        &mut root,
+        "CREATE DATABASE shop OWNER ann; CREATE DATABASE store OWNER ann; \
+         ALTER ROLE ALL SET app.a = 'all'; \
+         ALTER ROLE ALL SET app.b = 'all'; \
+         ALTER ROLE ALL SET app.c = 'all'; \
+         ALTER ROLE ALL SET app.d = 'all'; \
+         ALTER ROLE ALL IN DATABASE shop SET app.b = 'shop'; \
+         ALTER ROLE ALL IN DATABASE shop SET app.c = 'shop'; \
+         ALTER ROLE ALL IN DATABASE shop SET app.d = 'shop'; \
+         ALTER ROLE ann SET app.c = 'ann'; \
+         ALTER ROLE ann SET app.d = 'ann'; \
+         ALTER ROLE ann IN DATABASE shop SET app.d = 'ann in shop'; \
+         ALTER ROLE ann IN DATABASE shop SET search_path = app, public; \
+         ALTER ROLE ann IN DATABASE shop SET work_mem = '8MB'; \
+         ALTER ROLE ann IN DATABASE store SET default_transaction_read_only = on",
+    );
+    let four = "SELECT current_setting('app.a'), current_setting('app.b'), \
+                current_setting('app.c'), current_setting('app.d')";
+    let mut shop = s.enter("ann", "shop");
+    assert_eq!(rows(&mut shop, four), ["all|shop|ann|ann in shop"]);
+    let mut store = s.enter("ann", "store");
+    assert_eq!(rows(&mut store, four), ["all|all|ann|ann"]);
+    assert_eq!(code(&mut store, "CREATE TABLE t (id int)"), "25006");
+    run(&mut store, "SET default_transaction_read_only = off");
+    run(&mut store, "CREATE TABLE t (id int)");
+    run(&mut store, "RESET default_transaction_read_only");
+    assert_eq!(code(&mut store, "CREATE TABLE u (id int)"), "25006");
+
+    run(&mut shop, "CREATE SCHEMA app; CREATE TABLE t (id int)");
+    assert_eq!(
+        rows(&mut shop, "SELECT count(*) FROM app.t"),
+        ["0"],
+        "made along the role's search_path"
+    );
+    // Another for this session, and back.
+    for back in ["RESET app.d", "RESET ALL", "DISCARD ALL"] {
+        run(
+            &mut shop,
+            "SET app.d = 'mine'; SET search_path = public; SET work_mem = '1MB'",
+        );
+        assert_eq!(rows(&mut shop, "SELECT current_setting('app.d')"), ["mine"]);
+        run(&mut shop, back);
+        assert_eq!(
+            rows(&mut shop, "SELECT current_setting('app.d')"),
+            ["ann in shop"],
+            "{back}"
+        );
+    }
+    assert_eq!(rows(&mut shop, "SHOW work_mem"), ["8MB"]);
+    run(&mut shop, "SET work_mem = '1MB'; SET work_mem TO DEFAULT");
+    assert_eq!(rows(&mut shop, "SHOW work_mem"), ["8MB"]);
+    assert_eq!(rows(&mut shop, "SHOW search_path"), ["app, public"]);
+    // Kept for its caller's next request, as a login left it.
+    assert!(shop.reuse());
+    run(&mut shop, "SET app.d = 'mine'");
+    assert!(!shop.reuse());
+
+    // Seen by whom they concern.
+    let mine = "SELECT coalesce(role, '-'), coalesce(database, '-'), value \
+                FROM nc_catalog.role_settings WHERE name = 'app.d' ORDER BY 1, 2";
+    assert_eq!(
+        rows(&mut shop, mine),
+        [
+            "-|-|all",
+            "-|shop|shop",
+            "ann|-|ann",
+            "ann|shop|ann in shop"
+        ]
+    );
+    let mut bob = s.enter("bob", "nucleus");
+    assert_eq!(rows(&mut bob, mine), ["-|-|all"]);
+    // A role its own, no one else's; a database's owner every role's there.
+    run(&mut bob, "ALTER ROLE bob SET app.d = 'bob'");
+    assert_eq!(code(&mut bob, "ALTER ROLE ann SET app.d = 'x'"), "42501");
+    assert_eq!(code(&mut bob, "ALTER ROLE ALL SET app.d = 'x'"), "42501");
+    let q = "ALTER ROLE ALL IN DATABASE shop SET app.d = 'x'";
+    assert_eq!(code(&mut bob, q), "42501");
+    run(&mut shop, "ALTER ROLE ALL IN DATABASE shop RESET app.d");
+    // What no session takes is refused as it is said.
+    for (sql, expected) in [
+        ("ALTER ROLE bob SET work_mem = 'lots'", "22023"),
+        ("ALTER ROLE bob SET timezone = 'Nowhere/Town'", "22023"),
+        ("ALTER ROLE bob SET read_as_of = 'x'", "55P02"),
+        ("ALTER ROLE nobody SET work_mem = '1MB'", "42704"),
+        (
+            "ALTER ROLE bob IN DATABASE nope SET work_mem = '1MB'",
+            "3D000",
+        ),
+        ("ALTER ROLE bob SET ROLE root", "42601"),
+        ("ALTER ROLE bob IN DATABASE shop CREATEDB", "42601"),
+    ] {
+        assert_eq!(code(&mut root, sql), expected, "{sql}");
+    }
+
+    // Renamed, they stay; dropped, they are gone.
+    drop((shop, store));
+    run(
+        &mut root,
+        "GRANT CONNECT ON DATABASE shop TO bob; \
+         ALTER ROLE bob IN DATABASE shop SET app.d = 'bob in shop'; \
+         ALTER DATABASE shop RENAME TO market; ALTER ROLE bob RENAME TO rob",
+    );
+    let here = "SELECT current_setting('app.d')";
+    assert_eq!(rows(&mut s.enter("rob", "market"), here), ["bob in shop"]);
+    run(&mut root, "ALTER ROLE rob IN DATABASE market RESET ALL");
+    assert_eq!(rows(&mut s.enter("rob", "market"), here), ["bob"]);
+    run(&mut root, "DROP DATABASE market; DROP ROLE rob");
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT DISTINCT coalesce(role, '-'), coalesce(database, '-') \
+             FROM nc_catalog.role_settings ORDER BY 1, 2"
+        ),
+        ["-|-", "ann|-", "ann|store"]
+    );
+}
+
+/// A token enters the databases it is held to, reads no other from there,
+/// and its tables are one database's.
+#[test]
+fn a_token_is_held_to_databases() {
+    let (s, mut root) = two_shops();
+    let token = |by: &mut Session, sql: &str| {
+        let made = rows(by, sql).pop().unwrap();
+        made.split('|').nth(1).unwrap().to_string()
+    };
+    let shop = token(&mut root, "CREATE TOKEN a FOR root IN DATABASE shop");
+    let both = token(
+        &mut root,
+        "CREATE TOKEN b FOR root READ ONLY IN DATABASE nucleus, shop",
+    );
+    let count = "SELECT count(*) FROM shop.public.t";
+    let mut in_shop = s.enter(&shop, "shop");
+    assert_eq!(rows(&mut in_shop, "SELECT count(*) FROM t"), ["2"]);
+    assert_eq!(s.refused(&shop, "store").code, "3D000");
+    assert_eq!(s.refused(&shop, "nucleus").code, "42501");
+    assert_eq!(
+        code(&mut in_shop, "SELECT * FROM store.public.t"),
+        "3D000",
+        "nor read from the one it may enter"
+    );
+    assert_eq!(
+        rows(&mut in_shop, "SELECT name FROM nc_catalog.databases"),
+        ["shop"]
+    );
+    let mut at_home = s.enter(&both, "nucleus");
+    assert_eq!(rows(&mut at_home, count), ["2"]);
+    assert_eq!(code(&mut at_home, "SELECT * FROM store.public.t"), "3D000");
+    assert_eq!(s.refused(&both, "store").code, "3D000");
+    assert_eq!(
+        rows(
+            &mut root,
+            "SELECT name, databases FROM nc_catalog.tokens ORDER BY 1"
+        ),
+        ["a|{shop}", "b|{nucleus,shop}"]
+    );
+    // It makes no other, nor changes what its role's sessions begin with.
+    assert_eq!(code(&mut in_shop, "CREATE TOKEN c"), "42501");
+    assert_eq!(
+        code(&mut in_shop, "ALTER ROLE root SET app.x = '1'"),
+        "42501"
+    );
+
+    // `ON TABLE` made in a database is that one's table, not the main
+    // one's of the name.
+    let mut there = s.enter("root", "shop");
+    run(&mut there, "CREATE TABLE only_here (id int)");
+    run(&mut root, "CREATE TABLE only_home (id int)");
+    let one = token(&mut there, "CREATE TOKEN c FOR root ON TABLE only_here, t");
+    assert_eq!(
+        code(&mut there, "CREATE TOKEN d FOR root ON TABLE only_home"),
+        "42P01"
+    );
+    assert_eq!(s.refused(&one, "nucleus").code, "42501");
+    assert_eq!(s.refused(&one, "store").code, "3D000");
+    let mut held = s.enter(&one, "shop");
+    assert_eq!(rows(&mut held, "SELECT count(*) FROM only_here"), ["0"]);
+    // Renamed with its table; one dropped is not another of the name.
+    run(
+        &mut there,
+        "ALTER TABLE only_here RENAME TO here; DROP TABLE t; CREATE TABLE t (id int)",
+    );
+    let mut again = s.enter(&one, "shop");
+    assert_eq!(rows(&mut again, "SELECT count(*) FROM here"), ["0"]);
+    assert_eq!(code(&mut again, "SELECT * FROM t"), "42501");
+    // One held to tables from before there were others: the main one's.
+    let old = token(&mut root, "CREATE TOKEN e FOR root ON TABLE only_home");
+    s.enter(&old, "nucleus");
+    assert_eq!(s.refused(&old, "shop").code, "3D000");
+    // A database its maker may not enter is not told of.
+    let mut bob = s.enter("bob", "nucleus");
+    assert_eq!(code(&mut bob, "CREATE TOKEN f IN DATABASE shop"), "3D000");
+    assert_eq!(code(&mut bob, "CREATE TOKEN f IN DATABASE nope"), "3D000");
+
+    // The database gone, the token enters none.
+    drop((in_shop, there, held, again, at_home));
+    run(&mut root, "DROP DATABASE shop; CREATE DATABASE shop");
+    assert_eq!(s.refused(&shop, "shop").code, "3D000");
+    s.enter(&both, "nucleus");
+}
+
+/// A role renamed keeps the conditions its memberships hold under.
+#[test]
+fn a_conditional_membership_survives_a_rename() {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(
+        &mut root,
+        "CREATE TABLE t (id int); CREATE ROLE readers; GRANT SELECT ON t TO readers; \
+         GRANT readers TO ann WHEN (front_end = 'console')",
+    );
+    let mut ann = s.enter("ann", "nucleus");
+    assert_eq!(code(&mut ann, "SELECT * FROM t"), "42501");
+    run(
+        &mut root,
+        "ALTER ROLE ann RENAME TO anna; ALTER ROLE readers RENAME TO reading",
+    );
+    let mut anna = s.enter("anna", "nucleus");
+    assert_eq!(code(&mut anna, "SELECT * FROM t"), "42501");
+}

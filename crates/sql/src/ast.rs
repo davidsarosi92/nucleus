@@ -557,6 +557,8 @@ pub enum Statement {
         /// The options it changes.
         options: Vec<RoleOption>,
     },
+    /// `ALTER ROLE name | ALL [IN DATABASE d] SET … | RESET …`.
+    AlterRoleSet(crate::role_settings::Change),
     /// `ALTER ROLE name RENAME TO new`.
     RenameRole {
         /// The role.
@@ -564,8 +566,8 @@ pub enum Statement {
         /// Its new name.
         to: String,
     },
-    /// `CREATE TOKEN name [FOR role] [READ ONLY] [ON TABLE t, …] [VALID
-    /// UNTIL 'ts']`.
+    /// `CREATE TOKEN name [FOR role] [READ ONLY] [IN DATABASE d, …] [ON
+    /// TABLE t, …] [VALID UNTIL 'ts']`.
     CreateToken {
         /// Its name.
         name: String,
@@ -573,6 +575,8 @@ pub enum Statement {
         role: Option<String>,
         /// `READ ONLY`.
         read_only: bool,
+        /// `IN DATABASE …`.
+        databases: Option<Vec<String>>,
         /// `ON TABLE …`.
         tables: Option<Vec<String>>,
         /// `VALID UNTIL`.

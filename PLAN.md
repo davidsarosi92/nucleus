@@ -23347,7 +23347,10 @@ has the feature), DOCS, changelog.
     owner administers one database and is nobody in the next; only the
     server's administrator is one everywhere.  `CREATEDB` for who may
     make them, `ALTER ROLE r IN DATABASE d SET …`, a connection limit a
-    database.  A token, a client certificate's or a directory's login may
+    database.  ✅ 2026-12-27 (`role_settings.rs`, `tokens.rs`; found on
+    the way: `RENAME ROLE` lost its memberships' `WHEN`, and `ON TABLE`
+    of a token made in another database looked at the main one's tables).
+    A token, a client certificate's or a directory's login may
     be held to named databases.  Reading another database (`server`
     reach) asks for `CONNECT` and `SELECT` there, by the same role.
     *Two administrators* (agreed with the owner, 2026-12-26): the

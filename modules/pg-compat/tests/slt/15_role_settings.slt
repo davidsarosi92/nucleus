@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# What a role's sessions begin with, as PostgreSQL's clients ask for it.
+statement ok
+CREATE ROLE rs_kim LOGIN
+
+statement ok
+ALTER ROLE rs_kim SET work_mem = '8MB'
+
+statement ok
+ALTER ROLE rs_kim SET search_path TO app, public
+
+query T
+SELECT array_to_string(rolconfig, ';') FROM pg_roles WHERE rolname = 'rs_kim'
+----
+search_path=app, public;work_mem=8MB
+
+query IT
+SELECT d.setdatabase, array_to_string(d.setconfig, ';') FROM pg_db_role_setting d JOIN pg_roles r ON r.oid = d.setrole WHERE r.rolname = 'rs_kim'
+----
+0 search_path=app, public;work_mem=8MB
+
+statement ok
+ALTER ROLE rs_kim RESET search_path
+
+statement ok
+ALTER ROLE rs_kim SET work_mem TO DEFAULT
+
+query I
+SELECT count(*) FROM pg_db_role_setting
+----
+0
+
+query T
+SELECT rolconfig FROM pg_roles WHERE rolname = 'rs_kim'
+----
+NULL
+
+statement ok
+DROP ROLE rs_kim

@@ -59,10 +59,11 @@ refused, naming both, and older ones still read:
 | schedules | disk | 1 | `crates/sql/src/schedules.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
 | databases | disk | 1 | `crates/sql/src/databases.rs` |
+| role settings | disk | 1 | `crates/sql/src/role_settings.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |
 | policies | disk | 1 | `crates/sql/src/policies.rs` |
 | rules | disk | 1 | `crates/sql/src/rules.rs` |
-| tokens | disk | 2 | `crates/sql/src/tokens.rs` |
+| tokens | disk | 3 | `crates/sql/src/tokens.rs` |
 | secrets | disk | 1 | `crates/sql/src/secrets.rs` |
 | sequences | disk | 1 | `crates/sql/src/sequences.rs` |
 | migrations | disk | 1 | `crates/sql/src/migrations.rs` |

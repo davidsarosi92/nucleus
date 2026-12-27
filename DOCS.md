@@ -7271,7 +7271,8 @@ column, not repeated below (§8.54).
 | `nc_catalog.history` | `retention` (the retention by time; NULL without one), `oldest_time`, `oldest_commit` (how far back `AS OF` reaches: the oldest snapshot whose commit time is recorded), `newest_commit` — one row (§8.7, §M14.14) |
 | `nc_catalog.sessions` | `id`, `user_name`, `session_user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `read_only`, `as_role`, `roles` (active at login), `started`, `state` (`active`, `idle`, `in transaction`, `failed transaction`), `state_changed`, `statement_number`, `statement`, `statement_started`, `transaction_started`, `branch`, `node` (the sessions a front end admitted, and what each runs or ran last; an administrator and `monitor_roles` see all, others their own; *Sessions* in §9) |
 | `nc_catalog.policies` | `table_name`, `name`, `permissive`, `command`, `roles`, `using`, `with_check` |
-| `nc_catalog.tokens` | `name`, `login`, `role`, `read_only`, `tables`, `valid_until`, `created`, `created_by`, `max_rows`, `max_scan`, `timeout`, `rate_per_minute` (the tokens the current role may manage; never a secret) |
+| `nc_catalog.role_settings` | `role` (`NULL`: every role), `database` (`NULL`: every database), `name`, `value` (§8.59) |
+| `nc_catalog.tokens` | `name`, `login`, `role`, `read_only`, `tables`, `valid_until`, `created`, `created_by`, `max_rows`, `max_scan`, `timeout`, `rate_per_minute`, `databases` (the tokens the current role may manage; never a secret) |
 | `nc_catalog.models` | `name`, `owner`, `provider`, `dimensions`, `max_batch`, `secret`, `query_prefix`, `document_prefix`, `options`, `files`, `bytes`, `created`, `calls`, `texts`, `cached`, `errors`, `total_ms`, `tokens`, `throttled_ms`, `batch_tokens`, `requests_per_minute`, `tokens_per_minute`, `parallel` (the models the current role may call; the calls since the process started, §8.23, §8.27) |
 | `nc_catalog.model_providers` | `name`, `remote` (whether its calls reach the network) |
 | `nc_catalog.advisory_locks` | `key`, `key2` (NULL: the key is one `bigint`), `shared`, `held` (else waited for), `session_id` (*Advisory locks* in §8) |
@@ -13668,6 +13669,16 @@ is cleared away at the next start.  Files, keys and background work
 are the edition's (`databases::Host`; `nucleus server`'s in
 `editions/nucleus/src/databases.rs`); without one, `CREATE DATABASE` is
 `0A000` (embedded, a cluster, a server with replicas).
+
+*Settings of a role* (`role_settings.rs`; `00 36 <role> 00 <where>
+<name>`, `where` the database's number).
+
+> **New in 0.5.0.** `ALTER ROLE r | ALL [IN DATABASE d] SET | RESET`,
+> `nc_catalog.role_settings`; `CREATE TOKEN … IN DATABASE d[, …]`.
+
+A login takes them in order, the nearest last; `RESET`, `SET … TO DEFAULT`
+and `DISCARD ALL` go back to them, and a kept session is reused only as
+that login left it.  Each is tried on a session as it is set.
 
 *Keys.*  Secrets, subjects' keys and the data key are each database's own,
 looked up by its store (`databases::Keys`); nothing falls back to the

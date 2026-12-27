@@ -213,6 +213,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   (§M30 A8, A11), joined with this one's like any table, also where both
   have one of the same name; by the role's rights there, never written,
   at a snapshot of its own.  `docs/databases.md` has every case.
+- `ALTER ROLE r | ALL [IN DATABASE d] SET name = value | RESET name | RESET
+  ALL`: what a role's sessions begin with; `nc_catalog.role_settings`,
+  `pg_db_role_setting`, `pg_roles.rolconfig`.
+- `CREATE TOKEN … IN DATABASE d[, …]`: a token enters and reads those
+  alone; `nc_catalog.tokens.databases`.  A release before 0.5.0 refuses
+  every token of a server that has such a one.
+- Security: a role renamed kept its memberships without their `WHEN`
+  conditions, so that they held for every connection.  Now with them.  It
+  concerns every release with `GRANT … WHEN`: look at
+  `nc_catalog.role_members` for conditions missing.
 - `NATURAL [INNER | LEFT | RIGHT | FULL] JOIN`.
 - **Changed:** `SELECT *` over `JOIN … USING (k)` begins with the merged
   columns, as PostgreSQL's; they were where the left table has them.

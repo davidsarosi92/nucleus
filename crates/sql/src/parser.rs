@@ -2253,24 +2253,7 @@ impl<'a> Parser<'a> {
                 self.pos += 2;
                 Ok(Statement::SetRole(None))
             }
-            "reset" => {
-                self.pos += 1;
-                if self.eat_kw("all") {
-                    return Ok(Statement::Reset(None));
-                }
-                let mut name = self.ident()?;
-                while self.eat_op(".") {
-                    name.push('.');
-                    name.push_str(&self.ident()?);
-                }
-                if name == crate::schemas::SEARCH_PATH {
-                    return Ok(Statement::SetPath {
-                        path: None,
-                        local: false,
-                    });
-                }
-                Ok(Statement::Reset(Some(name)))
-            }
+            "reset" => self.reset(),
             "show" => {
                 self.pos += 1;
                 if self.eat_kws(&["transaction", "isolation", "level"]) {
@@ -2739,6 +2722,58 @@ impl<'a> Parser<'a> {
             name,
             value: words.join(" "),
         })
+    }
+
+    /// `SET name = value | RESET name | RESET ALL` of `ALTER ROLE`.
+    fn role_setting(
+        &mut self,
+        role: Option<String>,
+        database: Option<String>,
+    ) -> Result<Statement> {
+        let said = if self.peek_kw("set") {
+            self.set()?
+        } else if self.peek_kw("reset") {
+            self.reset()?
+        } else {
+            return Err(self.error("expected SET or RESET"));
+        };
+        let (name, value) = match said {
+            Statement::Set { name, value } if value.eq_ignore_ascii_case("default") => {
+                (Some(name), None)
+            }
+            Statement::Set { name, value } => (Some(name), Some(value)),
+            Statement::SetPath { path, local: false } => {
+                (Some(crate::schemas::SEARCH_PATH.into()), path)
+            }
+            Statement::Reset(name) => (name, None),
+            _ => return Err(self.error("expected a setting of the session")),
+        };
+        Ok(Statement::AlterRoleSet(crate::role_settings::Change {
+            role,
+            database,
+            name,
+            value,
+        }))
+    }
+
+    /// `RESET name | ALL`.
+    fn reset(&mut self) -> Result<Statement> {
+        self.expect_kw("reset")?;
+        if self.eat_kw("all") {
+            return Ok(Statement::Reset(None));
+        }
+        let mut name = self.ident()?;
+        while self.eat_op(".") {
+            name.push('.');
+            name.push_str(&self.ident()?);
+        }
+        if name == crate::schemas::SEARCH_PATH {
+            return Ok(Statement::SetPath {
+                path: None,
+                local: false,
+            });
+        }
+        Ok(Statement::Reset(Some(name)))
     }
 
     /// After `SET search_path =`: names, each an identifier or a string
@@ -3217,6 +3252,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("token") {
             let name = self.ident()?;
             let (mut role, mut read_only, mut tables, mut valid_until) = (None, false, None, None);
+            let mut databases = None;
             let mut budget = crate::tokens::Budgets::default();
             let number = |p: &mut Self| -> Result<u64> {
                 match p.next() {
@@ -3231,6 +3267,12 @@ impl<'a> Parser<'a> {
                     role = Some(self.ident()?);
                 } else if self.eat_kws(&["read", "only"]) {
                     read_only = true;
+                } else if self.eat_kws(&["in", "database"]) {
+                    let mut d = vec![self.ident()?];
+                    while self.eat_op(",") {
+                        d.push(self.ident()?);
+                    }
+                    databases = Some(d);
                 } else if self.eat_kw("on") {
                     self.eat_kw("table");
                     let mut t = vec![self.relation()?];
@@ -3258,6 +3300,7 @@ impl<'a> Parser<'a> {
                 name,
                 role,
                 read_only,
+                databases,
                 tables,
                 valid_until,
                 budget,
@@ -5543,7 +5586,16 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("role") || self.eat_kw("user") {
-            let name = self.ident()?;
+            // (`"all"`, quoted, is a role of that name.)
+            let all = self.eat_kw("all");
+            let name = if all { String::new() } else { self.ident()? };
+            let database = match self.eat_kws(&["in", "database"]) {
+                true => Some(self.ident()?),
+                false => None,
+            };
+            if all || database.is_some() || self.peek_kw("set") || self.peek_kw("reset") {
+                return self.role_setting((!all).then_some(name), database);
+            }
             if self.eat_kws(&["rename", "to"]) {
                 return Ok(Statement::RenameRole {
                     name,

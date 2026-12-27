@@ -215,7 +215,7 @@ pub fn open_all(home: &Arc<dyn Kv>, host: Arc<dyn Host>) -> Result<Vec<(String, 
 }
 
 /// Changes the list, in a transaction of its own.
-fn change<T>(home: &Arc<dyn Kv>, f: impl Fn(&mut dyn KvTxn) -> Result<T>) -> Result<T> {
+pub(crate) fn change<T>(home: &Arc<dyn Kv>, f: impl Fn(&mut dyn KvTxn) -> Result<T>) -> Result<T> {
     let mut attempt = 0;
     loop {
         let mut txn = home.begin(TxnOptions::default())?;
@@ -397,6 +397,26 @@ fn owned(txn: &dyn KvTxn, name: &str) -> Result<Database> {
     Err(Error::insufficient_privilege(format!(
         "must be owner of database {name}"
     )))
+}
+
+/// Whether the current role administers database `name`: the main one's
+/// administrators are the server's.
+pub(crate) fn administers(txn: &dyn KvTxn, name: &str) -> Result<()> {
+    match name == crate::privileges::DATABASE {
+        true => crate::access::require_superuser("changing the main database"),
+        false => owned(txn, name).map(|_| ()),
+    }
+}
+
+/// The number of the database `name`, 0 the main one's.
+pub(crate) fn id_of(txn: &dyn KvTxn, name: &str) -> Result<u64> {
+    if name == crate::privileges::DATABASE {
+        return Ok(0);
+    }
+    get(txn, name)?
+        .filter(|d| d.state == State::Ready)
+        .map(|d| d.id)
+        .ok_or_else(|| missing(name))
 }
 
 /// Refuses a name no client could give, or that is given already.
@@ -654,6 +674,8 @@ fn drop_database(
     host.remove(id)?;
     change(home, |txn| {
         crate::privileges::forget(txn, crate::privileges::Kind::Database, name)?;
+        crate::role_settings::forget_database(txn, id)?;
+        crate::tokens::forget_database(txn, id)?;
         Ok(txn.delete(&key(name))?)
     })
 }
@@ -849,13 +871,17 @@ pub(crate) fn other(kv: &Arc<dyn Kv>, name: &str) -> Result<Option<Arc<dyn Kv>>>
 pub fn visible(txn: &dyn KvTxn) -> Result<Vec<(String, Option<Database>)>> {
     use crate::privileges::{CONNECT, Checker, DATABASE, Kind};
     let checker = Checker::new();
-    let enters = |name: &str| checker.has(txn, Kind::Database, name, CONNECT, None);
+    let who = crate::access::current();
+    let enters = |name: &str, id: u64| -> Result<bool> {
+        Ok(who.ceiling.admits_database(id)
+            && checker.has(txn, Kind::Database, name, CONNECT, None)?)
+    };
     let mut out = Vec::new();
-    if enters(DATABASE)? {
+    if enters(DATABASE, 0)? {
         out.push((DATABASE.to_string(), None));
     }
     for d in all(txn)? {
-        if d.state == State::Ready && enters(&d.name)? {
+        if d.state == State::Ready && enters(&d.name, d.id)? {
             out.push((d.name.clone(), Some(d)));
         }
     }

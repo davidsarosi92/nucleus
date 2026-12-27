@@ -832,6 +832,8 @@ fn serve(
         .find(|(k, _)| k.eq_ignore_ascii_case("timezone"))
         .map(|(_, v)| v.clone())
         .filter(|z| session.set_time_zone(z))
+        // (Else the one its role's sessions begin with.)
+        .or_else(|| session.time_zone_setting().map(str::to_string))
         .unwrap_or_else(|| "UTC".into());
     for (k, v) in [
         ("server_version", "16.0 (nucleus)"),

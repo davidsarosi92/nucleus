@@ -386,7 +386,12 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("max_scan", I),
             ("timeout", DataType::Interval),
             ("rate_per_minute", I),
+            ("databases", TA),
         ],
+    ),
+    (
+        "role_settings",
+        &[("role", T), ("database", T), ("name", T), ("value", T)],
     ),
     (
         "foreign_servers",
@@ -1651,7 +1656,20 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "tokens" => {
+            let names: std::collections::HashMap<u64, String> = (crate::databases::all(txn)?)
+                .into_iter()
+                .map(|d| (d.id, d.name))
+                .chain([(0, crate::privileges::DATABASE.to_string())])
+                .collect();
             for t in crate::tokens::visible(txn)? {
+                let held = t.ceiling().databases.map_or(Value::Null, |d| {
+                    Value::Array(
+                        d.iter()
+                            .filter_map(|id| names.get(id).cloned())
+                            .map(text)
+                            .collect(),
+                    )
+                });
                 out.push(vec![
                     text(t.name),
                     text(t.login),
@@ -1675,6 +1693,17 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     t.budget
                         .rate
                         .map_or(Value::Null, |n| Value::Int(i64::from(n))),
+                    held,
+                ]);
+            }
+        }
+        "role_settings" => {
+            for (s, database) in crate::role_settings::visible(txn)? {
+                out.push(vec![
+                    s.role.map_or(Value::Null, text),
+                    database.map_or(Value::Null, text),
+                    text(s.name),
+                    text(s.value),
                 ]);
             }
         }

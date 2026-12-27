@@ -81,6 +81,42 @@ If nobody can log in as an administrator any more: stop the server, and on
 its machine `nucleus admin password <dir> <name>`, or `nucleus admin add
 <dir> <name>` for another one.
 
+## What a role's sessions begin with
+
+> **New in 0.5.0.** `ALTER ROLE r | ALL [IN DATABASE d] SET name = value |
+> RESET name | RESET ALL`, `nc_catalog.role_settings`; before, a role had
+> no settings.
+
+```sql
+ALTER ROLE ann SET timezone = 'Europe/Budapest';
+ALTER ROLE ann IN DATABASE shop SET search_path = app, public;
+ALTER ROLE ALL IN DATABASE shop SET statement_timeout = '30s';
+```
+
+The nearest wins: every role's, every role's in this database, the role's
+own, the role's own in this database; over all of them what the client
+asks for as it connects.  They hold from the next login on.  `RESET` and
+`DISCARD ALL` go back to them, not to the server's defaults.
+
+They are where a session begins, **not a limit**: it may `SET` them
+otherwise.  A limit is an access rule's or a token's.  A role may change
+its own; every role's in a database, that one's owner; every role's
+everywhere, an administrator.
+
+## Tokens held to databases
+
+> **New in 0.5.0.** `CREATE TOKEN … IN DATABASE d[, …]`,
+> `nc_catalog.tokens.databases`.
+
+```sql
+CREATE TOKEN report FOR ann READ ONLY IN DATABASE shop;
+```
+
+It logs in to those alone, whatever its role may, and reads no other from
+there (`3D000`, as if there were none).  One made `ON TABLE t` is held to
+the database it is made in, whose `t` it is; those of before 0.5.0 to the
+main one.
+
 ## Reading one database from another
 
 > **New in 0.5.0.** `database.schema.table` in `FROM`: a table or view of

@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 
 const TOKENS: [u8; 2] = [0x00, 0x0F];
 /// 2: budgets (rows, scan, timeout, rate).
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// The prefix of every token's login name (role names may not take it).
 pub const PREFIX: &str = "nct_";
@@ -45,6 +45,10 @@ pub struct Token {
     pub role: String,
     /// `READ ONLY`.
     pub read_only: bool,
+    /// `IN DATABASE …`: the numbers of the only databases it may enter, 0
+    /// the main one (`None`: any its role may; with `tables`, whose names
+    /// are one database's, the main one).
+    pub databases: Option<Vec<u64>>,
     /// `ON TABLE …`: the only tables it may touch (`None`: any its role
     /// may).
     pub tables: Option<Vec<String>>,
@@ -93,7 +97,8 @@ fn key(login: &str) -> Vec<u8> {
 impl Token {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(VERSION)
+        // (One held to no databases as releases before 0.5.0 read it.)
+        w.u8(if self.databases.is_some() { VERSION } else { 2 })
             .str(&self.login)
             .str(&self.name)
             .str(&self.role)
@@ -120,6 +125,12 @@ impl Token {
         opt_u64(&mut w, self.budget.scan);
         opt_u64(&mut w, self.budget.timeout.map(|t| t as u64));
         opt_u64(&mut w, self.budget.rate.map(u64::from));
+        if let Some(databases) = &self.databases {
+            w.u32(databases.len() as u32);
+            for id in databases {
+                w.u64(*id);
+            }
+        }
         w.0
     }
 
@@ -144,11 +155,12 @@ impl Token {
         } else {
             None
         };
-        Ok(Token {
+        let mut token = Token {
             login,
             name,
             role,
             read_only,
+            databases: None,
             tables,
             valid_until,
             created: r.u64()? as i64,
@@ -164,13 +176,32 @@ impl Token {
             } else {
                 Budgets::default()
             },
-        })
+        };
+        if version >= 3 {
+            let n = r.u32()?;
+            token.databases = Some((0..n).map(|_| r.u64()).collect::<Result<_>>()?);
+        }
+        Ok(token)
+    }
+
+    /// The database whose tables `tables` names.
+    fn tables_in(&self) -> u64 {
+        self.databases
+            .as_ref()
+            .and_then(|d| d.first())
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The ceiling a session of this token runs under.
     pub fn ceiling(&self) -> access::Ceiling {
         access::Ceiling {
             read_only: self.read_only,
+            databases: match (&self.databases, &self.tables) {
+                (Some(d), _) => Some(d.iter().copied().collect()),
+                (None, Some(_)) => Some(BTreeSet::from([0])),
+                (None, None) => None,
+            },
             tables: self
                 .tables
                 .as_ref()
@@ -251,29 +282,59 @@ pub fn rename_role(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Points the tokens scoped to table `from` at `to` (it was renamed).
-pub fn rename_table(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
+/// Changes the tokens held to tables of the database `txn` writes, each by
+/// `f` (`false`: it stays).  Those of a database beside the main one are
+/// kept there, so in a transaction of their own: should the statement fail
+/// after it, they name a table that is not there, and touch nothing.
+fn change_tables(txn: &mut dyn KvTxn, f: impl Fn(&mut Vec<String>) -> bool) -> Result<()> {
+    let here = crate::databases::number(txn.instance());
+    let mut changed = Vec::new();
     for mut t in all(&*txn)? {
-        if let Some(tables) = &mut t.tables
-            && tables.iter().any(|n| n == from)
-        {
-            for n in tables.iter_mut().filter(|n| *n == from) {
-                *n = to.to_string();
-            }
-            put(txn, &t)?;
+        if t.tables_in() == here && t.tables.as_mut().is_some_and(&f) {
+            changed.push(t);
         }
     }
-    Ok(())
+    if changed.is_empty() {
+        return Ok(());
+    }
+    match crate::databases::home_of(txn.instance()) {
+        None => changed.iter().try_for_each(|t| put(txn, t)),
+        Some(home) => {
+            crate::databases::change(&home, |txn| changed.iter().try_for_each(|t| put(txn, t)))
+        }
+    }
+}
+
+/// Points the tokens scoped to table `from` at `to` (it was renamed).
+pub fn rename_table(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
+    change_tables(txn, |tables| {
+        let mut found = false;
+        for n in tables.iter_mut().filter(|n| *n == from) {
+            *n = to.to_string();
+            found = true;
+        }
+        found
+    })
 }
 
 /// Forgets `table` in the tokens scoped to it (it was dropped): a token
 /// keeps its other tables, and one left with none touches no table.
 pub fn forget_table(txn: &mut dyn KvTxn, table: &str) -> Result<()> {
+    change_tables(txn, |tables| {
+        let before = tables.len();
+        tables.retain(|n| n != table);
+        tables.len() < before
+    })
+}
+
+/// Forgets database `id` in the tokens held to it (it was dropped): one
+/// left with none enters no database.
+pub(crate) fn forget_database(txn: &mut dyn KvTxn, id: u64) -> Result<()> {
     for mut t in all(&*txn)? {
-        if let Some(tables) = &mut t.tables
-            && tables.iter().any(|n| n == table)
+        if let Some(d) = &mut t.databases
+            && d.contains(&id)
         {
-            tables.retain(|n| n != table);
+            d.retain(|x| *x != id);
             put(txn, &t)?;
         }
     }
@@ -309,16 +370,30 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// What `CREATE TOKEN` holds a token to.
+pub struct HeldTo<'a> {
+    /// `READ ONLY`.
+    pub read_only: bool,
+    /// `IN DATABASE …`.
+    pub databases: Option<&'a [String]>,
+    /// `ON TABLE …`.
+    pub tables: Option<&'a [String]>,
+}
+
 /// `CREATE TOKEN`: the token made, and its secret (shown this once).
 pub fn create(
     txn: &mut dyn KvTxn,
     name: &str,
     role: Option<&str>,
-    read_only: bool,
-    tables: Option<&[String]>,
+    held: &HeldTo,
     valid_until: Option<&str>,
     budget: Budgets,
 ) -> Result<(Token, String)> {
+    let HeldTo {
+        read_only,
+        databases,
+        tables,
+    } = *held;
     let who = access::current();
     let role_name = role.unwrap_or(&who.user);
     let role = crate::roles::get(&*txn, role_name)?
@@ -329,9 +404,53 @@ pub fn create(
             "token \"{name}\" already exists"
         )));
     }
+    let databases = match databases {
+        Some(names) => {
+            let mut ids = Vec::new();
+            for name in names {
+                // One its maker may not enter is not there for them.
+                if !crate::beside::may_enter(&*txn, name)? {
+                    return Err(crate::databases::unknown(name));
+                }
+                let id = crate::databases::id_of(&*txn, name)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        }
+        None => None,
+    };
     if let Some(tables) = tables {
+        if databases.as_ref().is_some_and(|d| d.len() > 1) {
+            return Err(
+                Error::feature("ON TABLE of a token held to several databases")
+                    .with_hint("A table is one database's: make a token for each."),
+            );
+        }
+        let of = databases.as_ref().and_then(|d| d.first()).copied();
+        let there = match of.filter(|id| *id != 0) {
+            Some(id) => {
+                let home = crate::datetime::current_kv()
+                    .ok_or_else(|| Error::internal("a token made outside a statement"))?;
+                let kv = crate::databases::store(&home, id)
+                    .ok_or_else(|| Error::undefined_database("this database is not open"))?;
+                Some(kv.begin(nucleus_kv::TxnOptions::read_only())?)
+            }
+            None => None,
+        };
         for t in tables {
-            crate::catalog::table(&*txn, t)?;
+            match &there {
+                Some(there) => {
+                    let found = crate::catalog_cache::with(Default::default(), || {
+                        crate::catalog::table(&**there, t).map(|_| ())
+                    });
+                    found.0?;
+                }
+                None => {
+                    crate::catalog::table(&*txn, t)?;
+                }
+            }
         }
     }
     let valid_until = match valid_until {
@@ -357,6 +476,7 @@ pub fn create(
         name: name.to_string(),
         role: role.name,
         read_only,
+        databases,
         tables: tables.map(<[String]>::to_vec),
         valid_until,
         created: crate::datetime::now()?,
