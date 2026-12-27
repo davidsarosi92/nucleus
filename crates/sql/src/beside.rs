@@ -113,7 +113,7 @@ impl There {
         if !crate::databases::serves(&home) {
             return Err(
                 Error::feature("another database: this server keeps one database")
-                    .with_hint("Several are kept by a server of one machine, not by a cluster."),
+                    .with_hint("Several are kept by a server of one machine, without replicas: not by a cluster."),
             );
         }
         if !may_enter(txn, name)? {

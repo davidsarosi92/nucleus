@@ -472,7 +472,7 @@ impl Change {
             .map(|s| Arc::clone(&s.host))
             .ok_or_else(|| {
                 Error::feature("this server keeps one database")
-                    .with_hint("Several are kept by a server of one machine, not by a cluster.")
+                    .with_hint("Several are kept by a server of one machine, without replicas: not by a cluster.")
             })?;
         match self {
             Change::Create {
@@ -744,6 +744,22 @@ pub fn named(home: &Arc<dyn Kv>, name: &str) -> Result<Option<Arc<dyn Kv>>> {
     Ok(found
         .filter(|d| d.state == State::Ready)
         .and_then(|d| store(home, d.id)))
+}
+
+/// Refused as [`unknown`] where the database of `kv` is dropped, or about
+/// to be.
+pub(crate) fn still_there(kv: &Arc<dyn Kv>) -> Result<()> {
+    let Some(place) = place_of(kv.instance()) else {
+        return Ok(());
+    };
+    let found = all(&*place.home.begin(TxnOptions::read_only())?)?
+        .into_iter()
+        .find(|d| d.id == place.id);
+    match found {
+        Some(d) if d.state == State::Ready => Ok(()),
+        Some(d) => Err(unknown(&d.name)),
+        None => Err(Error::undefined_database("this database was dropped")),
+    }
 }
 
 /// The databases beside `home`, a server's main one, that are there to

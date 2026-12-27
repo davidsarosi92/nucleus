@@ -328,8 +328,15 @@ final class NucleusDatabaseMetaData implements DatabaseMetaData {
     }
 
     @Override
-    public ResultSet getCatalogs() {
-        return rows(new String[][] {{"TABLE_CAT", "text"}}, List.of(row(connection.database())));
+    public ResultSet getCatalogs() throws SQLException {
+        // The server's databases this user may enter (from 0.5.0), and where it is: a branch is none of them.
+        java.util.TreeSet<String> names = new java.util.TreeSet<>(List.of(connection.database()));
+        if (hasViews()) {
+            for (List<Object> r : query("SELECT name FROM nc_catalog.databases").rows()) names.add((String) r.get(0));
+        }
+        List<List<Object>> out = new ArrayList<>();
+        for (String n : names) out.add(row(n));
+        return rows(new String[][] {{"TABLE_CAT", "text"}}, out);
     }
 
     @Override

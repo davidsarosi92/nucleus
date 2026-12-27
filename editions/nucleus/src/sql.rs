@@ -64,6 +64,9 @@ Without -c it reads statements from stdin (a shell on a terminal).
 
 const HELP: &str = "\
 Statements end with ;.  Commands (they read nc_catalog):
+  \\l                 the server's databases, those you may enter (also \\databases)
+  \\c [<database>]    another database of the server, or a branch, as the same
+                     user; without a name, the main one (also \\connect)
   \\d                 tables (also \\dt, \\tables)
   \\d <table>         a table or a view: columns, keys, indexes, foreign keys, checks
   \\dv                views (also \\views)
@@ -284,6 +287,9 @@ impl Drop for Stoppable {
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
+
+/// Between a local database's directory and its branch, as described.
+const ON_BRANCH: &str = ", branch ";
 
 impl Backend {
     /// Whether its catalog names schemas (a server's of 0.5.0 on).
@@ -530,10 +536,21 @@ impl Backend {
         }
     }
 
+    /// The name of the database, or the branch, it is in.
+    fn database(&self) -> &str {
+        let name = match self {
+            Backend::Local { dir, .. } => dir.rsplit_once(ON_BRANCH).map_or("", |(_, b)| b),
+            Backend::Remote(c) => &c.config().database,
+        };
+        match name {
+            "" => nucleus_server::DATABASE_NAME,
+            n => n,
+        }
+    }
+
     /// Branch `name` of the same database, reached as this one is (a dry
     /// run's, PLAN.md §M14.16 M4).  Let go with [`release`](Self::release):
     /// the database is this one's.
-    #[allow(dead_code)] // nucleus migrate's; ncsql has no use for it
     pub(crate) fn on_branch(&self, name: &str) -> Result<Backend> {
         match self {
             Backend::Local { db, dir, .. } => {
@@ -542,7 +559,10 @@ impl Backend {
                 Ok(Backend::Local {
                     session: Session::with_registry(data, registry()),
                     db: db.clone(),
-                    dir: format!("{dir}, branch {name}"),
+                    dir: format!(
+                        "{}{ON_BRANCH}{name}",
+                        dir.rsplit_once(ON_BRANCH).map_or(&**dir, |(d, _)| d)
+                    ),
                 })
             }
             Backend::Remote(c) => {
@@ -550,14 +570,13 @@ impl Backend {
                 cfg.database = name.to_string();
                 Client::connect(cfg)
                     .map(Backend::Remote)
-                    .map_err(|e| format!("branch {name}: {e}"))
+                    .map_err(|e| format!("{name}: {e}"))
             }
         }
     }
 
     /// Lets a backend [`on_branch`](Self::on_branch) made go, its
     /// database left open.
-    #[allow(dead_code)] // as on_branch
     pub(crate) fn release(self) -> Result<()> {
         match self {
             Backend::Local { .. } => Ok(()),
@@ -752,6 +771,33 @@ impl Shell {
             ("\\?", _) => {
                 write!(out, "{HELP}").map_err(|e| e.to_string())?;
                 true
+            }
+            ("\\l" | "\\databases", _) => self.show(
+                "SELECT name, owner, CASE WHEN current THEN 'yes' ELSE '' END AS current, \
+                 connection_limit AS \"connection limit\", coalesce(comment, '') AS comment \
+                 FROM nc_catalog.databases ORDER BY name",
+                Some("Databases"),
+                out,
+            )?,
+            ("\\c" | "\\connect", _) => {
+                let name = arg.as_deref().unwrap_or(nucleus_server::DATABASE_NAME);
+                match self.backend.on_branch(name) {
+                    Ok(there) => {
+                        // (The one left ends with its block, rolled back.)
+                        let left = std::mem::replace(&mut self.backend, there);
+                        let _ = left.release();
+                        writeln!(out, "Connected to {}.", self.backend.describe())
+                            .map_err(|e| e.to_string())?;
+                        true
+                    }
+                    // A script does not go on in the database it meant to leave.
+                    Err(e) if !std::io::stdin().is_terminal() => return Err(e),
+                    Err(e) => {
+                        writeln!(out, "{e}\nStill in \"{}\".", self.backend.database())
+                            .map_err(|e| e.to_string())?;
+                        false
+                    }
+                }
             }
             ("\\d" | "\\dt" | "\\tables", None) => self.show(
                 &format!(
@@ -1214,7 +1260,8 @@ impl Shell {
         loop {
             if interactive {
                 let prompt = format!(
-                    "nucleus{}{} ",
+                    "{}{}{} ",
+                    self.backend.database(),
                     self.backend.mark(),
                     if buf.trim().is_empty() { "=>" } else { "->" }
                 );

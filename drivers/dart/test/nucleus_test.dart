@@ -66,6 +66,27 @@ void vm() {
           ? Pool.open(url!, options: options, maxSize: maxSize, timeout: timeout)
           : Future.value(Pool(() => connect(options), maxSize: maxSize, timeout: timeout));
 
+  test('another database of the server', () async {
+    final here = await connect(options);
+    final shop = 'dart_${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      await here.query('CREATE DATABASE $shop');
+    } on NucleusError catch (e) {
+      eq(e.code, '42601', 'a server from before 0.5.0 has one database');
+      await here.close();
+      return;
+    }
+    final there = await connect(options.copyWith(database: shop));
+    eq((await there.query('SELECT current_database()')).rows[0][0], shop);
+    await there.query('CREATE TABLE sold (name TEXT)');
+    await there.query("INSERT INTO sold VALUES ('Tihany')");
+    await fails('42P01', () => here.query('SELECT * FROM sold'));
+    await there.close();
+    eq((await here.query('SELECT name FROM $shop.public.sold')).rows[0][0], 'Tihany');
+    await here.query('DROP DATABASE $shop WITH (FORCE)');
+    await here.close();
+  }, skip: loginSkip);
+
   test('a pooled connection is lent again, left as its login left it', () async {
     final p = await pool(maxSize: 2);
     final first = await p.acquire();

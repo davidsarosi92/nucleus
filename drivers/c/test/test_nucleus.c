@@ -1632,6 +1632,45 @@ static void cancellation(void) {
 #endif
 }
 
+/* Another database of the server (from 0.5.0): entered by its name. */
+static void databases(void) {
+    nc_error err;
+    nc_config cfg = config();
+    char shop[64], sql[160];
+    nc_conn *here = nc_connect(&cfg, &err), *there;
+    nc_result *r;
+    CHECK(here);
+    if (!here) return;
+    table(shop, sizeof shop);
+    snprintf(sql, sizeof sql, "CREATE DATABASE %s", shop);
+    r = nc_query(here, sql, NULL, 0, &err);
+    if (!r) {
+        CHECK(!strcmp(err.code, "42601")); /* a server from before 0.5.0 */
+        nc_close(here);
+        return;
+    }
+    nc_result_free(r);
+    cfg.database = shop;
+    there = nc_connect(&cfg, &err);
+    CHECK(there);
+    if (there) {
+        r = must(there, "SELECT current_database()", NULL, 0);
+        if (r) CHECK(!strcmp(text_of(r, 0, 0), shop));
+        nc_result_free(r);
+        nc_result_free(must(there, "CREATE TABLE sold (name TEXT)", NULL, 0));
+        nc_result_free(must(there, "INSERT INTO sold VALUES ('Tihany')", NULL, 0));
+        CHECK(!nc_query(here, "SELECT * FROM sold", NULL, 0, &err) && !strcmp(err.code, "42P01"));
+        nc_close(there);
+        snprintf(sql, sizeof sql, "SELECT name FROM %s.public.sold", shop);
+        r = must(here, sql, NULL, 0);
+        if (r) CHECK(!strcmp(text_of(r, 0, 0), "Tihany"));
+        nc_result_free(r);
+    }
+    snprintf(sql, sizeof sql, "DROP DATABASE %s WITH (FORCE)", shop);
+    nc_result_free(must(here, sql, NULL, 0));
+    nc_close(here);
+}
+
 int main(void) {
     if (getenv("NUCLEUS_CLUSTER")) return cluster();
     types_both_ways();
@@ -1643,6 +1682,7 @@ int main(void) {
     sparse_vectors();
     core_types();
     authentication();
+    databases();
     unix_socket();
     tls();
     token();

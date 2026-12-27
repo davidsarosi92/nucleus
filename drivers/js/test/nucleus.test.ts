@@ -769,6 +769,30 @@ test("copy and load", async () => {
   await db.close();
 });
 
+test("another database of the server", { skip: loginSkip }, async (context) => {
+  const here = await connect(options);
+  const shop = table();
+  try {
+    await here.query(`CREATE DATABASE ${shop}`);
+  } catch (e) {
+    assert.equal((e as NucleusError).code, "42601");
+    await here.close();
+    return context.skip("a server from before 0.5.0 has one database");
+  }
+  try {
+    const there = await connect({ ...options, database: shop });
+    assert.deepEqual((await there.query("SELECT current_database()")).rows, [[shop]]);
+    await there.query("CREATE TABLE sold (name TEXT)");
+    await there.query("INSERT INTO sold VALUES ('Tihany')");
+    await assert.rejects(here.query("SELECT * FROM sold"), (e: NucleusError) => e.code === "42P01");
+    await there.close();
+    assert.deepEqual((await here.query(`SELECT name FROM ${shop}.public.sold`)).rows, [["Tihany"]]);
+  } finally {
+    await here.query(`DROP DATABASE ${shop} WITH (FORCE)`);
+  }
+  await here.close();
+});
+
 test("authentication", { skip: loginSkip }, async () => {
   await assert.rejects(connect({ ...options, password: "wrong" }), (e: NucleusError) => e.code === "28P01");
 });

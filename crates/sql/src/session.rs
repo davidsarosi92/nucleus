@@ -1047,7 +1047,11 @@ impl Session {
         }
         who.rule = rule.map(|r| r.name);
         who.context = context;
-        self.begins_as(who, &*txn)
+        self.begins_as(who, &*txn)?;
+        // Counted from here on by a `DROP DATABASE`: one that did not see
+        // this session has closed the database before.
+        crate::databases::still_there(&self.kv).inspect_err(|_| self.listed = None)?;
+        Ok(())
     }
 
     /// A schedule's session: `user`'s, whom nobody let in — the access

@@ -58,6 +58,11 @@ auth:
   # be empty (README.md, "The password").
   existingSecret: ""
   passwordKey: password
+  # Where administrators may log in from (single only): local (this pod
+  # alone: kubectl exec), networks besides ('local, 10.0.0.0/8'), or any.
+  # Empty: the database's own setting, any in a new one (README.md, "The
+  # password").
+  superuserFrom: ""
 
 tls:
   enabled: false

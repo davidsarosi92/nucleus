@@ -34,6 +34,23 @@ func refused(t *testing.T, code string, change func(*Config)) {
 	fails(t, err, code)
 }
 
+func TestAnotherDatabase(t *testing.T) {
+	here, ctx := open(t)
+	shop := table()
+	if _, err := here.Exec(ctx, "CREATE DATABASE "+shop); err != nil {
+		fails(t, err, "42601")
+		t.Skip("a server from before 0.5.0 has one database")
+	}
+	defer exec(t, here, ctx, "DROP DATABASE "+shop+" WITH (FORCE)")
+	there, _ := open(t, func(c *Config) { c.Database = shop })
+	same(t, exec(t, there, ctx, "SELECT current_database()").Rows, [][]any{{shop}})
+	exec(t, there, ctx, "CREATE TABLE sold (name TEXT)")
+	exec(t, there, ctx, "INSERT INTO sold VALUES ('Tihany')")
+	_, err := here.Exec(ctx, "SELECT * FROM sold")
+	fails(t, err, "42P01")
+	same(t, exec(t, here, ctx, "SELECT name FROM "+shop+".public.sold").Rows, [][]any{{"Tihany"}})
+}
+
 func TestPasswords(t *testing.T) {
 	refused(t, "28P01", func(c *Config) { c.User, c.Password = "nucleus", "wrong" })
 	refused(t, "28P01", func(c *Config) { c.User, c.Password = "go_nobody", "x" })

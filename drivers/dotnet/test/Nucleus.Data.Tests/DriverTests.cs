@@ -271,13 +271,31 @@ internal static partial class Tests
         using (var command = c.CreateCommand("SELECT g AS id, 'x' AS name FROM generate_series(1, 25) g"))
         using (var r = command.ExecuteReader()) table.Load(r);
         Equal(25, table.Rows.Count);
-        True(c.GetSchema("Tables").Columns.Count == 2 && c.GetSchema().Rows.Count == 6);
+        True(c.GetSchema("Tables").Columns.Count == 2 && c.GetSchema().Rows.Count == 7);
         string view = Table();
         try { Run(c, $"CREATE VIEW {view} AS SELECT 1 AS id, 'x' AS name"); }
         catch (NucleusException e) when (e.SqlState == "42601") { return; } // from before 0.5.0
         Equal(1, c.GetSchema("Views", [view]).Rows.Count);
         Equal(2, c.GetSchema("ViewColumns", [view]).Rows.Count);
         Run(c, $"DROP VIEW {view}");
+        // Another database of the server: listed, entered by its name, its own tables.
+        string shop = Table(), sold = Table();
+        Run(c, $"CREATE DATABASE {shop}");
+        try
+        {
+            Equal(1, c.GetSchema("Databases", [shop]).Rows.Count);
+            using (var there = Connect(b => { b.Database = shop; b.Pooling = false; }))
+            {
+                Equal(shop, there.Database);
+                Equal(shop, Scalar(there, "SELECT current_database()"));
+                Run(there, $"CREATE TABLE {sold} (id int); INSERT INTO {sold} VALUES (1), (2)");
+                Equal(2L, Scalar(there, $"SELECT count(*) FROM {sold}"));
+                Equal(1, there.GetSchema("Tables", [sold]).Rows.Count);
+            }
+            Equal(0, c.GetSchema("Tables", [sold]).Rows.Count);
+            Equal(2L, Scalar(c, $"SELECT count(*) FROM {shop}.public.{sold}"));
+        }
+        finally { Run(c, $"DROP DATABASE {shop} WITH (FORCE)"); }
     }
 
     [Test]

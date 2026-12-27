@@ -120,11 +120,15 @@ if system_path | grep -qi 'nucleus\\bin'; then echo "msi-test: still on the syst
 
 echo "== 4. installed with the dialog's settings"
 dir="$(cygpath -w "$work/custom")\\"
-msiexec_ custom /i "$(cygpath -w "$msi")" PORT=20135 ADDRESS=127.0.0.1 "DATADIR=$dir" ADMINPASSWORD=msi-pass STARTMODE=manual
+msiexec_ custom /i "$(cygpath -w "$msi")" PORT=20135 ADDRESS=127.0.0.1 "DATADIR=$dir" ADMINPASSWORD=msi-pass STARTMODE=manual \
+  "SUPERUSERFROM=local, 10.0.5.0/24"
 # Started when asked: not now, not at boot.
 sc.exe qc nucleus | grep -q DEMAND_START || { echo "msi-test: not started when asked" >&2; sc.exe qc nucleus; exit 1; }
 sc.exe start nucleus >/dev/null
 query 20135 msi-pass "$first" installed
+NCPASSWORD=msi-pass "$bin" sql -h 127.0.0.1:20135 -U admin \
+  -c "SELECT value FROM nc_catalog.database_settings WHERE name = 'superuser_from'" |
+  grep -q '10\.0\.5\.0/24' || { echo "msi-test: SUPERUSERFROM was not set" >&2; exit 1; }
 [ -d "$work/custom/data" ] || { echo "msi-test: not in the data directory given" >&2; exit 1; }
 msiexec_ remove2 /x "$(cygpath -w "$msi")"
 rm -r "$work/custom" "$pd/nucleus"

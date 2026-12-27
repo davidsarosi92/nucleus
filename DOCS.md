@@ -1984,6 +1984,7 @@ work the same locally and remotely:
 | `\schemas`, `\dn` · `\types`, `\dT` | schemas, types |
 | `\wait <stream> [<after> [<ms>]]` | waits for a stream's entry after `seq` `<after>` (by default its newest now: the next one), at most `<ms>` (30 s by default): its newest `seq` — no transaction held (the `w` message over the network, `Session::wait_stream` locally; §8.43) |
 | `\live [<batches> [<ms>]] <query>` | subscribes to the query (`SUBSCRIBE`, §8.47) and prints its result, then each commit's change as it comes — `(nc_ts, nc_diff, columns…)` rows — until `<batches>` came (10 by default) or `<ms>` passed without one (30 s by default); then `UNSUBSCRIBE` |
+| `\l` (`\databases`) · `\c [database]` (`\connect`) | the server's databases, those you may enter; to another one, or a branch, as the same user (without a name: the main one) — a script stops where it cannot |
 | `\timing [on|off]` · `\echo TEXT` · `\conninfo` · `\?` · `\q` | timing, a printed marker, connection, help, quit |
 
 The network side is `nucleus-client` (`crates/client`), the Rust driver
@@ -2336,7 +2337,9 @@ boot, when asked, disabled) and admin's password (empty: a random one in
 no double quote in it and no backslash at its end: it is passed on a
 command line, kept out of the installer's log).  Silently the same as
 properties: `msiexec /i nucleus.msi /qn ADDRESS=0.0.0.0 PORT=5433
-DATADIR=D:\nucleus STARTMODE=manual ADMINPASSWORD=… SERVICE=0`.  A newer
+DATADIR=D:\nucleus STARTMODE=manual ADMINPASSWORD=… SERVICE=0`, and
+`SUPERUSERFROM="local, 10.0.5.0/24"`, where administrators log in from
+(`superuser_from`; not said: this machine alone).  A newer
 `.msi` over it is an upgrade in place (no dialog: the service stopped,
 the programs replaced, the service upgraded with its settings and data);
 removing it removes the service, the programs and the PATH entry and

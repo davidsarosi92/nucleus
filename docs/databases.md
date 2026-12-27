@@ -222,6 +222,18 @@ Hash Join …
 Reach: server
 ```
 
+## Going to one
+
+A client names it as it logs in: `nucleus sql -h host -d shop`, a driver's
+`database`, `jdbc:nucleus://host/shop`, `psql -d shop`, the console's
+"Database".  In the shell, `\l` lists those you may enter and `\c shop`
+goes there, as the same user; `\c` alone comes back to `nucleus`.  JDBC's
+`getCatalogs()` and .NET's `GetSchema("Databases")` list them too.
+
+A session is in one database from its login to its end.  A script whose
+`\c` fails stops there, rather than go on in the database it meant to
+leave.
+
 ## Changing and removing
 
 ```sql

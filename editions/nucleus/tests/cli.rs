@@ -3266,6 +3266,42 @@ fn two_databases_joined_in_a_server_as_it_comes() {
     assert!(ok && out.contains("here+Tihanyi"), "{out}");
     let (ok, out) = sql("nucleus", "SELECT t.x FROM t, shop.public.t");
     assert!(!ok && out.contains("42P09"), "{out}");
+    // From one to the other in the shell; a script stops where it cannot.
+    let shell = |text: &str| {
+        let host = ["sql", "-h", &addr, "-U", "root", "--password", "pw"];
+        nucleus(&host, text)
+    };
+    let (ok, out) = shell(
+        "\\l
+\\c shop
+SELECT x FROM t;
+\\c
+SELECT x FROM t;
+",
+    );
+    assert!(ok, "{out}");
+    let at = |what: &str| out.find(what).unwrap_or_else(|| panic!("no {what}: {out}"));
+    assert!(
+        at("Databases") < at("Connected to database \"shop\""),
+        "{out}"
+    );
+    assert!(
+        at("Tihanyi") < at("Connected to database \"nucleus\""),
+        "{out}"
+    );
+    assert!(
+        at("Connected to database \"nucleus\"") < at(" here"),
+        "{out}"
+    );
+    let (ok, out) = shell(
+        "\\c nowhere
+DELETE FROM t;
+",
+    );
+    assert!(
+        !ok && out.contains("3D000") && !out.contains("DELETE"),
+        "{out}"
+    );
     // Each told apart in the metrics.
     let (_, m) = http_get(metrics, "/metrics", None);
     for d in ["nucleus", "shop"] {

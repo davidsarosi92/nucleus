@@ -1442,3 +1442,21 @@ fn schedules_share_the_servers_places() {
         r.stop();
     }
 }
+
+/// A login that found the database before it was dropped does not enter it
+/// after.
+#[test]
+fn no_login_to_one_being_dropped() {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(&mut root, "CREATE DATABASE shop");
+    let found = named(&s.home, "shop").unwrap().unwrap();
+    run(&mut root, "DROP DATABASE shop; CREATE DATABASE shop");
+    let mut late = Session::new(found);
+    let e = late
+        .login("root")
+        .and_then(|()| late.admit(Context::default()))
+        .unwrap_err();
+    assert_eq!(e.code, "3D000", "{e:?}");
+    s.enter("root", "shop");
+}

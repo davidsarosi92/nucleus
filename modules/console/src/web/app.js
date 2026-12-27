@@ -92,7 +92,7 @@
   function login(error) {
     const user = h("input", { name: "user", autocomplete: "username", value: store.get("user", "nucleus") });
     const password = h("input", { name: "password", type: "password", autocomplete: "current-password" });
-    const database = h("input", { name: "database", placeholder: "nucleus (or a branch's name)",
+    const database = h("input", { name: "database", placeholder: "nucleus (or another database, or a branch)",
       value: store.get("database", "") });
     const button = h("button", { class: "btn primary", type: "submit" }, "Log in");
     const form = h("form", { class: "login", onsubmit: async (ev) => {

@@ -472,7 +472,8 @@ public sealed partial class NucleusConnection : DbConnection
     public override DataTable GetSchema(string collectionName) => GetSchema(collectionName, []);
 
     /// <summary>
-    /// <c>Tables</c>, <c>Columns</c>, <c>Indexes</c> (restricted by a table's name) or
+    /// <c>Databases</c> (those this user may enter, from nucleus 0.5.0), <c>Tables</c>,
+    /// <c>Columns</c>, <c>Views</c>, <c>ViewColumns</c>, <c>Indexes</c> (restricted by a name) or
     /// <c>MetaDataCollections</c>, from the server's catalog.
     /// </summary>
     public override DataTable GetSchema(string collectionName, string?[] restrictionValues)
@@ -499,6 +500,7 @@ public sealed partial class NucleusConnection : DbConnection
         (string name, string sql, string column) = collection.ToUpperInvariant() switch
         {
             "METADATACOLLECTIONS" => ("MetaDataCollections", "", ""),
+            "DATABASES" => ("Databases", "SELECT name AS database_name, owner, created AS create_date, comment FROM nc_catalog.databases", "name"),
             "TABLES" => ("Tables", "SELECT name AS table_name, comment FROM nc_catalog.tables", "name"),
             "COLUMNS" => ("Columns", "SELECT table_name, name AS column_name, position AS ordinal_position, type AS data_type, nullable AS is_nullable, "
                 + "default_expr AS column_default, comment FROM nc_catalog.columns", "table_name"),
@@ -506,7 +508,7 @@ public sealed partial class NucleusConnection : DbConnection
             "VIEWCOLUMNS" => ("ViewColumns", "SELECT view_name AS table_name, name AS column_name, position AS ordinal_position, type AS data_type "
                 + "FROM nc_catalog.view_columns", "view_name"),
             "INDEXES" => ("Indexes", "SELECT table_name, name AS index_name, columns, is_unique, is_primary FROM nc_catalog.indexes", "table_name"),
-            _ => throw new ArgumentException($"no schema collection \"{collection}\": MetaDataCollections, Tables, Columns, Views, ViewColumns, Indexes"),
+            _ => throw new ArgumentException($"no schema collection \"{collection}\": MetaDataCollections, Databases, Tables, Columns, Views, ViewColumns, Indexes"),
         };
         var table = new DataTable(name) { Locale = System.Globalization.CultureInfo.InvariantCulture };
         if (sql.Length == 0)
@@ -514,14 +516,14 @@ public sealed partial class NucleusConnection : DbConnection
             table.Columns.Add("CollectionName", typeof(string));
             table.Columns.Add("NumberOfRestrictions", typeof(int));
             table.Columns.Add("NumberOfIdentifierParts", typeof(int));
-            foreach (string c in (string[])["MetaDataCollections", "Tables", "Columns", "Views", "ViewColumns", "Indexes"]) table.Rows.Add(c, c[0] == 'M' ? 0 : 1, 1);
+            foreach (string c in (string[])["MetaDataCollections", "Databases", "Tables", "Columns", "Views", "ViewColumns", "Indexes"]) table.Rows.Add(c, c[0] == 'M' ? 0 : 1, 1);
             return table;
         }
         string order = name switch
         {
             "Columns" => " ORDER BY table_name, position",
             "ViewColumns" => " ORDER BY view_name, position",
-            "Tables" or "Views" => " ORDER BY name",
+            "Databases" or "Tables" or "Views" => " ORDER BY name",
             _ => " ORDER BY table_name, name",
         };
         var r = await Run(of is null ? Request.Of(sql + order) : Request.Of($"{sql} WHERE {column} = $1{order}", of), async, ct).ConfigureAwait(false);

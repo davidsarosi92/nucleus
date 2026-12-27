@@ -23421,7 +23421,11 @@ has the feature), DOCS, changelog.
   - *drivers:* the login names the database already, so the protocol
     stays.  To do: JDBC's `getCatalogs`, Django's test database, .NET's
     `GetSchema`, a branch's name beside the database's in the URL, and
-    every driver's tests on a second database.
+    every driver's tests on a second database.  ✅ 2026-12-27 (each logs in
+    to one it made), but for Django's test database, which stays a branch
+    of the main one, emptied, and for the branch's name beside a
+    database's: to be shown to the owner first.  `\l` and `\c` in the
+    shell; a login that met a `DROP DATABASE` got in: closed;
   From one database another is read, never written, as any other system
   is (A8); what must be written together belongs in schemas of one.
 

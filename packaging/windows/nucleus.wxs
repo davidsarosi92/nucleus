@@ -20,6 +20,8 @@
 
     msiexec /i nucleus.msi /qn ADDRESS=0.0.0.0 PORT=5433 STARTMODE=manual
             DATADIR=D:\nucleus ADMINPASSWORD=… SERVICE=0 (no service)
+            SUPERUSERFROM="local, 10.0.5.0/24" (where administrators log in
+            from; this machine alone unless said)
 
   An upgrade replaces the programs and upgrades the service in place, its
   settings and data kept (the dialog is not shown); an uninstall removes
@@ -57,6 +59,7 @@
     <Property Id="DATADIR" Secure="yes" />
     <Property Id="STARTMODE" Value="auto" Secure="yes" />
     <Property Id="ADMINPASSWORD" Secure="yes" Hidden="yes" />
+    <Property Id="SUPERUSERFROM" Secure="yes" />
     <!-- Never in a log: the password, and the command line with it. -->
     <Property Id="ARGPASSWORD" Hidden="yes" />
     <Property Id="NucleusServiceInstall" Hidden="yes" />
@@ -128,13 +131,16 @@
     <SetProperty Action="SetArgPassword" Id="ARGPASSWORD" Value="--password &quot;[ADMINPASSWORD]&quot;"
                  Before="SetNucleusServiceInstall" Sequence="execute"
                  Condition="ADMINPASSWORD AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SetArgSuperuserFrom" Id="ARGSUPERUSERFROM" Value="--superuser-from &quot;[SUPERUSERFROM]&quot;"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="SUPERUSERFROM AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
     <!-- Last: a trailing backslash escapes the closing quote, which the
          service command drops. -->
     <SetProperty Action="SetArgDir" Id="ARGDIR" Value="--dir &quot;[DATADIR]&quot;"
                  Before="SetNucleusServiceInstall" Sequence="execute"
                  Condition="DATADIR AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
     <SetProperty Action="SetNucleusServiceInstall" Id="NucleusServiceInstall"
-                 Value="&quot;[#NucleusExe]&quot; service install [ARGADDRESS] [ARGPORT] [ARGSTART] [ARGPASSWORD] [ARGDIR]"
+                 Value="&quot;[#NucleusExe]&quot; service install [ARGADDRESS] [ARGPORT] [ARGSTART] [ARGPASSWORD] [ARGSUPERUSERFROM] [ARGDIR]"
                  Before="NucleusServiceInstall" Sequence="execute" />
     <SetProperty Action="SetNucleusServiceUninstall" Id="NucleusServiceUninstall"
                  Value="&quot;[#NucleusExe]&quot; service uninstall"

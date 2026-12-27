@@ -531,6 +531,28 @@ int main() {
             CHECK(e.code() == "42704");
         }
     }
+    {
+        // Another database of the server (from 0.5.0): entered by its name.
+        Connection here(config());
+        auto shop = table();
+        auto refused = error_code(here, "CREATE DATABASE " + shop);
+        CHECK(refused.empty() || refused == "42601");
+        if (refused.empty()) {
+            {
+                auto c = config();
+                c.database = shop;
+                Connection there(c);
+                auto name = there.query("SELECT current_database()");
+                CHECK(name.rows[0][0].as<std::string>() == shop);
+                there.query("CREATE TABLE sold (name TEXT)");
+                there.query("INSERT INTO sold VALUES ('Tihany')");
+            }
+            CHECK(error_code(here, "SELECT * FROM sold") == "42P01");
+            auto sold = here.query("SELECT name FROM " + shop + ".public.sold");
+            CHECK(sold.rows[0][0].as<std::string>() == "Tihany");
+            here.query("DROP DATABASE " + shop + " WITH (FORCE)");
+        }
+    }
     // (A server from before protocol 17 cancels nothing.)
     if (!std::getenv("NUCLEUS_NO_CANCEL")) {
         // A running statement cancelled, and that one alone.

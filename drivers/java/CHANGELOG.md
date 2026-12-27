@@ -9,6 +9,8 @@
   `MERGE` too, against a server from 0.5.0.
 - JDBC: `getTables` gives views (`VIEW`), `getColumns` their columns,
   from a server from 0.5.0.
+- JDBC: `getCatalogs` gives the server's databases the user may enter,
+  from a server from 0.5.0; before, the connection's own alone.
 
 ## 0.2.3 — 2026-12-24 (preview)
 

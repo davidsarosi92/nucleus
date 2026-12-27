@@ -54,9 +54,23 @@ Droplets of the VPC and not from the internet.  How it is tested:
    on the Droplet, from DigitalOcean's metadata service; change it as
    the file says: `ALTER ROLE admin PASSWORD '…'`.)
 
-5. **From another Droplet of the VPC**:
-   `nucleus sql -h <the Droplet's VPC address>:20035 -U admin`, or a
-   driver with the same address.
+5. **A user for the application.**  Administrators log in from the
+   Droplet itself only (`superuser_from`, `docs/databases.md`): on it,
+
+   ```
+   nucleus sql -h <the Droplet's VPC address>:20035 -U admin \
+     -c "CREATE ROLE app LOGIN PASSWORD '…'; CREATE DATABASE app OWNER app"
+   ```
+
+   It does what it likes in its own database, and nothing elsewhere.
+
+6. **From another Droplet of the VPC**:
+   `nucleus sql -h <the Droplet's VPC address>:20035 -U app -d app`, or
+   a driver with the same address, user and database.  For administrators from there too,
+   `NUCLEUS_OPTIONS='--superuser-from local,<the VPC's range>'`.
+
+> **Changed in 0.5.0.** `admin` logged in from any address that reached
+> the server.
 
 What the script did, and its errors: `/var/log/cloud-init-output.log`.
 Run again by hand (`sudo sh user-data.sh`) it applies changed settings

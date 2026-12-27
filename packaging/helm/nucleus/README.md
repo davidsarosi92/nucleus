@@ -77,6 +77,11 @@ each other with it, so keep it.
     kubectl create secret generic nucleus-admin --from-file=password=/dev/stdin
   ```
 
+- `auth.superuserFrom: local` lets administrators in from the pod alone
+  (`kubectl exec`), `'local, 10.0.0.0/8'` from a network too; a single
+  server's.  **Without it a new database takes its administrator from any
+  address that reaches it.**  Better: set it, and give programs roles that
+  are no administrators.
 - With `helm template`, Argo CD and the like, use `existingSecret`: a
   generated password would be another one at each rendering.
 - A changed Secret is read at a pod's start.  In a cluster, nodes with

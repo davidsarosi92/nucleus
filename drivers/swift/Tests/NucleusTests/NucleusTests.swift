@@ -10,12 +10,29 @@ import Nucleus
 import XCTest
 
 final class NucleusTests: XCTestCase {
-    func connect() throws -> Connection {
+    func connect(database: String = "nucleus") throws -> Connection {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["NUCLEUS_PORT"].flatMap(UInt16.init) else {
             throw XCTSkip("no server: NUCLEUS_PORT is not set")
         }
-        return try Connection.connect(host: env["NUCLEUS_HOST"] ?? "127.0.0.1", port: port)
+        return try Connection.connect(host: env["NUCLEUS_HOST"] ?? "127.0.0.1", port: port, database: database)
+    }
+
+    /// Another database of the server (from 0.5.0): entered by its name.
+    func testAnotherDatabase() throws {
+        let here = try connect(), shop = table()
+        do {
+            try here.query("CREATE DATABASE \(shop)")
+        } catch let e as NucleusError where e.code == "42601" {
+            throw XCTSkip("a server from before 0.5.0 has one database")
+        }
+        defer { _ = try? here.query("DROP DATABASE \(shop) WITH (FORCE)") }
+        let there = try connect(database: shop)
+        XCTAssertEqual(try there.query("SELECT current_database()").rows[0][0], .text(shop))
+        try there.query("CREATE TABLE sold (name TEXT)")
+        try there.query("INSERT INTO sold VALUES ('Tihany')")
+        assertFails("42P01") { try here.query("SELECT * FROM sold") }
+        XCTAssertEqual(try here.query("SELECT name FROM \(shop).public.sold").rows[0][0], .text("Tihany"))
     }
 
     func testTypesBothWays() throws { try Conformance.typesBothWays(connect()) }

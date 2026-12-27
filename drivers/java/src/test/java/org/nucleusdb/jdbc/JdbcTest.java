@@ -318,7 +318,35 @@ public final class JdbcTest {
                 try (ResultSet r = m.getColumns(null, null, view, "name")) {
                     check(r.next() == views, "its column");
                 }
-                if (views) s.execute("DROP VIEW " + view);
+                if (views) {
+                    s.execute("DROP VIEW " + view);
+                    // Another database of the server: listed, entered by its name, its own tables.
+                    String shop = table();
+                    s.execute("CREATE DATABASE " + shop);
+                    try {
+                        List<String> databases = new ArrayList<>();
+                        try (ResultSet r = m.getCatalogs()) {
+                            while (r.next()) databases.add(r.getString("TABLE_CAT"));
+                        }
+                        check(databases.contains(shop) && databases.contains("nucleus"), "the databases: " + databases);
+                        String there = url().replaceFirst("(//[^/?]+)(/[^?]*)?", "$1/" + shop);
+                        try (Connection o = DriverManager.getConnection(there, "nucleus", "nucleus");
+                                Statement t = o.createStatement()) {
+                            equal(o.getCatalog(), shop, "where it is");
+                            t.execute("CREATE TABLE sold (id int); INSERT INTO sold VALUES (1), (2)");
+                            try (ResultSet r = o.getMetaData().getTables(null, null, "sold", null)) {
+                                check(r.next(), "its table");
+                                equal(r.getString("TABLE_CAT"), shop, "its database");
+                            }
+                        }
+                        try (ResultSet r = s.executeQuery("SELECT count(*) FROM " + shop + ".public.sold")) {
+                            r.next();
+                            equal(r.getLong(1), 2L, "read from the other");
+                        }
+                    } finally {
+                        s.execute("DROP DATABASE " + shop + " WITH (FORCE)");
+                    }
+                }
                 try (ResultSet r = m.getColumns(null, null, child, "%")) {
                     List<String> names = new ArrayList<>();
                     while (r.next()) {

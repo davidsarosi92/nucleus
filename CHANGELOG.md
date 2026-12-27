@@ -298,6 +298,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   fails, the oldest last backup, the oldest transaction.
 - The schedules of a server's databases have its eight places together,
   one database six at the most.
+- `ncsql` / `nucleus sql`: `\l` lists the databases, `\c` goes to another
+  one or a branch; the prompt names where it is.
+- A login that met a `DROP DATABASE` could enter the database as it went.
+- Where administrators log in from at an install: the Windows installer's
+  `SUPERUSERFROM`, the Helm chart's `auth.superuserFrom`.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

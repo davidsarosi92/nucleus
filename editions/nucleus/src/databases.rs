@@ -49,6 +49,10 @@ pub struct Files {
 const SHARED_EVERY: Duration = Duration::from_secs(2);
 const LEAST: usize = 1024;
 
+/// How long a dropped database's files are waited for that something still
+/// has open.
+const LET_GO: Duration = Duration::from_secs(5);
+
 /// One memory for all of them (`--cache`): each page cache's limit by what
 /// it is asked for, every [`SHARED_EVERY`].
 fn share_memory(home: Database, all: &Mutex<BTreeMap<u64, Running>>, total: usize) {
@@ -258,6 +262,15 @@ impl Host for Files {
         for end in KEY_FILES {
             gone(std::fs::remove_file(format!("{keys}.{end}")))?;
         }
-        gone(std::fs::remove_dir_all(path_of(&self.dir, id)))
+        // (On Windows not while a last handle is still being let go.)
+        let started = std::time::Instant::now();
+        loop {
+            match gone(std::fs::remove_dir_all(path_of(&self.dir, id))) {
+                Err(_) if started.elapsed() < LET_GO => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
+            }
+        }
     }
 }

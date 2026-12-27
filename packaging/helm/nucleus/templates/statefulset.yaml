@@ -167,6 +167,13 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- end }}
+            {{- with .Values.auth.superuserFrom }}
+            {{- if $cluster }}
+            {{- fail "auth.superuserFrom is a single server's: a cluster's nodes log in to each other as the administrator" }}
+            {{- end }}
+            - name: NUCLEUS_SUPERUSER_FROM
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

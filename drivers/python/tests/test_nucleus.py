@@ -96,6 +96,33 @@ class Cancellation(unittest.TestCase):
         self.check(host=os.environ["NUCLEUS_SOCKET"], port=PORT)
 
 
+class Databases(unittest.TestCase):
+    @server_only
+    def test_another_database_of_the_server(self):
+        shop = table()
+        with connect() as here:
+            try:
+                here.execute(f"CREATE DATABASE {shop}")
+            except nucleus.Error as e:
+                if e.code != "42601":
+                    raise
+                self.skipTest("a server from before 0.5.0 has one database")
+            try:
+                with connect(database=shop) as there:
+                    self.assertEqual(there.execute("SELECT current_database()").rows[0][0], shop)
+                    there.execute("CREATE TABLE sold (name TEXT)")
+                    there.execute("INSERT INTO sold VALUES ('Tihany')")
+                    with self.assertRaises(nucleus.Error) as e:
+                        here.execute("SELECT * FROM sold")
+                    self.assertEqual(e.exception.code, "42P01")
+                self.assertEqual(here.execute(f"SELECT name FROM {shop}.public.sold").rows[0][0], "Tihany")
+            finally:
+                here.execute(f"DROP DATABASE {shop} WITH (FORCE)")
+            with self.assertRaises(nucleus.Error) as e:
+                connect(database=shop)
+            self.assertEqual(e.exception.code, "3D000")
+
+
 class Conformance(unittest.TestCase):
     def test_types_both_ways(self):
         t = table()
