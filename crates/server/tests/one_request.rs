@@ -31,6 +31,7 @@ fn caller(user: &str, credential: Credential, peer: &str, tls: bool) -> Caller {
         tls: tls.then(|| TlsInfo {
             version: "TLSv1.3".into(),
             cipher: "TLS13_AES_128_GCM_SHA256".into(),
+            key_agreement: "X25519MLKEM768".into(),
             client_certificates: Vec::new(),
             client_name: None,
             channel_binding: None,

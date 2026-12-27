@@ -63,7 +63,7 @@ nucleus-aws-kms = { workspace = true, features = ["mock"] }
 # linearizability checker.
 nucleus-raft.workspace = true
 # Certificates for the servers that speak to each other.
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 nucleus-crypto.workspace = true
 
 [lints]

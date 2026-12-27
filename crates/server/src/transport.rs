@@ -55,6 +55,9 @@ pub struct TlsInfo {
     pub version: String,
     /// The cipher suite (`TLS13_AES_128_GCM_SHA256`).
     pub cipher: String,
+    /// How the two agreed on their keys (`X25519MLKEM768`, post-quantum;
+    /// `X25519`); empty when not known.
+    pub key_agreement: String,
     /// The client's certificate chain (DER, its own first), if it sent
     /// one, the server asked for it and it verified.
     pub client_certificates: Vec<Vec<u8>>,

@@ -270,8 +270,7 @@ fn nothing_older_than_tls_1_3() {
     use rustls::pki_types::pem::PemObject;
     let ca = Ca::new();
     let good = ca.sign("localhost", |_| {});
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS12])
@@ -350,8 +349,9 @@ fn a_member_shows_its_certificate() {
     );
 }
 
-/// What every client begins with is taken: no second round trip for another
-/// group of keys, which rustls asks for on its own where it has P-384.
+/// Keys safe from a quantum computer with who has them, and what every
+/// client begins with taken: no second round trip for another group of
+/// keys, which rustls asks for on its own where it has P-384.
 #[test]
 #[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn the_first_keys_offered_are_taken() {
@@ -359,26 +359,53 @@ fn the_first_keys_offered_are_taken() {
     let at = start(
         nucleus_server::Config::default().with_tls(Arc::new(tls_of(&ca.sign("localhost", |_| {})))),
     );
-    #[allow(deprecated)]
-    let mut provider = rustls::crypto::ring::default_provider();
-    use rustls::crypto::ring::kx_group;
-    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.cert.der().clone()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut c =
-        rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
-    let mut tcp = std::net::TcpStream::connect(("localhost", at.port())).unwrap();
-    while c.is_handshaking() {
-        c.complete_io(&mut tcp).unwrap();
+    let agreed = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut tcp = std::net::TcpStream::connect(("localhost", at.port())).unwrap();
+        while c.is_handshaking() {
+            c.complete_io(&mut tcp).unwrap();
+        }
+        (
+            c.negotiated_key_exchange_group().unwrap().name(),
+            c.handshake_kind().unwrap(),
+        )
+    };
+    let full = rustls::HandshakeKind::Full;
+    for (offered, group, kind) in [
+        (
+            vec![X25519MLKEM768, X25519, SECP256R1],
+            NamedGroup::X25519MLKEM768,
+            full,
+        ),
+        (vec![X25519MLKEM768], NamedGroup::X25519MLKEM768, full),
+        (vec![X25519, SECP256R1, SECP384R1], NamedGroup::X25519, full),
+        (vec![SECP256R1], NamedGroup::secp256r1, full),
+    ] {
+        assert_eq!(agreed(offered.clone()), (group, kind), "{offered:?}");
     }
-    assert_eq!(c.handshake_kind(), Some(rustls::HandshakeKind::Full));
-    assert_eq!(
-        c.negotiated_key_exchange_group().map(|g| g.name()),
-        Some(rustls::NamedGroup::X25519)
-    );
+    // nucleus's own client, and what the administrator sees of it.
+    let mut c = Client::connect(link(at.port(), Some(ca.checked()))).unwrap();
+    let r = c
+        .query(
+            "SELECT key_agreement FROM nc_catalog.sessions WHERE tls",
+            &[],
+            nucleus_client::Format::Text,
+        )
+        .unwrap();
+    assert!(format!("{r:?}").contains("X25519MLKEM768"), "{r:?}");
 }

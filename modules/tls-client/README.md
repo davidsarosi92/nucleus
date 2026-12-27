@@ -33,8 +33,12 @@ let db = nucleus_client::Client::connect(nucleus_client::Config {
 - The session is bound to the server's certificate for SCRAM
   (SCRAM-SHA-256-PLUS, RFC 5929's `tls-server-end-point`).
 
-TLS 1.2 and 1.3, rustls's safe defaults, ring's cryptography (no
-OpenSSL).  An application using it: `examples/axum`.
+TLS 1.2 and 1.3, rustls's safe defaults, AWS-LC's cryptography (no OpenSSL;
+a C compiler for the target): keys agreed on by X25519MLKEM768, safe from a
+quantum computer too, with whoever has it.  An application using it:
+`examples/axum`.
+
+> **Changed in 0.5.0.** Post-quantum key agreement; the cryptography was ring's.
 
 ## Licence
 

@@ -268,8 +268,8 @@ fn signed_by_the_account(jwt: &str, aud: &str) -> bool {
         return false;
     };
     let signed = format!("{}.{}", parts[0], parts[1]);
-    let key = ring::signature::UnparsedPublicKey::new(
-        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+    let key = aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
         public,
     );
     if key.verify(signed.as_bytes(), &sig).is_err() {

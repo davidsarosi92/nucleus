@@ -117,6 +117,9 @@ pub struct Context {
     pub auth_method: String,
     /// Over TLS.
     pub tls: bool,
+    /// How the TLS session's keys were agreed on (`X25519MLKEM768`); not
+    /// kept in the audit log.
+    pub key_agreement: Option<String>,
 }
 
 /// The settings a session's connection context gives, which no `SET` can

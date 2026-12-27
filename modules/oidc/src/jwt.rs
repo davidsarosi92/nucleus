@@ -4,7 +4,7 @@
 //! JSON Web Tokens (RFC 7519) in compact form, their signatures (RFC 7515,
 //! 7518, 8037) and key sets (RFC 7517).
 
-use ring::signature;
+use aws_lc_rs::signature;
 use serde_json::{Map, Value};
 
 /// base64url without padding (RFC 4648 §5), as JOSE writes it.

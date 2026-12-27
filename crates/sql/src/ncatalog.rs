@@ -297,6 +297,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("transaction_started", DataType::TimestampTz),
             ("branch", T),
             ("node", I),
+            ("key_agreement", T),
         ],
     ),
     (
@@ -1552,6 +1553,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 let s = s.info;
                 let ran = doing.statement != 0;
                 let client = s.client();
+                let keys = s.context.key_agreement.filter(|k| !k.is_empty());
                 out.push(vec![
                     Value::Int(s.id as i64),
                     text(s.user),
@@ -1581,6 +1583,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     doing.transaction.map_or(Value::Null, Value::TimestampTz),
                     text(s.branch),
                     node.map_or(Value::Null, |n| Value::Int(n as i64)),
+                    keys.map_or(Value::Null, text),
                 ]);
             }
         }

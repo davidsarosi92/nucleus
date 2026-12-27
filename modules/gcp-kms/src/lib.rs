@@ -57,7 +57,7 @@ enum Source {
     /// A service account's key: a JWT it signs, exchanged at `token_uri`.
     ServiceAccount {
         email: String,
-        key: Box<ring::rsa::KeyPair>,
+        key: Box<aws_lc_rs::rsa::KeyPair>,
         key_id: String,
         token_uri: String,
     },
@@ -245,7 +245,7 @@ impl Source {
             Some("service_account") => {
                 let der = pem_der(&field("private_key")?)
                     .ok_or_else(|| format!("{file}: the private key is not PEM"))?;
-                let key = ring::rsa::KeyPair::from_pkcs8(&der)
+                let key = aws_lc_rs::rsa::KeyPair::from_pkcs8(&der)
                     .map_err(|e| format!("{file}: the private key: {e}"))?;
                 Ok(Source::ServiceAccount {
                     email: field("client_email")?,
@@ -290,10 +290,10 @@ impl Source {
                     b64url(header.to_string().as_bytes()),
                     b64url(claims.to_string().as_bytes())
                 );
-                let mut sig = vec![0u8; key.public().modulus_len()];
+                let mut sig = vec![0u8; key.public_modulus_len()];
                 key.sign(
-                    &ring::signature::RSA_PKCS1_SHA256,
-                    &ring::rand::SystemRandom::new(),
+                    &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    &aws_lc_rs::rand::SystemRandom::new(),
                     signing.as_bytes(),
                     &mut sig,
                 )

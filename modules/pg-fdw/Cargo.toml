@@ -34,7 +34,7 @@ nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
 nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
 # TLS against a real PostgreSQL in the tests.
 nucleus-tls = { version = "0.1.0", path = "../tls" }
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lints.rust]
 unsafe_code = "forbid"

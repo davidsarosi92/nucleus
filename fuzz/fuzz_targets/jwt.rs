@@ -14,7 +14,7 @@ use libfuzzer_sys::fuzz_target;
 use nucleus_kv::Kv;
 use nucleus_oidc::{Jwks, Keys, Oidc};
 use nucleus_server::Bearer;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
 fn b64(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

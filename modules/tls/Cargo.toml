@@ -19,15 +19,15 @@ nucleus-server = { version = "0.4.0", path = "../../crates/server" }
 nucleus-client = { version = "0.4.0", path = "../../crates/client" }
 # The client's side (ClientTls, re-exported), and what both sides share.
 nucleus-tls-client = { version = "0.1.0", path = "../tls-client" }
-# TLS 1.2 and 1.3, with ring's cryptography (no C toolchain beyond a
-# compiler for ring's assembly, no OpenSSL).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS 1.2 and 1.3, with AWS-LC's cryptography: post-quantum key agreement
+# (X25519MLKEM768), a C compiler for the target, no OpenSSL.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [dev-dependencies]
 nucleus-crypto = { version = "0.4.0", path = "../../crates/crypto" }
 nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
 nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lints.rust]
 unsafe_code = "forbid"

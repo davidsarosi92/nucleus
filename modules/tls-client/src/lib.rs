@@ -13,7 +13,8 @@
 //! MIT, as the client is: a program reaching a nucleus server over TLS
 //! carries none of the database's code (the server's side is
 //! `nucleus-tls`, built on this).  TLS 1.2 and 1.3, with rustls's safe
-//! defaults and ring's cryptography.
+//! defaults and AWS-LC's cryptography, post-quantum key agreement
+//! (X25519MLKEM768) with whoever has it.
 
 use std::io;
 use std::net::TcpStream;
@@ -38,25 +39,25 @@ pub mod support {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    /// ring's provider: TLS 1.2 and 1.3, X25519 and the NIST curves.
-    /// rustls 0.23.48 deprecates it for lacking post-quantum key exchange
-    /// (X25519MLKEM768 is aws-lc-rs's alone), and ring's parts cannot be
-    /// put together from outside (its random source and key loader are
-    /// private): the deprecation is allowed here, deliberately — ring
-    /// stays the module's cryptography (no C library beyond ring's own
-    /// assembly) until post-quantum key exchange is decided (PLAN.md
-    /// §M14.25).
-    #[allow(deprecated)]
+    /// AWS-LC's provider: TLS 1.2 and 1.3, the keys agreed on by
+    /// X25519MLKEM768 wherever both ends have it: X25519 beside ML-KEM-768
+    /// (FIPS 203), safe as long as either is, so that what is recorded today
+    /// is not read once a quantum computer breaks X25519.  Which group is
+    /// taken is part of what both ends sign: nobody between them takes the
+    /// better one away unseen.
     ///
-    /// Its groups are X25519 and P-256: from 0.23.47 on a rustls server that
-    /// has P-384 asks for it whatever its order says, which costs every
-    /// client that began with X25519 — all of them — another round trip, and
-    /// both ends six times the work (215 → 1230 µs a handshake), for no
-    /// strength X25519 lacks here.
+    /// X25519 and P-256 are for who has no more (a client sends its X25519
+    /// key along, no round trip lost).  P-384 is left out: from 0.23.47 on a
+    /// rustls server that has it asks for it before X25519 whatever its
+    /// order says, which costs another round trip and six times the work.
     pub fn provider() -> Arc<CryptoProvider> {
-        use rustls::crypto::ring::{default_provider, kx_group};
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
         Arc::new(CryptoProvider {
-            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+            kx_groups: vec![
+                kx_group::X25519MLKEM768,
+                kx_group::X25519,
+                kx_group::SECP256R1,
+            ],
             ..default_provider()
         })
     }
@@ -307,7 +308,7 @@ impl rustls::client::danger::ServerCertVerifier for ByHash {
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         if let Some(pin) = &self.pin
-            && ring::digest::digest(&ring::digest::SHA256, end_entity).as_ref() != pin
+            && aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity).as_ref() != pin
         {
             return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
         }
@@ -394,21 +395,21 @@ pub mod der {
         const ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04];
         let hash = match oid {
             [r @ .., last] if r == RSA => match last {
-                4 | 5 | 11 => &ring::digest::SHA256,
-                12 => &ring::digest::SHA384,
-                13 => &ring::digest::SHA512,
+                4 | 5 | 11 => &aws_lc_rs::digest::SHA256,
+                12 => &aws_lc_rs::digest::SHA384,
+                13 => &aws_lc_rs::digest::SHA512,
                 _ => return None,
             },
-            [e @ .., 1] if e == ECDSA => &ring::digest::SHA256,
+            [e @ .., 1] if e == ECDSA => &aws_lc_rs::digest::SHA256,
             [e @ .., 3, n] if e == ECDSA => match n {
-                2 => &ring::digest::SHA256,
-                3 => &ring::digest::SHA384,
-                4 => &ring::digest::SHA512,
+                2 => &aws_lc_rs::digest::SHA256,
+                3 => &aws_lc_rs::digest::SHA384,
+                4 => &aws_lc_rs::digest::SHA512,
                 _ => return None,
             },
             _ => return None,
         };
-        Some(ring::digest::digest(hash, cert).as_ref().to_vec())
+        Some(aws_lc_rs::digest::digest(hash, cert).as_ref().to_vec())
     }
 
     const SEQUENCE: u8 = 0x30;
@@ -483,10 +484,10 @@ mod tests {
     #[test]
     fn server_end_points() {
         let c = certificate(&rcgen::PKCS_ECDSA_P256_SHA256, "x");
-        let want = ring::digest::digest(&ring::digest::SHA256, &c);
+        let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &c);
         assert_eq!(der::server_end_point(&c).as_deref(), Some(want.as_ref()));
         let c = certificate(&rcgen::PKCS_ECDSA_P384_SHA384, "x");
-        let want = ring::digest::digest(&ring::digest::SHA384, &c);
+        let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA384, &c);
         assert_eq!(der::server_end_point(&c).as_deref(), Some(want.as_ref()));
         // Ed25519 names no hash: no channel binding.
         let c = certificate(&rcgen::PKCS_ED25519, "x");

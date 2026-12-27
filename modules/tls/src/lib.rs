@@ -217,6 +217,11 @@ impl ServerTls {
                 .and_then(|c| c.suite().as_str())
                 .unwrap_or_default()
                 .to_string(),
+            key_agreement: s
+                .conn
+                .negotiated_key_exchange_group()
+                .map(|g| format!("{:?}", g.name()))
+                .unwrap_or_default(),
             client_name: client_certificates
                 .first()
                 .filter(|_| client)

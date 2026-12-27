@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{self, KeyPair};
 use nucleus_client::{Client, Config, Error, Value};
 use nucleus_kv::{Database, Kv, Options};
 use nucleus_oidc::{Jwks, Keys, Oidc};
-use ring::rand::SystemRandom;
-use ring::signature::{self, KeyPair};
 use serde_json::json;
 
 const ISSUER: &str = "https://issuer.test";
@@ -55,7 +55,6 @@ impl Issuer {
             p256: signature::EcdsaKeyPair::from_pkcs8(
                 &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
                 p256.as_ref(),
-                &rng,
             )
             .unwrap(),
             ed: signature::Ed25519KeyPair::from_pkcs8(ed.as_ref()).unwrap(),
@@ -63,12 +62,12 @@ impl Issuer {
     }
 
     fn jwks(&self) -> serde_json::Value {
-        let rsa: ring::rsa::PublicKeyComponents<Vec<u8>> = self.rsa.public().into();
+        let rsa = self.rsa.public_key();
         let p = self.p256.public_key().as_ref();
         json!({"keys": [
             {"kty": "RSA", "kid": "rsa", "alg": "RS256", "use": "sig",
-             "n": b64(&rsa.n),
-             "e": b64(&rsa.e)},
+             "n": b64(rsa.modulus().big_endian_without_leading_zero()),
+             "e": b64(rsa.exponent().big_endian_without_leading_zero())},
             {"kty": "EC", "kid": "p256", "crv": "P-256", "x": b64(&p[1..33]), "y": b64(&p[33..])},
             {"kty": "OKP", "kid": "ed", "crv": "Ed25519", "x": b64(self.ed.public_key().as_ref())},
             {"kty": "RSA", "kid": "enc", "use": "enc", "n": "AQAB", "e": "AQAB"},
@@ -86,7 +85,7 @@ impl Issuer {
         let rng = SystemRandom::new();
         let sig = match kid {
             "rsa" => {
-                let mut s = vec![0; self.rsa.public().modulus_len()];
+                let mut s = vec![0; self.rsa.public_modulus_len()];
                 self.rsa
                     .sign(
                         &signature::RSA_PKCS1_SHA256,

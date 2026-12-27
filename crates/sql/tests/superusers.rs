@@ -16,7 +16,7 @@ fn enter(kv: &Arc<dyn Kv>, user: &str, from: Option<&str>) -> Result<Session> {
         client_addr: from.map(|a| a.parse().unwrap()),
         front_end: "ncp".into(),
         auth_method: "password".into(),
-        tls: false,
+        ..Context::default()
     })?;
     Ok(s)
 }

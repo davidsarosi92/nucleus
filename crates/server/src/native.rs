@@ -364,7 +364,10 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         let secured = tls.accept(stream)?;
         log(
             "tls",
-            &format!("{} {}", secured.info.version, secured.info.cipher),
+            &format!(
+                "{} {} {}",
+                secured.info.version, secured.info.cipher, secured.info.key_agreement
+            ),
         );
         tls_info = Some(secured.info);
         secured.stream
@@ -1300,6 +1303,9 @@ fn context(
         front_end: front_end.into(),
         auth_method: method.into(),
         tls: tls.is_some(),
+        key_agreement: tls
+            .map(|t| t.key_agreement.clone())
+            .filter(|k| !k.is_empty()),
     }
 }
 

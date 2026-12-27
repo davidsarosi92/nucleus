@@ -39,11 +39,11 @@ jobs:
         include:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # musl: a C compiler for ring's code (the tls module), as in CI;
+          # musl: a C compiler for AWS-LC's code (the tls module), as in CI;
           # rpm and file for the .rpm (rpmbuild), dpkg-deb is there.
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  apt: musl-tools rpm file, cc: musl-gcc }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, apt: musl-tools rpm file, cc: musl-gcc }
-          - { os: ubuntu-latest,    target: i686-unknown-linux-musl,    apt: gcc-multilib rpm file, cc: gcc }
+          - { os: ubuntu-latest,    target: i686-unknown-linux-musl,    apt: gcc-multilib rpm file, cc: musl-i686 }
           - { os: macos-latest,     target: aarch64-apple-darwin }
           - { os: macos-latest,     target: x86_64-apple-darwin }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
@@ -56,7 +56,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
       - name: C compiler for the target
         if: matrix.cc
-        run: echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=${{ matrix.cc }}" >> "$GITHUB_ENV"
+        # i686: gcc -m32 with musl's own headers (scripts/musl-i686-cc.sh).
+        run: |
+          cc=${{ matrix.cc }}
+          if [ "$cc" = musl-i686 ]; then cc=$(bash scripts/musl-i686-cc.sh "$RUNNER_TEMP/musl-i686"); fi
+          echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=$cc" >> "$GITHUB_ENV"
       - name: Version matches the tag
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

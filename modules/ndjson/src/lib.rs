@@ -99,10 +99,17 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config) -> io::Re
         };
         let socket = socket(&stream);
         let secured = tls.accept(stream)?;
-        return serve(secured.stream, kv, config, peer, true, socket);
+        return serve(
+            secured.stream,
+            kv,
+            config,
+            peer,
+            Some(secured.info.key_agreement),
+            socket,
+        );
     }
     let socket = socket(&stream);
-    serve(Box::new(stream), kv, config, peer, false, socket)
+    serve(Box::new(stream), kv, config, peer, None, socket)
 }
 
 /// The socket itself, for another session to end this one by.
@@ -113,7 +120,7 @@ fn socket(stream: &TcpStream) -> Option<Arc<dyn nucleus_server::Peer>> {
 
 /// Serves one client over any byte stream (no TLS, no client address).
 pub fn handle_stream(stream: Box<dyn Stream>, kv: Arc<dyn Kv>, config: &Config) -> io::Result<()> {
-    serve(stream, kv, config, None, false, None)
+    serve(stream, kv, config, None, None, None)
 }
 
 /// A JSON string (the engine's own writer, as `jsonb`'s text is made).
@@ -152,7 +159,7 @@ struct Conn<'a> {
     kv: Arc<dyn Kv>,
     config: &'a Config,
     peer: Option<IpAddr>,
-    tls: bool,
+    tls: Option<String>,
 }
 
 impl Conn<'_> {
@@ -161,7 +168,8 @@ impl Conn<'_> {
             client_addr: self.peer,
             front_end: "ndjson".into(),
             auth_method: nucleus_server::password_method(self.config, &*self.kv, user).into(),
-            tls: self.tls,
+            tls: self.tls.is_some(),
+            key_agreement: self.tls.clone(),
         }
     }
 
@@ -207,7 +215,7 @@ fn serve(
     kv: Arc<dyn Kv>,
     config: &Config,
     peer: Option<IpAddr>,
-    tls: bool,
+    tls: Option<String>,
     socket: Option<Arc<dyn nucleus_server::Peer>>,
 ) -> io::Result<()> {
     let (r, w) = nucleus_server::transport::split(stream);

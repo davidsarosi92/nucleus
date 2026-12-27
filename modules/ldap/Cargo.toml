@@ -17,13 +17,13 @@ extension-api = 1
 [dependencies]
 nucleus-server = { version = "0.4.0", path = "../../crates/server" }
 # LDAPS and StartTLS.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 
 [dev-dependencies]
 nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
 nucleus-client = { version = "0.4.0", path = "../../crates/client" }
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lints.rust]
 unsafe_code = "forbid"

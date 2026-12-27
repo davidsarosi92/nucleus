@@ -23504,12 +23504,18 @@ has the feature), DOCS, changelog.
   `FROM`'s table of that name; `a.t.x` meant a subquery called `t` as well;
   rustls from 0.23.47 on asks for P-384, a round trip and 1 ms more.
   Tried on three nodes of 0.4.8 with TLS rolled to this one: no write lost.
-  **Post-quantum key agreement** (X25519MLKEM768) is not in ring, the
-  library in use (§M14.25).  Measured, rustls on aws-lc-rs in place of ring,
+  **Post-quantum key agreement** (X25519MLKEM768; draft-ietf-tls-ecdhe-mlkem,
+  ML-KEM of FIPS 203) — the owner's yes, 2026-12-27.  It is not in ring, the
+  library until now (§M14.25): rustls runs on aws-lc-rs.  Measured before,
   this Mac, both ends of a handshake: 275 µs against X25519's 215 (197 by
   aws-lc-rs), 3358 bytes against 980; the rows' own encryption as fast (2.3
-  GB/s); a program 1.7 MB larger, built twice as long, with a C library that
-  needs a C compiler for each target.  To be decided with the owner.
+  GB/s); a program 1.7 MB larger, with a C library that needs a C compiler
+  for each target.  Offered first, not demanded: the drivers' TLS libraries
+  do not all have it, nor does 0.4 in a rolling upgrade; the choice is in
+  the signed transcript, so it cannot be stripped.  A client without it
+  loses no round trip.  `nc_catalog.sessions.key_agreement` shows it.  The
+  engines for phones have no TLS and do not grow.  tonic (nucleus-grpc's
+  tests) went to 0.13 for the same library, and rustls-pemfile with 0.12.
 
 **B — drivers and distribution.**
 
@@ -25267,7 +25273,7 @@ has the feature), DOCS, changelog.
   modules keep ring, the deprecation allowed where the provider is
   made — whether to offer aws-lc-rs (a C library of its own, against
   "ring's cryptography, no C toolchain beyond its assembly") is the
-  owner's decision, open.
+  owner's decision, open (yes, 2026-12-27: §M30 A13).
 - **2026-12-22** — **0.4.6: Django and Celery where Redis would be.**
   Asked: can nucleus be a Django application's cache and its broker, and
   can one instance be the database, the cache and the broker?  Both, in

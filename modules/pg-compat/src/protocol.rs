@@ -743,6 +743,7 @@ fn serve(
                 front_end: "pg".into(),
                 auth_method: nucleus_server::password_method(config, &*kv, &user).into(),
                 tls: tls_info.is_some(),
+                key_agreement: tls_info.as_ref().map(|t| t.key_agreement.clone()),
             },
             "28P01",
             &format!("password authentication failed for user \"{user}\""),
@@ -802,6 +803,7 @@ fn serve(
                 front_end: "pg".into(),
                 auth_method: method.into(),
                 tls: tls_info.is_some(),
+                key_agreement: tls_info.as_ref().map(|t| t.key_agreement.clone()),
             })
         });
     if let Err(e) = admitted {

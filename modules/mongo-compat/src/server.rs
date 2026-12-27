@@ -45,8 +45,9 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
             .try_clone()
             .ok()
             .map(|s| Arc::new(s) as Arc<dyn Peer>);
-        let stream = tls.accept(stream)?.stream;
-        return serve(stream, kv, config, id, peer, true, client, Some(login));
+        let s = tls.accept(stream)?;
+        let keys = Some(s.info.key_agreement);
+        return serve(s.stream, kv, config, id, peer, keys, client, Some(login));
     }
     let shared = Arc::new(stream);
     let client: Arc<dyn Peer> = Arc::clone(&shared) as _;
@@ -57,7 +58,7 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         config,
         id,
         peer,
-        false,
+        None,
         Some(client),
         Some(login),
     )
@@ -99,7 +100,7 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, false, None, None)
+    serve(stream, kv, config, id, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,7 +110,7 @@ fn serve(
     config: &Config,
     id: u32,
     peer: Option<IpAddr>,
-    tls: bool,
+    tls: Option<String>,
     client: Option<Arc<dyn Peer>>,
     mut login: Option<Login>,
 ) -> io::Result<()> {
@@ -191,7 +192,7 @@ struct Conn<'c> {
     config: &'c Config,
     id: u32,
     peer: Option<IpAddr>,
-    tls: bool,
+    tls: Option<String>,
     /// Its connection, and once logged in the look at it while a
     /// statement runs.
     client: Option<Arc<dyn Peer>>,
@@ -749,7 +750,8 @@ impl Conn<'_> {
             client_addr: self.peer,
             front_end: "mongo".into(),
             auth_method: method.into(),
-            tls: self.tls,
+            tls: self.tls.is_some(),
+            key_agreement: self.tls.clone(),
         }
     }
 

@@ -23,7 +23,11 @@ carries no TLS library (nucleus PLAN.md §M14.25).
   > **Changed in 0.4.4.** `ClientTls` lives in `nucleus-tls-client`;
   > `nucleus_tls::ClientTls` still names it.
 
-TLS 1.2 and 1.3, rustls's safe defaults, ring's cryptography (no OpenSSL).
+TLS 1.2 and 1.3, rustls's safe defaults, AWS-LC's cryptography (no OpenSSL;
+a C compiler for the target): keys agreed on by X25519MLKEM768, safe from a
+quantum computer too, with whoever has it.
+
+> **Changed in 0.5.0.** Post-quantum key agreement; the cryptography was ring's.
 
 ```rust
 use std::sync::Arc;

@@ -272,6 +272,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
     login alone no longer makes a member, node or replica: it shows a
     certificate.  The Helm chart refuses a cluster without TLS
     (`cluster.unencrypted` allows it).
+- **Post-quantum key agreement** in every TLS connection, a client's too:
+  X25519MLKEM768 with whoever has it, X25519 or P-256 with the others, as
+  before.  What is recorded today is not read once a quantum computer breaks
+  X25519.  `nc_catalog.sessions.key_agreement` shows how each session's keys
+  were agreed on.  The cryptography is AWS-LC's in place of ring's: building
+  the server needs a C compiler for the target.
 - **Security, fixed:** a role with `USAGE` on a foreign server could make a
   foreign table of it that named another host, and whoever read the table
   sent their own login there.  Where a server is and how the link to it is

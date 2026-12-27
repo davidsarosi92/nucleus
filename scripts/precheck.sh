@@ -24,11 +24,10 @@
 # there but the wasm tests.
 #
 # Needs: the targets (`rustup target add …`, listed when missing); LLVM's
-# clang, clang-cl, llvm-ar and llvm-lib (macOS: `brew install llvm`;
-# LLVM=<its bin directory> elsewhere) for ring's C code (the tls module),
-# compiled for the check only, against stand-in headers in
-# target/precheck/include where no SDK for the target is at hand (Windows,
-# Android, musl); Node for the wasm tests.
+# clang, llvm-ar and llvm-lib (macOS: `brew install llvm`; LLVM=<its bin
+# directory> elsewhere) for the build script of the tls module's
+# cryptography (AWS-LC), whose C is not compiled here (below); Node for the
+# wasm tests.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -44,10 +43,10 @@ done
 llvm=${LLVM:-}
 if [ -z "$llvm" ]; then
   for d in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin; do
-    [ -x "$d/clang-cl" ] && llvm=$d && break
+    [ -x "$d/clang" ] && llvm=$d && break
   done
 fi
-[ -n "$llvm" ] || { echo "precheck: LLVM's clang-cl not found (brew install llvm, or LLVM=<bin dir>)" >&2; exit 1; }
+[ -n "$llvm" ] || { echo "precheck: LLVM's clang not found (brew install llvm, or LLVM=<bin dir>)" >&2; exit 1; }
 
 targets=(x86_64-pc-windows-msvc i686-unknown-linux-musl wasm32-wasip1 aarch64-linux-android aarch64-apple-ios)
 installed=$(rustup target list --installed)
@@ -60,20 +59,40 @@ if [ ${#missing[@]} -gt 0 ]; then
   exit 1
 fi
 
-# Stand-ins for the C library headers ring includes, enough to compile
-# it (never to run it) for Windows.
-inc=$root/target/precheck/include
-mkdir -p "$inc"
-printf '#define assert(x) ((void)0)\n' >"$inc/assert.h"
-printf '#include <stddef.h>\nvoid abort(void);\nvoid *malloc(size_t);\nvoid free(void *);\nunsigned long _byteswap_ulong(unsigned long);\nunsigned __int64 _byteswap_uint64(unsigned __int64);\n' >"$inc/stdlib.h"
-printf '#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\nvoid *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\n' >"$inc/string.h"
-export CC_x86_64_pc_windows_msvc=$llvm/clang-cl AR_x86_64_pc_windows_msvc=$llvm/llvm-lib
-export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc /X -ffreestanding -I$inc -Wno-implicit-function-declaration"
-for t in i686-unknown-linux-musl aarch64-linux-android aarch64-apple-ios; do
-  v=$(tr '-' '_' <<<"$t")
-  export "CC_$v=$llvm/clang" "AR_$v=$llvm/llvm-ar" \
-    "CFLAGS_$v=--target=$t -ffreestanding -I$inc -Wno-implicit-function-declaration"
+# `cargo check` runs AWS-LC's build script (the tls module), which compiles
+# its C.  Nothing is linked, and no SDK for these targets is at hand: a
+# compiler that answers what the script asks of it (which one it is) and
+# makes an empty object of each file.  The C itself CI compiles.
+stub=$root/target/precheck/stub
+mkdir -p "$stub"
+printf 'typedef int nothing;\n' >"$stub/empty.c"
+cat >"$stub/cc" <<'STUB'
+#!/bin/sh
+# $STUB_CLANG, but every object it makes is empty (scripts/precheck.sh).
+out= prev= compile= target=
+for a in "$@"; do
+  case "$prev" in -o) out=$a ;; esac
+  case "$a" in
+    -E|--version|-version|-dumpmachine) exec "$STUB_CLANG" "$@" ;;
+    -c|/c) compile=1 ;;
+    --target=*) target=$a ;;
+    -Fo?*|/Fo?*) out=${a#?Fo} ;;
+  esac
+  prev=$a
 done
+[ -n "$compile" ] || exec "$STUB_CLANG" "$@"
+if [ -z "$out" ]; then
+  for a in "$@"; do case "$a" in *.c|*.S) out=$(basename "${a%.*}").o ;; esac; done
+fi
+exec "$STUB_CLANG" $target -c -o "$out" "$(dirname "$0")/empty.c"
+STUB
+chmod +x "$stub/cc"
+export STUB_CLANG=$llvm/clang
+for t in x86_64-pc-windows-msvc i686-unknown-linux-musl aarch64-linux-android aarch64-apple-ios; do
+  v=$(tr '-' '_' <<<"$t")
+  export "CC_$v=$stub/cc" "AR_$v=$llvm/llvm-ar" "CFLAGS_$v=--target=$t"
+done
+export AR_x86_64_pc_windows_msvc=$llvm/llvm-lib
 
 failed=()
 step() {

@@ -30,10 +30,10 @@ nucleus-crypto = { version = "0.4.0", path = "../../crates/crypto" }
 nucleus-tls = { version = "0.1.0", path = "../tls" }
 prost = "0.13"
 prost-types = "0.13"
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tokio-stream = "0.1"
-tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "tls"] }
+tonic = { version = "0.13", default-features = false, features = ["transport", "codegen", "prost", "tls-aws-lc"] }
 
 [lints.rust]
 unsafe_code = "forbid"

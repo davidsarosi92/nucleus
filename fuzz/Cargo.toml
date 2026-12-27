@@ -29,7 +29,7 @@ nucleus-files = { path = "../modules/files" }
 # The other Zstandard decoder the `codecs` target checks against.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # Signs the tokens the `jwt` target makes (as an issuer would).
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "ring-sig-verify", "ring-io", "alloc", "prebuilt-nasm"] }
 
 [profile.release]
 debug = 1

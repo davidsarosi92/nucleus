@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Post-quantum key agreement (X25519MLKEM768) with whoever has it, X25519
+  and P-256 with the others; the cryptography is AWS-LC's (aws-lc-rs) in
+  place of ring's, whose C needs a C compiler for the target (§M30 A13).
 - `ServerTls::accepting_peers`: other servers known by a certificate of an
   authority of their own (§M30 A13), told apart from clients' certificates.
 - What a TLS 1.3 session exports for a login bound to it (RFC 9266).

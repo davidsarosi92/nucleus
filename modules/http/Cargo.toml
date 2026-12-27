@@ -14,7 +14,7 @@ extension-api = 1
 
 [dependencies]
 # TLS for every address but loopback.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 
 [lints.rust]

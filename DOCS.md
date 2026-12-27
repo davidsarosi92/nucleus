@@ -119,8 +119,8 @@ that builds on one platform and not another (`std::os::unix` outside
 another platform's `cfg` shows, under CI's `-D warnings`) or a test
 that starts a thread under WASI: format, clippy, the module boundaries,
 `cargo check` of the workspace for Windows and 32-bit Linux and of the
-core crates and the embedded edition for WASI, Android and iOS (ring's
-C code compiled for the check by LLVM against stand-in headers), then
+core crates and the embedded edition for WASI, Android and iOS (the
+C of the TLS library left out: nothing is linked), then
 the wasm job's tests under Node's WASI (`--quick` leaves them out).
 
 ```sh
@@ -153,9 +153,10 @@ core crates (`[patch.crates-io]`) and runs its tests there.
 
   The `i686` musl tests run as 32-bit binaries on a 64-bit Linux
 kernel, which is what catches 64-bit `usize` assumptions.  The `tls` module's
-cryptography (ring) has C and assembly, so a musl target needs a C
+cryptography (AWS-LC) has C and assembly, so a musl target needs a C
 compiler for it: `musl-gcc` (Debian / Ubuntu `musl-tools`) for x86_64 and
-aarch64, the multilib `gcc` for i686 — CI sets `CC_<target>`, e.g.
+aarch64; for i686 `scripts/musl-i686-cc.sh <dir>` makes one of the
+multilib `gcc` and musl's own headers — CI sets `CC_<target>`, e.g.
 `CC_x86_64_unknown_linux_musl=musl-gcc`.
 
 **Simulation tests** take their seeds from `harness::run` (§3.4).  The test
@@ -7269,7 +7270,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.migrations` | `version`, `name`, `checksum`, `applied_at`, `applied_by` — each migration applied (`RECORD MIGRATION`, `nucleus migrate`, §8.34) |
 | `nc_catalog.definitions` | `position`, `kind`, `name`, `table_name`, `definition` — every schema object as the statement that makes it, in an order that replays (§8.33) |
 | `nc_catalog.history` | `retention` (the retention by time; NULL without one), `oldest_time`, `oldest_commit` (how far back `AS OF` reaches: the oldest snapshot whose commit time is recorded), `newest_commit` — one row (§8.7, §M14.14) |
-| `nc_catalog.sessions` | `id`, `user_name`, `session_user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `read_only`, `as_role`, `roles` (active at login), `started`, `state` (`active`, `idle`, `in transaction`, `failed transaction`), `state_changed`, `statement_number`, `statement`, `statement_started`, `transaction_started`, `branch`, `node` (the sessions a front end admitted, and what each runs or ran last; an administrator and `monitor_roles` see all, others their own; *Sessions* in §9) |
+| `nc_catalog.sessions` | `id`, `user_name`, `session_user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `read_only`, `as_role`, `roles` (active at login), `started`, `state` (`active`, `idle`, `in transaction`, `failed transaction`), `state_changed`, `statement_number`, `statement`, `statement_started`, `transaction_started`, `branch`, `node`, `key_agreement` (over TLS, how its keys were agreed on: `X25519MLKEM768` is post-quantum, `X25519` and `secp256r1` are not) (the sessions a front end admitted, and what each runs or ran last; an administrator and `monitor_roles` see all, others their own; *Sessions* in §9) |
 | `nc_catalog.policies` | `table_name`, `name`, `permissive`, `command`, `roles`, `using`, `with_check` |
 | `nc_catalog.role_settings` | `role` (`NULL`: every role), `database` (`NULL`: every database), `name`, `value` (§8.59) |
 | `nc_catalog.tokens` | `name`, `login`, `role`, `read_only`, `tables`, `valid_until`, `created`, `created_by`, `max_rows`, `max_scan`, `timeout`, `rate_per_minute`, `databases` (the tokens the current role may manage; never a secret) |
@@ -12910,7 +12911,11 @@ encrypted, or not sent:
 
 - **TLS 1.3 alone.**  The two agree on keys afresh for each connection and
   forget them after: who records the traffic and gets a key later reads
-  nothing of it.
+  nothing of it.  Nor who gets a quantum computer later: the keys are agreed
+  on by X25519MLKEM768 (X25519 beside ML-KEM-768, FIPS 203; safe as long as
+  either is), and which way was taken is part of what both ends sign, so
+  that nobody between them takes it away unseen.  A server before 0.5.0 has
+  X25519 alone.
 - **The certificate is checked**, its issuer, dates and name: against the
   public authorities, against `tls_ca` (your authority's certificate,
   PEM), or it must be the one whose SHA-256 is `tls_pin`, for one the
@@ -14051,7 +14056,7 @@ opening reads the key and refuses one not for `ENCRYPT_DECRYPT` or
 whose primary version is not enabled; a data key is encrypted with its
 purpose as additional authenticated data; tokens come as Google's
 client libraries find them (`GOOGLE_OAUTH_ACCESS_TOKEN`, a service
-account's key — a JWT it signs RS256 with `ring` —, gcloud's refresh
+account's key — a JWT it signs RS256 with AWS-LC —, gcloud's refresh
 token, the metadata server, which `nucleus-http` reaches over plain
 HTTP as a link-local address).  Azure Key Vault is `modules/azure-kv`
 (`azure-kv:<vault>/<key>` or the key's URL): an RSA key's `encrypt` and
@@ -14443,6 +14448,11 @@ administrator sees and stops that branch's sessions, the main one's all.
 is, and the number holds it (the node × 2^40 + the session): another
 node's number is refused with the node to connect to, never taken for a
 session here.
+
+> **New in 0.5.0.** TLS keys are agreed on by X25519MLKEM768, safe from a
+> quantum computer too, with every client whose TLS library has it (OpenSSL
+> 3.5, Go 1.24, rustls); `nc_catalog.sessions.key_agreement` shows which
+> sessions have it.  Others connect as before.
 
 > **New in 0.4.8.** `nc_catalog.sessions` shows what each session runs, and `nc_session_id()`, `nc_cancel_statement(session [, statement])` and `nc_end_session(session)` stop it; the `monitor_roles` setting.
 

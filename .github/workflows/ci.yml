@@ -720,12 +720,12 @@ jobs:
         include:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,   test: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu,  test: true }
-          # musl: a C compiler for ring's code (the tls module) — musl-gcc,
-          # or for i686 the multilib gcc (cc adds -m32).
+          # musl: a C compiler for AWS-LC's code (the tls module) — musl-gcc,
+          # or for i686 the multilib gcc with musl's headers.
           # rpm and file: the .rpm (rpmbuild) beside the .deb.
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  test: true, apt: musl-tools rpm file, cc: musl-gcc }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, test: true, apt: musl-tools rpm file, cc: musl-gcc }
-          - { os: ubuntu-latest,    target: i686-unknown-linux-musl,    test: true, apt: gcc-multilib, cc: gcc }
+          - { os: ubuntu-latest,    target: i686-unknown-linux-musl,    test: true, apt: gcc-multilib, cc: musl-i686 }
           - { os: macos-latest,     target: aarch64-apple-darwin,       test: true }
           - { os: macos-latest,     target: x86_64-apple-darwin,        test: false }
           # The C runtime linked in (.cargo/config.toml, which this job's
@@ -743,7 +743,11 @@ jobs:
       - name: C compiler for the target
         if: matrix.cc
         shell: bash
-        run: echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=${{ matrix.cc }}" >> "$GITHUB_ENV"
+        # i686: gcc -m32 with musl's own headers (scripts/musl-i686-cc.sh).
+        run: |
+          cc=${{ matrix.cc }}
+          if [ "$cc" = musl-i686 ]; then cc=$(bash scripts/musl-i686-cc.sh "$RUNNER_TEMP/musl-i686"); fi
+          echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=$cc" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}

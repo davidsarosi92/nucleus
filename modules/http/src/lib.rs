@@ -148,9 +148,6 @@ pub fn trust_pem(pem: &[u8]) -> Result<usize, String> {
     Ok(n)
 }
 
-// ring's provider, deprecated by rustls 0.23.48 for lacking post-quantum key
-// exchange: kept deliberately, as nucleus-tls-client's provider() says.
-#[allow(deprecated)]
 fn tls_config() -> Arc<rustls::ClientConfig> {
     let mut t = TRUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let extra = t.0.clone();
@@ -164,18 +161,20 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
         }
         Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                // X25519 first: what servers take without asking again.
+                // Post-quantum where the server has it; X25519's key goes along, what
+                // the others take without asking again.
                 rustls::crypto::CryptoProvider {
                     kx_groups: vec![
-                        rustls::crypto::ring::kx_group::X25519,
-                        rustls::crypto::ring::kx_group::SECP256R1,
-                        rustls::crypto::ring::kx_group::SECP384R1,
+                        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                        rustls::crypto::aws_lc_rs::kx_group::X25519,
+                        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
                     ],
-                    ..rustls::crypto::ring::default_provider()
+                    ..rustls::crypto::aws_lc_rs::default_provider()
                 },
             ))
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default protocol versions")
+            .expect("AWS-LC supports the default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
         )

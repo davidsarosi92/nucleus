@@ -101,9 +101,12 @@ impl FrontEnd for Console {
                 .map(|c| nucleus_server::LoginDeadline::start(c, Some(KEEP_ALIVE)))
         };
         let mut deadline = head_deadline(&control);
-        let (stream, tls): (Box<dyn Stream>, bool) = match &config.tls {
-            Some(t) => (t.accept(stream)?.stream, true),
-            None => (Box::new(stream), false),
+        let (stream, tls): (Box<dyn Stream>, Option<String>) = match &config.tls {
+            Some(t) => {
+                let s = t.accept(stream)?;
+                (s.stream, Some(s.info.key_agreement))
+            }
+            None => (Box::new(stream), None),
         };
         let (r, mut w) = nucleus_server::transport::split(stream);
         let mut r = BufReader::new(r);
@@ -153,7 +156,8 @@ struct Ctx<'a> {
     kv: &'a Arc<dyn Kv>,
     config: &'a Config,
     peer: Option<IpAddr>,
-    tls: bool,
+    /// Over TLS: how its keys were agreed on.
+    tls: Option<String>,
 }
 
 impl Ctx<'_> {
@@ -187,7 +191,7 @@ impl Ctx<'_> {
                         }
                         Reply::json(200, &json!({})).cookie(&format!(
                             "{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-                            if self.tls { "; Secure" } else { "" }
+                            if self.tls.is_some() { "; Secure" } else { "" }
                         ))
                     }
                     _ => match self.held(req) {
@@ -249,7 +253,7 @@ impl Ctx<'_> {
         } else if directory {
             // The directory checks the password itself: only where it
             // cannot have been read on the way.
-            (self.tls || loopback)
+            (self.tls.is_some() || loopback)
                 && nucleus_server::directory_accepts(config, user, password).unwrap_or(false)
         } else {
             match config.accepts(&**kv, user, password) {
@@ -267,7 +271,8 @@ impl Ctx<'_> {
             client_addr: self.peer,
             front_end: "console".into(),
             auth_method: method.into(),
-            tls: self.tls,
+            tls: self.tls.is_some(),
+            key_agreement: self.tls.clone(),
         };
         if !proved {
             config.throttle.failed(&**kv, user, self.peer);
@@ -336,7 +341,7 @@ impl Ctx<'_> {
         )
         .cookie(&format!(
             "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{}",
-            if self.tls { "; Secure" } else { "" }
+            if self.tls.is_some() { "; Secure" } else { "" }
         ))
     }
 }

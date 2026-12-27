@@ -214,6 +214,7 @@ impl Record {
                 front_end,
                 auth_method,
                 tls,
+                key_agreement: None,
             },
             rule,
             detail,
