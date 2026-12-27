@@ -449,6 +449,10 @@ pub struct Held {
     remotes: Vec<HeldRemote>,
     /// The snapshots of this server's other databases it reads.
     pub(crate) beside: Vec<crate::beside::Snapshot>,
+    /// The transaction is a block, of statements to come.
+    pub(crate) block: bool,
+    /// Something was written where nothing undoes it.
+    pub(crate) sent: bool,
     /// How this one was begun: those of the other databases are so.
     pub(crate) options: nucleus_kv::TxnOptions,
     /// The local savepoints now.
@@ -460,6 +464,13 @@ fn savepoint_name(n: usize) -> String {
 }
 
 impl Held {
+    /// Of a block's.
+    pub(crate) fn of_a_block() -> Held {
+        let mut held = Held::default();
+        held.block = true;
+        held
+    }
+
     /// Of a transaction begun with `options`.
     pub(crate) fn of(options: nucleus_kv::TxnOptions) -> Held {
         let mut held = Held::default();
@@ -793,6 +804,27 @@ impl<'a> Context<'a> {
     /// a connector's waits by.
     pub fn time_left(&self) -> Option<std::time::Duration> {
         crate::budget::time_left()
+    }
+
+    /// Said before a write to a system (`title`) without transactions:
+    /// what is written there stays, whatever becomes of the local
+    /// transaction.  So it is refused in a block (`25001`), whose
+    /// `ROLLBACK` would not undo it; and the statement is not run again
+    /// after a conflict here.
+    pub fn beyond_recall(&self, title: &str) -> Result<()> {
+        HELD.with(|h| match h.borrow_mut().as_mut() {
+            Some(held) if held.block => Err(Error::active_txn(format!(
+                "a write to {title} cannot run inside a transaction block"
+            ))
+            .with_hint(format!(
+                "{title} has no transactions: a ROLLBACK would leave there what was written."
+            ))),
+            Some(held) => {
+                held.sent = true;
+                Ok(())
+            }
+            None => Ok(()),
+        })
     }
 
     /// The remote transaction held for the local one under `key` (a

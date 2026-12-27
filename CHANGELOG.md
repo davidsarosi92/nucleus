@@ -55,6 +55,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   data wrapper `mysql`, read and written in one transaction with the local
   one's; conditions, joins, aggregates sent, texts compared as here
   whatever their collation.
+- ClickHouse's and Trino's tables as foreign tables (§M30 A15): the foreign
+  data wrappers `clickhouse` (read, `INSERT`) and `trino` (read, and written
+  as its catalog's connector allows).  They have no transactions: a write to
+  one inside a block is refused.
 - How links to other systems are secured is one option, `tls` = `verify`
   (the default), `unverified` or `off`, the last two an administrator's;
   `foreign_tls` = `any`, `encrypted` or `verified` is the least the server

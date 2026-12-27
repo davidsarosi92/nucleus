@@ -26,5 +26,5 @@ IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public;
   local one.  A table of an engine without transactions (MyISAM) undoes
   nothing.
 
-Tests against real servers: `scripts/mysql-test.sh` (Docker).
+Tests against real servers: `scripts/foreign-test.sh mysql` (Docker).
 AGPL-3.0-only.

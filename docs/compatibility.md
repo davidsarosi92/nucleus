@@ -99,6 +99,7 @@ extension API it is written for.
 | `aws` | 0.1.3 | 1 | yes |
 | `aws-kms` | 0.1.3 | 1 | yes |
 | `azure-kv` | 0.1.3 | 1 | yes |
+| `clickhouse-fdw` | 0.1.0 | 1 | yes |
 | `confidential` | 0.1.2 | 1 | yes |
 | `console` | 0.1.5 | 1 | yes |
 | `embeddings` | 0.1.3 | 1 | yes |
@@ -128,6 +129,7 @@ extension API it is written for.
 | `sql-fdw` | 0.1.0 | 1 | yes |
 | `tls` | 0.1.6 | 1 | yes |
 | `tls-client` | 0.1.1 | 1 | yes |
+| `trino-fdw` | 0.1.0 | 1 | yes |
 | `vault-transit` | 0.1.3 | 1 | yes |
 | `web` | 0.1.5 | 1 | yes |
 

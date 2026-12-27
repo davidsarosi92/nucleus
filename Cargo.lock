@@ -912,6 +912,7 @@ dependencies = [
  "nucleus-announce",
  "nucleus-aws-kms",
  "nucleus-azure-kv",
+ "nucleus-clickhouse-fdw",
  "nucleus-client",
  "nucleus-confidential",
  "nucleus-console",
@@ -946,11 +947,26 @@ dependencies = [
  "nucleus-sql",
  "nucleus-storage",
  "nucleus-tls",
+ "nucleus-trino-fdw",
  "nucleus-vault-transit",
  "nucleus-web",
  "nucleus-wire",
  "rcgen",
  "serde_json",
+]
+
+[[package]]
+name = "nucleus-clickhouse-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-http",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls-client",
 ]
 
 [[package]]
@@ -1443,6 +1459,19 @@ dependencies = [
  "rcgen",
  "rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "nucleus-trino-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls-client",
 ]
 
 [[package]]

@@ -1608,9 +1608,17 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             )),
         };
         r.add_connector(std::sync::Arc::new(nucleus_mysql_fdw::connector(
-            encryption,
+            encryption.clone(),
         )))
         .expect("the mysql-fdw module registers");
+        r.add_connector(std::sync::Arc::new(nucleus_clickhouse_fdw::connector(
+            encryption.clone(),
+        )))
+        .expect("the clickhouse-fdw module registers");
+        r.add_connector(std::sync::Arc::new(nucleus_trino_fdw::connector(
+            encryption,
+        )))
+        .expect("the trino-fdw module registers");
         r.add_view(std::sync::Arc::new(nucleus_server::replication::View))
             .expect("nc_catalog.replication registers");
         r.add_view(std::sync::Arc::new(nucleus_server::cluster::View))

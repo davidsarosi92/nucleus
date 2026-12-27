@@ -17,6 +17,7 @@
 mod connector;
 pub mod dialect;
 mod held;
+pub mod http;
 pub mod link;
 
 pub use connector::Sql;

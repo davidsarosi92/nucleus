@@ -450,13 +450,15 @@ a schema's table, not a database's.
 A role's sessions begin with `ALTER ROLE r [IN DATABASE d] SET name =
 value`; a token is held to a database by `CREATE TOKEN … IN DATABASE d`.
 **Another server's database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
-nucleus | postgres | mysql OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
+nucleus | postgres | mysql | clickhouse | trino OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
 r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
 FROM SERVER s INTO local`.  The link is encrypted and the certificate
 checked; for one of your own making give `tls_ca '<PEM>'` or `tls_pin
 '<SHA-256>'` — never turn it off (`tls 'off'`, `sslmode 'disable'`) to get
 past an error.  `host`, `port` and the TLS options are the server's alone
 (`42501` on a mapping or a table).
+ClickHouse and Trino have no transactions: a write to them in a block is
+refused (`25001`).
 One that decides, repeats or handles errors is `LANGUAGE plpgsql`:
 
 ```sql

@@ -3,7 +3,7 @@
 
 //! The `mysql` connector against real servers: MySQL and MariaDB, where
 //! `NUCLEUS_MYSQL` names them (`127.0.0.1:3306,127.0.0.1:3307`, `root`'s
-//! password `NUCLEUS_MYSQL_PASSWORD`; `scripts/mysql-test.sh` starts them).
+//! password `NUCLEUS_MYSQL_PASSWORD`; `scripts/foreign-test.sh` starts them).
 //! What is asked of a foreign table is asked of a local one with the same
 //! rows too: the answers are to be the same.
 
@@ -14,7 +14,7 @@ use nucleus_kv::{Database, Kv, Options};
 use nucleus_platform::sim::SimPlatform;
 use nucleus_sql::ext::secrets::{StaticKey, set_keyring};
 use nucleus_sql::ext::{Error, Output, Registry, Session};
-use nucleus_testkit::laws::Gen;
+use nucleus_testkit::foreign::Same;
 
 fn servers() -> Vec<(String, u16)> {
     let Ok(all) = std::env::var("NUCLEUS_MYSQL") else {
@@ -214,13 +214,6 @@ fn types() {
     }
 }
 
-const COLUMNS: &str = "id INT PRIMARY KEY, a INT, big BIGINT, n NUMERIC(12,3), r REAL,
-     d DOUBLE PRECISION, t TEXT, l TEXT, day DATE, at TIMESTAMP, z TIMESTAMPTZ, tm TIME, b BOOLEAN";
-
-const TEXTS: [&str; 14] = [
-    "", " ", "a", "A", "a ", "á", "b", "ab", "aB%", "a_b", "ß", "ss", "🦀", "it's \\",
-];
-
 /// Random rows and questions: the foreign table's answers are the local
 /// one's, whatever part of them the server worked out.
 #[test]
@@ -242,154 +235,20 @@ fn answers_are_as_here() {
             &mut s,
             &format!(
                 "SET timezone = 'Europe/Budapest';
-                 CREATE TABLE h ({COLUMNS});
+                 CREATE TABLE h ({});
                  CREATE FOREIGN TABLE f ({}) SERVER there OPTIONS (table_name 'f')",
-                COLUMNS.replace(" PRIMARY KEY", "")
+                Same::columns(&[]),
+                Same::columns(&[])
             ),
         );
         // (Another number, other rows and questions.)
         let seed = std::env::var("NUCLEUS_SEED").map_or(7, |s| s.parse().expect("a number"));
-        let mut g = Gen::new(seed);
-        let mut all = Vec::new();
-        for id in 0..400 {
-            let v = |g: &mut Gen, c: &str| literal(g, c, true);
-            let vs: Vec<String> = KINDS[1..].iter().map(|c| v(&mut g, c)).collect();
-            all.push(format!("({id}, {})", vs.join(", ")));
-        }
+        let mut same = Same::new(seed, &[]);
         for t in ["h", "f"] {
-            run(
-                &mut s,
-                &format!("INSERT INTO {t} VALUES {}", all.join(", ")),
-            );
+            run(&mut s, &same.insert(t));
         }
-        let (mut sent, mut some) = (0, 0);
-        for n in 0..1500 {
-            let q = question(&mut g);
-            let here = rows(&mut s, &q.replace("$", "h"));
-            let sql = q.replace("$", "f");
-            let there = rows(&mut s, &sql);
-            if there != here {
-                let differ = here.iter().zip(&there).find(|(a, b)| a != b);
-                let plan = one(&mut s, &format!("EXPLAIN {sql}"));
-                panic!(
-                    "{at:?}, question {n}: {q}\nhere {} rows, there {}: {differ:?}\n{plan}",
-                    here.len(),
-                    there.len()
-                );
-            }
-            some += usize::from(!here.is_empty());
-            if n % 10 == 0 {
-                let plan = one(&mut s, &format!("EXPLAIN {sql}"));
-                sent += usize::from(!plan.contains("Filter"));
-            }
-        }
-        // (Else the test says nothing.)
-        assert!(some > 800 && sent > 60, "{some} answers, {sent} sent whole");
+        same.compare(1500, &format!("{at:?}"), &mut |sql| rows(&mut s, sql));
         there(&at, &["DROP DATABASE n_same"]);
-    }
-}
-
-const KINDS: [&str; 13] = [
-    "id", "a", "big", "n", "r", "d", "t", "l", "day", "at", "z", "tm", "b",
-];
-
-fn literal(g: &mut Gen, column: &str, null: bool) -> String {
-    if null && g.below(8) == 0 {
-        return "NULL".into();
-    }
-    let n = g.below(20) as i64 - 10;
-    match column {
-        "id" => format!("{}", g.below(400)),
-        "a" => format!("{n}"),
-        "big" => format!("{}", n * 900_000_000_000_000),
-        "n" => format!("{}.{:03}", n * 1000, g.below(3) * 125),
-        "r" => format!("{}::real", n as f64 / 10.0),
-        "d" => format!("{}::float8", n as f64 / 3.0),
-        "t" => format!("'{}'", TEXTS[g.below(14) as usize].replace('\'', "''")),
-        // (Latin-1 has no crab.)
-        "l" => format!("'{}'", TEXTS[g.below(12) as usize]),
-        "day" => format!("'2026-03-{:02}'::date", 20 + n.abs()),
-        "at" => format!(
-            "'2026-03-29 {:02}:30:00.00{}'::timestamp",
-            n.abs(),
-            g.below(3)
-        ),
-        "z" => format!(
-            "'2026-10-25 {:02}:30:00.00{}+01'::timestamptz",
-            n.abs(),
-            g.below(3)
-        ),
-        "tm" => format!("'{:02}:00:00.{}'::time", n.abs(), g.below(3)),
-        _ => ["true", "false"][g.below(2) as usize].into(),
-    }
-}
-
-fn condition(g: &mut Gen, q: &str) -> String {
-    let c = KINDS[g.below(13) as usize];
-    let op = ["=", "<>", "<", "<=", ">", ">="][g.below(6) as usize];
-    match g.below(8) {
-        0 => format!("{q}{c} IS {}NULL", ["", "NOT "][g.below(2) as usize]),
-        1 => {
-            let vs: Vec<String> = (0..1 + g.below(4)).map(|_| literal(g, c, false)).collect();
-            format!("{q}{c} IN ({})", vs.join(", "))
-        }
-        2 | 3 => {
-            let c = ["t", "l"][g.below(2) as usize];
-            let p = [
-                "a%", "%b", "_", "__", "a\\_b", "%\\%", "A%", "% ", "", "á", "s_", "%'%",
-            ][g.below(12) as usize]
-                .replace('\'', "''");
-            format!(
-                "{q}{c} {} '{p}'",
-                ["LIKE", "NOT LIKE", "ILIKE"][g.below(3) as usize]
-            )
-        }
-        _ => format!("{q}{c} {op} {}", literal(g, c, false)),
-    }
-}
-
-/// A question of the table `$`.
-fn question(g: &mut Gen) -> String {
-    let wheres = |g: &mut Gen, q: &str| {
-        let cs: Vec<String> = (0..1 + g.below(3)).map(|_| condition(g, q)).collect();
-        cs.join([" AND ", " AND ", " OR "][g.below(3) as usize])
-    };
-    match g.below(6) {
-        0 | 1 => format!("SELECT * FROM $ WHERE {} ORDER BY id", wheres(g, "")),
-        2 => {
-            let c = KINDS[g.below(13) as usize];
-            format!(
-                "SELECT id, {c} FROM $ WHERE {} ORDER BY {c} {} NULLS {}, id LIMIT {}",
-                wheres(g, ""),
-                ["ASC", "DESC"][g.below(2) as usize],
-                ["FIRST", "LAST"][g.below(2) as usize],
-                1 + g.below(20)
-            )
-        }
-        3 => {
-            let c = KINDS[1 + g.below(12) as usize];
-            format!(
-                "SELECT {c}, count(*), count(t), sum(a), sum(big), sum(n), min(t), max(l),
-                        min(day), max(z), min(at), max(tm), min(n)
-                 FROM $ WHERE {} GROUP BY {c} ORDER BY {c}",
-                wheres(g, "")
-            )
-        }
-        4 => format!(
-            "SELECT count(*), sum(n), sum(big), min(t), max(t), min(r), max(d), max(b::int)
-             FROM $ WHERE {}",
-            wheres(g, "")
-        ),
-        _ => {
-            let c = ["a", "t", "l", "n", "day", "z", "big"][g.below(7) as usize];
-            format!(
-                "SELECT x.id, y.id, y.t FROM $ x {} JOIN $ y ON x.{c} = y.{c} AND {}
-                 WHERE x.id < 30 AND {} ORDER BY 1, 2 LIMIT 200",
-                ["INNER", "LEFT"][g.below(2) as usize],
-                condition(g, "y."),
-                condition(g, "x.")
-            )
-        }
     }
 }
 

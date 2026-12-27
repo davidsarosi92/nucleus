@@ -11,6 +11,7 @@
 //! - [`core_scripts`]: the SQL layer's scripts, which every front end and
 //!   edition runs too.
 
+pub mod foreign;
 pub mod laws;
 pub mod slt;
 

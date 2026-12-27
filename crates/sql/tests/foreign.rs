@@ -1265,3 +1265,73 @@ fn how_far_a_function_reads() {
     assert_eq!(last(shown(&mut s, "SELECT * FROM seen")), "Reach: remote");
     assert!(!last(shown(&mut s, "SELECT 1")).contains("Reach"));
 }
+
+/// What a system without transactions was sent stays there: so it is not
+/// sent in a block, nor again when the statement meets a conflict here.
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+#[test]
+fn a_write_beyond_recall_is_made_once() {
+    use nucleus_sql::ext::foreign::Change;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    static MEDDLE: AtomicBool = AtomicBool::new(false);
+    struct Plain(Arc<dyn Kv>);
+    impl Connector for Plain {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn locations(&self, _: &Options) -> Vec<Location> {
+            Vec::new()
+        }
+        fn columns(&self, _: &Context, _: &Options) -> Result<Vec<SourceColumn>> {
+            columns_of(&Options(vec![("columns".into(), "n int".into())]))
+        }
+        fn scan(&self, _: &Context, _: &Options, _: &[SourceColumn], _: &Request) -> Result<Rows> {
+            Ok(Box::new(std::iter::empty()))
+        }
+        fn modify(&self, cx: &Context, _: &Options, _: &[SourceColumn], _: &Change) -> Result<u64> {
+            cx.beyond_recall("Plain")?;
+            if MEDDLE.load(Relaxed) {
+                // Another changes the row this statement has changed.
+                let kv = Arc::clone(&self.0);
+                std::thread::spawn(move || {
+                    let mut s = Session::new(kv);
+                    s.execute("UPDATE l SET n = n + 10").unwrap();
+                })
+                .join()
+                .unwrap();
+            }
+            SENT.fetch_add(1, Relaxed);
+            Ok(1)
+        }
+    }
+
+    let kv: Arc<dyn Kv> = Arc::new(
+        Database::open_on(
+            Arc::new(SimPlatform::new(5)),
+            Path::new("/once"),
+            nucleus_kv::Options::default(),
+        )
+        .unwrap(),
+    );
+    let mut r = Registry::builtin();
+    r.add_connector(Arc::new(Plain(Arc::clone(&kv)))).unwrap();
+    let mut s = Session::with_registry(kv, Arc::new(r));
+    s.execute(
+        "CREATE SERVER p FOREIGN DATA WRAPPER plain; CREATE FOREIGN TABLE f (n int) SERVER p;
+         CREATE TABLE l (n int); INSERT INTO l VALUES (1)",
+    )
+    .unwrap();
+    let write = "WITH u AS (UPDATE l SET n = n + 1 RETURNING n) INSERT INTO f SELECT n FROM u";
+    s.execute(write).unwrap();
+    assert_eq!(SENT.load(Relaxed), 1);
+    s.execute("BEGIN").unwrap();
+    assert_eq!(err(&mut s, "INSERT INTO f VALUES (1)").code, "25001");
+    s.execute("ROLLBACK").unwrap();
+    assert_eq!(SENT.load(Relaxed), 1);
+    MEDDLE.store(true, Relaxed);
+    assert_eq!(err(&mut s, write).code, "40001");
+    assert_eq!(SENT.load(Relaxed), 2);
+    assert_eq!(rows(&mut s, "SELECT n FROM l"), [["12"]]);
+}

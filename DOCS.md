@@ -13047,6 +13047,48 @@ to `external_urls`.
 
 > **New in 0.5.0.** The foreign data wrapper `mysql`.
 
+**ClickHouse** (`modules/clickhouse-fdw`) by its HTTP interface, and
+**Trino** (`modules/trino-fdw`) by its client protocol, and through it
+whatever Trino reads (Hive, Iceberg, Delta Lake, …).
+
+```sql
+CREATE SERVER events FOREIGN DATA WRAPPER clickhouse OPTIONS (host 'ch.internal', dbname 'web');
+CREATE SERVER lake FOREIGN DATA WRAPPER trino OPTIONS (host 'trino.internal', dbname 'hive');
+IMPORT FOREIGN SCHEMA web FROM SERVER events INTO public;      -- a database there
+IMPORT FOREIGN SCHEMA sales FROM SERVER lake INTO public;      -- a schema of the catalog `hive`
+```
+
+Options as `mysql`'s, but: `port` is by default 8443 (ClickHouse) and 443
+(Trino) for a link encrypted, 8123 and 8080 for one that is not, and the
+link is encrypted from its first byte or not at all — to this machine, with
+no `tls` said, it is not; Trino's `dbname` is the catalog and is required,
+as is a table's `schema_name` (or `table 'schema.name'`).
+
+- *No transactions there.*  Each read is a snapshot of its own, and what is
+  written stays: so a write inside a transaction block is refused
+  (`25001`), its `ROLLBACK` being unable to undo it, and a statement that
+  wrote there is not run again after a conflict here (`40001`).  An
+  `INSERT` is one there up to a million rows or 64 MB (ClickHouse; atomic
+  within a partition), 10 000 or 900 kB (Trino); a longer one goes in
+  several, and one that fails leaves those before it.
+- *ClickHouse* takes `INSERT` alone, no `UPDATE` or `DELETE` (`0A000`).  It
+  would store 300 in a `UInt8` as 44, and a day out of a `Date`'s range as
+  another: what is written is checked against the columns' types there
+  first, and refused (`22003`, `23502`).  Unsigned types are the next wider
+  (`UInt64`: `numeric`), `DateTime` and `DateTime64` are `timestamptz`, read
+  to the microsecond, `FixedString` is `bytea`; an `Enum`, an array, a map
+  is its text.  The user needs a profile without `readonly = 1` (`2` will
+  do): the rows' form is a setting.  An answer cut off, or one that ends in
+  an error after its first rows, is an error, never a short table.
+- *Trino* writes what the catalog's connector writes.  `char(n)` comes
+  without the blanks at its end, `array`, `map` and `row` as `json`,
+  `timestamp(p)` rounded to the microsecond.  It takes a password over an
+  encrypted link alone.
+- *Sent*, as to MySQL, and `ORDER BY … LIMIT` by a text too (by its bytes);
+  `NaN` is above every number, as here.
+
+> **New in 0.5.0.** The foreign data wrappers `clickhouse` and `trino`.
+
 **How the links to other systems are secured.**  One option for all of
 them, `tls` (PostgreSQL's servers take it too, in place of `sslmode`):
 

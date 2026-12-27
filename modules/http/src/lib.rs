@@ -819,6 +819,8 @@ pub struct Stream {
     limit: u64,
     /// `METHOD url`, for messages.
     what: String,
+    /// Of a connection kept: its `Host` and `User-Agent`.
+    kept: Option<(String, String)>,
 }
 
 impl std::fmt::Debug for Stream {
@@ -892,6 +894,22 @@ impl Stream {
         Ok(done)
     }
 
+    /// The connection for another request, once the body was read to its
+    /// end and the server keeps it open.
+    pub fn again(self) -> Option<Kept> {
+        let (authority, agent) = self.kept?;
+        let closes = (self.meta.headers.iter())
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+        let ended = matches!(self.framing, Framing::Done | Framing::Length(0));
+        // (Bytes nobody asked for: not to be the next answer.)
+        let clean = self.conn.pos == self.conn.end;
+        (ended && clean && !closes).then_some(Kept {
+            conn: self.conn,
+            authority,
+            agent,
+        })
+    }
+
     fn error(&self, e: std::io::Error) -> Error {
         Error {
             transient: !is_too_large(&e),
@@ -926,7 +944,9 @@ impl Read for Stream {
             Framing::Close => {
                 let k = self.conn.read_some(buf)?;
                 if k == 0 {
+                    // (The connection's end too.)
                     self.framing = Framing::Done;
+                    self.kept = None;
                     return Ok(0);
                 }
                 k
@@ -1013,7 +1033,7 @@ enum Framing {
 
 /// A connection's reading side, buffered, its waits bounded.
 struct Conn {
-    io: Box<dyn Read + Send>,
+    io: Box<dyn Io>,
     /// The same socket, to shorten each read's wait as the deadline nears.
     ctl: Option<TcpStream>,
     buf: Box<[u8]>,
@@ -1159,6 +1179,107 @@ impl Conn {
     }
 }
 
+/// A stream to a server, plain or encrypted: what [`Kept`] speaks over.
+pub trait Io: Read + Write + Send {}
+
+impl<T: Read + Write + Send> Io for T {}
+
+/// A connection the caller made — its address, its encryption and its
+/// timeouts are the caller's — for one request after another, each once
+/// the answer before it was read ([`Stream::again`]).
+pub struct Kept {
+    conn: Conn,
+    authority: String,
+    agent: String,
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Kept {
+    /// Over `io`, to the server the `Host` header calls `authority`.
+    pub fn over(io: Box<dyn Io>, authority: &str, agent: &str) -> Kept {
+        Kept {
+            conn: Conn {
+                io,
+                ctl: None,
+                buf: vec![0u8; 16 << 10].into_boxed_slice(),
+                pos: 0,
+                end: 0,
+                timeout: Duration::ZERO,
+                deadline: None,
+            },
+            authority: authority.to_string(),
+            agent: agent.to_string(),
+        }
+    }
+
+    /// Sends `method path` and reads the head of its answer, whatever its
+    /// status; the body, at most `limit` bytes, is still to read.  No
+    /// redirect is followed.
+    pub fn send(
+        mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        limit: u64,
+    ) -> Result<Stream, Error> {
+        let what = format!("{method} {}", path.split('?').next().unwrap_or_default());
+        let fail = |m: String, transient: bool| Error {
+            message: format!("{what}: {m}"),
+            transient,
+        };
+        let bad = |s: &str| s.contains(['\r', '\n']);
+        if !path.starts_with('/') || path.contains(|c: char| c.is_ascii_control() || c == ' ') {
+            return Err(fail("a bad path".into(), false));
+        }
+        if let Some((k, _)) = headers
+            .iter()
+            .find(|(k, v)| bad(k) || k.contains(':') || bad(v))
+        {
+            return Err(fail(format!("a bad header {k}"), false));
+        }
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
+            self.authority, self.agent
+        );
+        for (k, v) in headers {
+            request.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            request.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        request.push_str("\r\n");
+        let mut request = request.into_bytes();
+        request.extend_from_slice(body.unwrap_or_default());
+        let conn = &mut self.conn;
+        let (status, headers) = (conn.io.write_all(&request))
+            .and_then(|()| conn.io.flush())
+            .and_then(|()| conn.head())
+            .map_err(|e| fail(e.to_string(), true))?;
+        let framing = framing(method, status, &headers).map_err(|e| fail(e, true))?;
+        Ok(Stream {
+            meta: Meta {
+                status,
+                headers,
+                url: path.to_string(),
+            },
+            kept: Some((self.authority, self.agent)),
+            conn: self.conn,
+            framing,
+            seen: 0,
+            limit,
+            what,
+        })
+    }
+}
+
 /// `timeout`, or less when `deadline` is nearer (never zero: a zero
 /// timeout is no timeout to a socket).
 fn within(timeout: Duration, deadline: Option<Instant>) -> Duration {
@@ -1269,7 +1390,7 @@ fn exchange(
     if let Some(b) = body {
         request.extend_from_slice(b);
     }
-    let io: Box<dyn Read + Send> = if url.tls {
+    let io: Box<dyn Io> = if url.tls {
         let name = rustls::pki_types::ServerName::try_from(url.host.clone())
             .map_err(|e| fail(&e, false))?;
         let conn =
@@ -1413,6 +1534,7 @@ fn open_with(
             seen: 0,
             limit: r.limit as u64,
             what: format!("{method} {url}"),
+            kept: None,
         });
     }
 }
@@ -1446,6 +1568,7 @@ mod tests {
             seen: 0,
             limit: 1 << 20,
             what: "GET test".into(),
+            kept: None,
         };
         let body = s.bytes().map_err(|e| e.message)?;
         Ok(Response {
@@ -1453,6 +1576,65 @@ mod tests {
             headers,
             body,
         })
+    }
+
+    /// Two answers on one connection; none after bytes too many, or one
+    /// that closes it.
+    #[test]
+    fn a_connection_kept() {
+        struct Said(std::io::Cursor<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
+        impl Read for Said {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                // (As a socket: an answer at a time.)
+                let at = self.0.position() as usize;
+                let rest = &self.0.get_ref()[at..];
+                let n = (rest.windows(4).skip(1)).position(|w| w == b"HTTP");
+                let n = n.map_or(rest.len(), |n| n + 1).min(b.len());
+                self.0.read(&mut b[..n])
+            }
+        }
+        impl Write for Said {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let over = |raw: &str| {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let io = Said(std::io::Cursor::new(raw.into()), Arc::clone(&sent));
+            (Kept::over(Box::new(io), "db:1", "t"), sent)
+        };
+        let ask = |k: Kept| {
+            let mut s = k.send("POST", "/q?a=1", &[("X-A", "b")], Some(b"hi"), 99)?;
+            Ok::<_, Error>((s.read_upto(u64::MAX)?, s.again()))
+        };
+        let one = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab";
+        let two = "HTTP/1.1 500 No\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nc\r\n0\r\n\r\n";
+        let (k, sent) = over(&format!("{one}{two}{one}x"));
+        let (b, k) = ask(k).unwrap();
+        assert_eq!(b, b"ab");
+        let (b, k) = ask(k.unwrap()).unwrap();
+        assert_eq!(b, b"c");
+        assert!(ask(k.unwrap()).unwrap().1.is_none());
+        let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+        let request = "POST /q?a=1 HTTP/1.1\r\nHost: db:1\r\nUser-Agent: t\r\nX-A: b\r\n\
+                       Content-Length: 2\r\n\r\nhi";
+        assert_eq!(sent, request.repeat(3));
+        for last in [
+            "HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 1\r\n\r\na",
+            "HTTP/1.1 200 OK\r\n\r\na",
+        ] {
+            let (b, k) = ask(over(last).0).unwrap();
+            assert!(b == b"a" && k.is_none(), "{last}");
+        }
+        assert!(ask(over("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na").0).is_err());
+        let k = over(one).0;
+        assert!(k.send("GET", "/a b", &[], None, 9).is_err());
+        let k = over(one).0;
+        assert!(k.send("GET", "/a", &[("A", "b\r\nC: d")], None, 9).is_err());
     }
 
     #[test]

@@ -23622,7 +23622,22 @@ has the feature), DOCS, changelog.
     one that offers no TLS, answers before it, asks for the password or a
     file.  Not done: MariaDB's `ed25519` and `parsec` logins, `RETURNING`
     and computed `SET`s (no connector has them);
-  - *ClickHouse, Trino:* over HTTP, by `nucleus-http`;
+  - *ClickHouse, Trino:* ✅ 2026-12-27.  `modules/clickhouse-fdw` (its HTTP
+    interface), `modules/trino-fdw` (its client protocol), on connections
+    `nucleus-http` keeps (`Kept`).  Measured as MySQL's: on ClickHouse 25.8
+    nine runs of 800 random questions, on Trino 484 nine of 250, no answer
+    different.  What ClickHouse took: aggregates in their `OrNull` form (of
+    no rows it gives 0), sums in 256 bits (they go round), `NaN` asked for
+    beside, `toString` of what is compared as text (an `Enum` is ordered by
+    number), the plain column beside the exact one for its sparse index
+    (`EXPLAIN indexes = 1` shows it used), and a check of what is written
+    (300 into a `UInt8` is stored as 44).  An error after the first rows
+    comes with status 200: the rows are asked for in a form with an end
+    mark no value can be, so an answer without it is an error.  Neither has
+    transactions: `Context::beyond_recall` refuses a write in a block, and
+    keeps the session from running such a statement twice.  Not done:
+    ClickHouse's `ALTER … UPDATE` and lightweight `DELETE`; Trino's tokens
+    (OAuth, JWT), its spooled results;
   - *SQL Server:* TDS, as Microsoft publishes it ([MS-TDS]); TLS from the
     first byte (TDS 8.0) where the server has it;
   - *Oracle, DB2 and whatever else has an ODBC driver:* a program of its

@@ -2032,7 +2032,7 @@ impl Session {
                         failed: false,
                         dropped: false,
                         savepoints: Vec::new(),
-                        foreign: crate::foreign::Held::default(),
+                        foreign: crate::foreign::Held::of_a_block(),
                         deferred: Default::default(),
                         claims: Default::default(),
                         locks: self.advisory.transaction(),
@@ -3520,6 +3520,7 @@ impl Session {
             }
             // (Rolled back when dropped, unless committed below.)
             let mut held = crate::foreign::uninstall(before);
+            let sent = held.sent;
             // In the statement's transaction when it went through and may
             // write; else apart (a read, a refusal).
             let decided = crate::datetime::with_now(now, &self.kv, || -> Result<()> {
@@ -3587,7 +3588,8 @@ impl Session {
                         && attempt < if ddl { DDL_RETRIES } else { 10 }
                         && !sink.started
                         // (What it committed stays: not twice.)
-                        && ended.is_none() =>
+                        && ended.is_none()
+                        && !sent =>
                 {
                     attempt += 1;
                     // (Not held through the wait: others' DDL goes on.)

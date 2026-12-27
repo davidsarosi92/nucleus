@@ -43,8 +43,12 @@ impl<D: Dialect> Sql<D> {
         progress: Arc<Progress>,
     ) -> Result<D::Link> {
         let d = &self.dialect;
-        let to = link::target(cx, o, d.name(), d.port(), &self.encryption, progress)?;
-        d.connect(&to)
+        let to = link::target(cx, o, d.name(), self.port(o), &self.encryption, progress)?;
+        d.connect(to)
+    }
+
+    fn port(&self, o: &Options) -> u16 {
+        self.dialect.port(link::encrypted(o))
     }
 
     fn connect(&self, cx: &Context, o: &Options) -> Result<D::Link> {
@@ -130,7 +134,7 @@ impl<D: Dialect> Connector for Sql<D> {
     }
 
     fn locations(&self, o: &Options) -> Vec<Location> {
-        link::url(o, self.dialect.name(), self.dialect.port())
+        link::url(o, self.dialect.name(), self.port(o))
             .map(Location::Url)
             .into_iter()
             .collect()
@@ -213,8 +217,10 @@ impl<D: Dialect> Connector for Sql<D> {
                 d.title()
             )));
         }
-        let statements = dialect::change(d, o, cols, change)?;
         let run = |l: &mut D::Link| {
+            let other = d.prepared(l, o, cols, change)?;
+            let change = other.as_ref().unwrap_or(change);
+            let statements = dialect::change(d, o, cols, change)?;
             let mut n = 0;
             for (i, s) in statements.iter().enumerate() {
                 n += match (l.execute(s), &statements[..]) {
@@ -227,11 +233,17 @@ impl<D: Dialect> Connector for Sql<D> {
                     (Err(e), _) => return Err(e),
                 };
             }
-            Ok(n)
+            Ok(match change {
+                Change::Insert { rows, .. } => rows.len() as u64,
+                _ => n,
+            })
         };
         if let Some(held) = self.held(cx, o)? {
             held.writes();
             return held.with(run);
+        }
+        if !d.transactions() {
+            cx.beyond_recall(d.title())?;
         }
         let mut l = self.connect(cx, o)?;
         l.begin(false)?;

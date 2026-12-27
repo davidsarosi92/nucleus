@@ -15,11 +15,6 @@ use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
 use crate::link::{Link, Target};
 
-/// The most bytes of rows in one `INSERT`.
-const INSERT_BYTES: usize = 1 << 20;
-/// The most rows in one.
-const INSERT_ROWS: usize = 500;
-
 /// Another system: its name, its connections and its SQL.
 pub trait Dialect: Send + Sync + 'static {
     /// Its connections.
@@ -32,8 +27,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// The system's name, for people.
     fn title(&self) -> &'static str;
 
-    /// Its port.
-    fn port(&self) -> u16;
+    /// Its port, of a link encrypted from its first byte or not (the same
+    /// where one port takes both).
+    fn port(&self, encrypted: bool) -> u16;
 
     /// The dialect to say a statement in again that failed with `e`
     /// before it did anything; `None`: there is none.
@@ -46,7 +42,7 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Connects and logs in.
-    fn connect(&self, to: &Target) -> Result<Self::Link>;
+    fn connect(&self, to: Target) -> Result<Self::Link>;
 
     /// Whether its transactions are: a read's rows of one snapshot, a
     /// write undone with the transaction.
@@ -100,6 +96,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// [`shares`](Self::shares).
     fn equals(&self, column: &str, literals: &[String], t: DataType) -> String {
         one_of(&self.exact(column, t), literals)
+    }
+
+    /// `column op literal`, but for `=`.
+    fn compare(&self, column: &str, op: Op, literal: &str, t: DataType) -> String {
+        format!("{} {} {literal}", self.exact(column, t), op.sql())
     }
 
     /// `column LIKE pattern`, by characters, no case ignored; `None`: not
@@ -159,6 +160,38 @@ pub trait Dialect: Send + Sync + 'static {
             }
             _ => None,
         }
+    }
+
+    /// The call of an aggregate whose answer's type
+    /// [`aggregate`](Self::aggregate) says, of `expr` of type `t`: NULL of
+    /// no rows, `Count`'s 0.
+    fn aggregated(&self, f: AggFunc, expr: &str, t: DataType) -> String {
+        let _ = t;
+        format!("{}({expr})", f.sql())
+    }
+
+    /// A group's value, or an aggregate's, of type `t`, as it is read.
+    fn answered(&self, expr: String, t: DataType) -> String {
+        let _ = t;
+        expr
+    }
+
+    /// The most rows, and bytes, of one `INSERT`.
+    fn insert_most(&self) -> (usize, usize) {
+        (500, 1 << 20)
+    }
+
+    /// `change` as the table there takes it, or a refusal of what it would
+    /// not take as it is; `None`: as it stands.
+    fn prepared(
+        &self,
+        link: &mut Self::Link,
+        o: &Options,
+        cols: &[SourceColumn],
+        change: &Change,
+    ) -> Result<Option<Change>> {
+        let _ = (link, o, cols, change);
+        Ok(None)
     }
 
     /// A value to write to a column of type `t`; an error for one it has
@@ -237,9 +270,7 @@ pub fn condition<D: Dialect>(
         Conjunct::Compare {
             op: Op::Eq, value, ..
         } => d.equals(&col, &[literal(value)?], t),
-        Conjunct::Compare { op, value, .. } => {
-            format!("{} {} {}", d.exact(&col, t), op.sql(), literal(value)?)
-        }
+        Conjunct::Compare { op, value, .. } => d.compare(&col, *op, &literal(value)?, t),
         Conjunct::In { values, .. } if values.is_empty() => return None,
         Conjunct::In { values, .. } => {
             let all = values.iter().map(literal).collect::<Option<Vec<_>>>()?;
@@ -313,7 +344,7 @@ pub fn select<D: Dialect>(
     let name = |i: usize| -> String {
         let n = d.ident(&cols[i].name);
         match left {
-            Some(w) => format!("{}.{n}", if i < w { "l" } else { "r" }),
+            Some(w) => format!("{}.{n}", if i < w { "nc_l" } else { "nc_r" }),
             None => n,
         }
     };
@@ -396,7 +427,7 @@ fn joined<D: Dialect>(
         on.push("1 = 1".into());
     }
     Ok(format!(
-        "{left} l {} JOIN {} r ON {}",
+        "{left} nc_l {} JOIN {} nc_r ON {}",
         match j.kind {
             JoinKind::Inner => "INNER",
             JoinKind::Left => "LEFT",
@@ -418,16 +449,18 @@ fn grouped<D: Dialect>(
         .iter()
         .map(|&g| d.exact(&name(g), cols[g].ty))
         .collect();
-    let mut items = by.clone();
+    let mut items: Vec<String> = (by.iter().zip(&a.group))
+        .map(|(e, &g)| d.answered(e.clone(), cols[g].ty))
+        .collect();
     let mut types: Vec<DataType> = a.group.iter().map(|&g| cols[g].ty).collect();
     for c in &a.aggs {
         let t = c.column.map(|i| cols[i].ty);
         types.push(d.aggregate(c.func, t).ok_or_else(|| unwritten(c))?);
         items.push(match (c.column, t) {
             (Some(i), Some(t)) if matches!(c.func, AggFunc::Min | AggFunc::Max) => {
-                format!("{}({})", c.func.sql(), d.exact(&name(i), t))
+                d.answered(d.aggregated(c.func, &d.exact(&name(i), t), t), t)
             }
-            (Some(i), _) => format!("{}({})", c.func.sql(), name(i)),
+            (Some(i), Some(t)) => d.aggregated(c.func, &name(i), t),
             _ => "count(*)".into(),
         });
     }
@@ -487,6 +520,7 @@ pub fn change<D: Dialect>(
             let names: Vec<String> = columns.iter().map(|&c| name(c)).collect();
             let head = format!("INSERT INTO {into} ({}) VALUES ", names.join(", "));
             let mut out = Vec::new();
+            let (most, bytes) = d.insert_most();
             let (mut sql, mut n) = (String::new(), 0);
             for r in rows {
                 let vs = r
@@ -495,7 +529,7 @@ pub fn change<D: Dialect>(
                     .map(|(v, &c)| written(d, v, cols[c].ty))
                     .collect::<Result<Vec<_>>>()?;
                 let vs = format!("({})", vs.join(", "));
-                if n == INSERT_ROWS || (n > 0 && sql.len() + vs.len() > INSERT_BYTES) {
+                if n == most || (n > 0 && sql.len() + vs.len() > bytes) {
                     out.push(std::mem::take(&mut sql));
                     n = 0;
                 }

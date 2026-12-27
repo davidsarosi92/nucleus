@@ -58,6 +58,8 @@ nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.1.0", path = "modules/pg-fdw" }
 nucleus-ncp-fdw = { version = "0.1.0", path = "modules/ncp-fdw" }
 nucleus-sql-fdw = { version = "0.1.0", path = "modules/sql-fdw" }
+nucleus-clickhouse-fdw = { version = "0.1.0", path = "modules/clickhouse-fdw" }
+nucleus-trino-fdw = { version = "0.1.0", path = "modules/trino-fdw" }
 nucleus-mysql-fdw = { version = "0.1.0", path = "modules/mysql-fdw" }
 # Regular expressions for `~`: linear-time matching, so no pattern can
 # stall the server.

@@ -67,7 +67,7 @@ impl Dialect for MySql {
         "MySQL"
     }
 
-    fn port(&self) -> u16 {
+    fn port(&self, _: bool) -> u16 {
         3306
     }
 
@@ -75,8 +75,8 @@ impl Dialect for MySql {
         (e.code == "42P22" && !self.by_bytes).then_some(MySql { by_bytes: true })
     }
 
-    fn connect(&self, to: &Target) -> Result<Client> {
-        Client::connect(to)
+    fn connect(&self, to: Target) -> Result<Client> {
+        Client::connect(&to)
     }
 
     fn ident(&self, name: &str) -> String {

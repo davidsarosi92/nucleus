@@ -85,6 +85,12 @@ pub fn check_server(o: &Options, admin: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether a link is encrypted from its first byte, where the port says
+/// so: as `tls` asks for it.  (To this machine, nothing said, it is not.)
+pub fn encrypted(o: &Options) -> bool {
+    matches!(secure(o), Ok(Secure::Verify | Secure::Unverified))
+}
+
 /// What makes the encryption of a link: a module's (`nucleus-tls-client`),
 /// so that this crate carries no TLS library.
 #[derive(Clone, Default)]
@@ -321,6 +327,12 @@ pub fn target(
     })
 }
 
+fn no_transactions(savepoint: &str) -> Error {
+    Error::internal(format!(
+        "savepoint {savepoint} of a system without transactions"
+    ))
+}
+
 /// A connection to a server, logged in, its session set so that values
 /// come and go as the [`Dialect`](crate::Dialect) says.
 pub trait Link: Send {
@@ -330,24 +342,39 @@ pub trait Link: Send {
     /// Whether what goes over it is encrypted.
     fn encrypted(&self) -> bool;
 
-    /// Begins a transaction: one snapshot for its reads.
-    fn begin(&mut self, read_only: bool) -> Result<()>;
+    /// Begins a transaction: one snapshot for its reads.  (This, and what
+    /// follows of transactions, only of a system that
+    /// [has them](crate::Dialect::transactions).)
+    fn begin(&mut self, read_only: bool) -> Result<()> {
+        let _ = read_only;
+        Ok(())
+    }
 
     /// Commits it.  An error where it is no longer the one begun (a
     /// server may have ended it).
-    fn commit(&mut self) -> Result<()>;
+    fn commit(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Rolls it back.
-    fn rollback(&mut self) -> Result<()>;
+    fn rollback(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Sets savepoint `name` (of letters, digits and `_`).
-    fn savepoint(&mut self, name: &str) -> Result<()>;
+    fn savepoint(&mut self, name: &str) -> Result<()> {
+        Err(no_transactions(name))
+    }
 
     /// Back to savepoint `name`.
-    fn rollback_to(&mut self, name: &str) -> Result<()>;
+    fn rollback_to(&mut self, name: &str) -> Result<()> {
+        Err(no_transactions(name))
+    }
 
     /// Releases savepoint `name`.
-    fn release_savepoint(&mut self, name: &str) -> Result<()>;
+    fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        Err(no_transactions(name))
+    }
 
     /// Runs `sql`; the rows it changed.
     fn execute(&mut self, sql: &str) -> Result<u64>;
