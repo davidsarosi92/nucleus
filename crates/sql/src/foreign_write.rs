@@ -53,15 +53,23 @@ pub(crate) fn target(txn: &dyn KvTxn, stmt: &Statement) -> Result<Option<Foreign
 /// rollback here would undo, and its caller may not know that it does
 /// (PLAN.md §M30 A8).
 fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
-    if crate::routines::frame().is_none() {
+    // Nor does a schedule (§M30 A10): a run lost in the middle is not to
+    // leave another system half written, with nobody there to see.
+    let (what, hint) = if crate::routines::frame().is_some() {
+        (
+            "a function or procedure",
+            "Run the statement itself, outside the routine.",
+        )
+    } else if crate::access::current().context.front_end == crate::schedules::FRONT_END {
+        ("a schedule", "Run the statement itself, from a session.")
+    } else {
         return Ok(());
-    }
+    };
     Err(Error::feature(format!(
-        "a function or procedure cannot write to foreign table \"{}\": it may only read \
-         other systems",
+        "{what} cannot write to foreign table \"{}\": it may only read other systems",
         crate::schemas::shown(&t.name)
     ))
-    .with_hint("Run the statement itself, outside the routine."))
+    .with_hint(hint))
 }
 
 /// `0A000` if `stmt`, of a routine's body, writes a foreign table.

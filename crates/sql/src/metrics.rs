@@ -77,6 +77,12 @@ pub static SESSIONS_OPENED: CounterFamily = CounterFamily::new(
     "Sessions opened (logins admitted), by front end.",
     "front_end",
 );
+/// Runs of schedules (PLAN.md §M30 A10), by how they went.
+pub static SCHEDULE_RUNS: CounterFamily = CounterFamily::new(
+    "nucleus_schedule_runs_total",
+    "Runs of schedules (CREATE SCHEDULE), by how they went: succeeded, failed, skipped, missed, unknown.",
+    "result",
+);
 /// Logins refused, by front end.
 pub static LOGINS_REFUSED: CounterFamily = CounterFamily::new(
     "nucleus_logins_refused_total",
@@ -257,6 +263,7 @@ pub fn register() {
             &SESSIONS_OPENED,
             &LOGINS_REFUSED,
             &LOGINS_LOCKED,
+            &SCHEDULE_RUNS,
             &LIVE_RUNS,
             &LIVE_SHARED,
             &LIVE_APPLIED,

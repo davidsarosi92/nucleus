@@ -321,7 +321,7 @@ pub(crate) fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<
 // ------------------------------------------------------------------ it runs
 
 /// The tags event triggers run for.
-pub const TAGS: [&str; 72] = [
+pub const TAGS: [&str; 75] = [
     "ALTER COLLECTION",
     "ALTER DEFAULT PRIVILEGES",
     "ALTER DOMAIN",
@@ -331,6 +331,7 @@ pub const TAGS: [&str; 72] = [
     "ALTER PROCEDURE",
     "ALTER QUEUE",
     "ALTER ROUTINE",
+    "ALTER SCHEDULE",
     "ALTER SCHEMA",
     "ALTER SEQUENCE",
     "ALTER SERVER",
@@ -356,6 +357,7 @@ pub const TAGS: [&str; 72] = [
     "CREATE PROCEDURE",
     "CREATE PROPERTY GRAPH",
     "CREATE QUEUE",
+    "CREATE SCHEDULE",
     "CREATE SCHEMA",
     "CREATE SEQUENCE",
     "CREATE SERVER",
@@ -381,6 +383,7 @@ pub const TAGS: [&str; 72] = [
     "DROP PROPERTY GRAPH",
     "DROP QUEUE",
     "DROP ROUTINE",
+    "DROP SCHEDULE",
     "DROP SCHEMA",
     "DROP SEQUENCE",
     "DROP SERVER",
@@ -495,6 +498,8 @@ fn tag(s: &Statement) -> Option<&'static str> {
         S::CreatePropertyGraph(_) => "CREATE PROPERTY GRAPH",
         S::DropPropertyGraph { .. } => "DROP PROPERTY GRAPH",
         S::Trigger(t) => return t.tag().1,
+        S::Schedule(c) if matches!(**c, crate::schedules::Change::Run(_)) => return None,
+        S::Schedule(c) => c.tag(),
         _ => return None,
     })
 }
@@ -571,7 +576,7 @@ type Objects = BTreeMap<(usize, String), (Object, String)>;
 fn objects(txn: &dyn KvTxn) -> Result<Objects> {
     use crate::definitions::ident;
     // (In the order they are told.)
-    const KINDS: [(&str, &str); 23] = [
+    const KINDS: [(&str, &str); 24] = [
         ("schema", "schema"),
         ("type", "type"),
         ("domain", "type"),
@@ -595,6 +600,7 @@ fn objects(txn: &dyn KvTxn) -> Result<Objects> {
         ("procedure", "procedure"),
         ("policy", "policy"),
         ("trigger", "trigger"),
+        ("schedule", "schedule"),
     ];
     let mut out = Objects::new();
     let mut rest = Vec::new();
@@ -611,7 +617,7 @@ fn objects(txn: &dyn KvTxn) -> Result<Objects> {
             .as_deref()
             .filter(|_| ["table constraint", "policy", "trigger", "changefeed"].contains(&kind));
         let (schema, name, identity) = match (kind, of) {
-            ("schema" | "model", _) => (None, Some(plain), ident(&d.name)),
+            ("schema" | "model" | "schedule", _) => (None, Some(plain), ident(&d.name)),
             (_, Some(t)) => (
                 Some(crate::schemas::schema_of(t).to_string()),
                 None,

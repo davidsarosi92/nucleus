@@ -44,6 +44,8 @@
 //! | `nc_catalog.listening_channels` | channel the session listens to (`LISTEN`) |
 //! | `nc_catalog.prepared_statements` | statement the session prepared (`PREPARE`) |
 //! | `nc_catalog.routines` | stored function or procedure (`CREATE FUNCTION`) |
+//! | `nc_catalog.schedules` | schedule ([`crate::schedules`]) the role may see |
+//! | `nc_catalog.schedule_runs` | run of one of them |
 //! | `nc_catalog.definitions` | schema object, as the statement that makes it ([`crate::definitions`]) |
 //! | `nc_catalog.metrics` | metric series of the process (PLAN.md §M14.18), as the exporters see them |
 
@@ -841,6 +843,45 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         ],
     ),
     (
+        "schedules",
+        &[
+            ("name", T),
+            ("cron", T),
+            ("time_zone", T),
+            ("every", T),
+            ("branch", T),
+            ("on_missed", T),
+            ("time_limit", T),
+            ("statement", T),
+            ("is_enabled", B),
+            ("reason", T),
+            ("next_run", DataType::TimestampTz),
+            ("running_since", DataType::TimestampTz),
+            ("last_run", DataType::TimestampTz),
+            ("last_status", T),
+            ("owner", T),
+            ("definition", T),
+            ("comment", T),
+        ],
+    ),
+    (
+        "schedule_runs",
+        &[
+            ("schedule", T),
+            ("run", I),
+            ("status", T),
+            ("due", DataType::TimestampTz),
+            ("started", DataType::TimestampTz),
+            ("finished", DataType::TimestampTz),
+            ("result", T),
+            ("error_code", T),
+            ("error", T),
+            ("notices", T),
+            ("requested_by", T),
+            ("node", I),
+        ],
+    ),
+    (
         "property_graphs",
         &[("name", T), ("owner", T), ("tables", TA), ("definition", T)],
     ),
@@ -940,7 +981,8 @@ fn with_schemas(view: &str, columns: &[(&str, DataType)], rows: &mut [Row]) {
             k.as_str(),
             "schema" | "model" | "ordering" | "operator" | "cast" | "secret" | "function"
                 | "foreign server" | "database" | "event trigger" | "event trigger state"
-                | "event trigger comment"
+                | "event trigger comment" | "schedule" | "schedule owner" | "schedule state"
+                | "schedule comment"
         ));
         // (These are named within their table: the schema is the table's.)
         let within = view == "definitions"
@@ -2391,6 +2433,8 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 ]);
             }
         }
+        "schedules" => out = crate::schedules::rows(txn)?,
+        "schedule_runs" => out = crate::schedules::run_rows(txn)?,
         "property_graphs" => {
             for g in crate::graphs::all(txn)? {
                 let tables = g.elements.iter().map(|e| text(e.table.clone())).collect();

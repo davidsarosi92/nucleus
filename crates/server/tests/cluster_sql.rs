@@ -1613,3 +1613,49 @@ fn routines_on_a_cluster() {
     assert_eq!(one(&mut b, "SELECT count(*) FROM audit"), 3);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A schedule on three servers (PLAN.md §M30 A10): each time due is run
+/// by one of them, one's end leaves it to the others, and what it writes
+/// is there through each.
+#[test]
+fn a_schedule_runs_on_one_server_at_a_time() {
+    let root = temp("schedules");
+    let (nodes, ports) = servers(&root, "hlc");
+    let mut a = client(ports[0]);
+    let mut b = client(ports[1]);
+    run(&mut a, "CREATE TABLE t (id bigserial PRIMARY KEY, x int)");
+    run(
+        &mut a,
+        "CREATE SCHEDULE q EVERY '1 second' AS INSERT INTO t (x) VALUES (1)",
+    );
+    let registry = nucleus_sql::ext::Registry::shared_builtin();
+    let mut runners: Vec<_> = nodes
+        .iter()
+        .map(|n| {
+            let kv: Arc<dyn Kv> = Arc::new(ClusterKv::new(Arc::clone(n)).unwrap());
+            nucleus_sql::schedules::serve(kv, Arc::clone(&registry), false)
+        })
+        .collect();
+    let mut one = |sql: &str| int(&b.rows(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"))[0][0]);
+    let done = "SELECT count(*) FROM nc_catalog.schedule_runs WHERE status = 'succeeded'";
+    wait("five runs", || one(done) >= 5);
+    runners.remove(0).stop();
+    let so_far = one(done);
+    wait("three more without one server", || one(done) >= so_far + 3);
+    run(&mut a, "ALTER SCHEDULE q DISABLE");
+    drop(runners);
+    // Each run one time due, and one row.
+    assert_eq!(
+        one(
+            "SELECT count(*) FROM nc_catalog.schedule_runs WHERE status <> 'succeeded'
+             AND status <> 'skipped'"
+        ),
+        0
+    );
+    assert_eq!(
+        one("SELECT count(*) - count(DISTINCT due) FROM nc_catalog.schedule_runs"),
+        0
+    );
+    assert_eq!(one("SELECT count(*) FROM t"), one(done));
+    let _ = std::fs::remove_dir_all(&root);
+}

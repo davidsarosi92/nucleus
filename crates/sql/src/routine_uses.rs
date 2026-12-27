@@ -589,6 +589,16 @@ pub fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
 
 // ------------------------------------------------------------------ as SQL
 
+/// ` SET name = value`, as a routine's and a schedule's definition has it.
+pub(crate) fn setting_sql(k: &str, v: &str) -> String {
+    let name: Vec<String> = k.split('.').map(ident).collect();
+    let value = match k == schemas::SEARCH_PATH {
+        true => schemas::path_text(&schemas::path_names(v)),
+        false => crate::definitions::literal(v),
+    };
+    format!(" SET {} = {value}", name.join("."))
+}
+
 /// `s` between dollar signs, their tag one it has not.
 fn dollars(s: &str) -> String {
     let mut tag = String::new();
@@ -713,12 +723,7 @@ impl Routine {
             s.push_str(self.reach.word());
         }
         for (k, v) in &self.settings {
-            let name: Vec<String> = k.split('.').map(ident).collect();
-            let value = match k == schemas::SEARCH_PATH {
-                true => schemas::path_text(&schemas::path_names(v)),
-                false => crate::definitions::literal(v),
-            };
-            s.push_str(&format!(" SET {} = {value}", name.join(".")));
+            s.push_str(&setting_sql(k, v));
         }
         if self.atomic {
             s.push_str(&format!(" BEGIN ATOMIC {}; END", self.body));

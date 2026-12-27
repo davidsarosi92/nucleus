@@ -1,4 +1,4 @@
-# Functions, procedures and triggers
+# Functions, procedures, triggers and schedules
 
 Work the database does by itself: a **function** answers in a query, a
 **procedure** is called to do a job, a **trigger** runs when a table is
@@ -332,6 +332,61 @@ DROP TABLE sold;
 > **WARNING — a trigger that writes its own table runs again for that
 > write.**  Without an end to it the statement fails (`54001`) and all is
 > taken back.  Leave such rows out by `WHEN`, or by `nc_trigger_depth()`.
+
+## Schedules: at a time, without anyone asking
+
+> **New in 0.5.0.** `CREATE SCHEDULE`.
+
+A schedule runs one statement at its times; several are a procedure's.
+
+```sql
+CREATE TABLE carts (id int PRIMARY KEY, until timestamptz);
+
+CREATE SCHEDULE sweep EVERY '15 minutes'
+  AS DELETE FROM carts WHERE until < now();
+CREATE SCHEDULE nightly CRON '30 2 * * mon-fri' TIME ZONE 'Europe/Budapest'
+  AS DELETE FROM carts;
+```
+
+`CRON` takes minute, hour, day of the month, month and day of the week, or
+`@daily` and its kind.  The statement is looked at as the schedule is
+made: a column that is not there is refused now, not at half past two.
+The answer names the next three runs.
+
+```sql fails 42703
+CREATE SCHEDULE wrong CRON '@daily' AS DELETE FROM carts WHERE expired;
+```
+
+**It runs as you**: with the rights its owner has at that moment.  Say its
+zone: without one it is UTC.  Two runs never go on at once; a time missed
+while the server was down is made up by one run, unless `ON MISSED SKIP`.
+`TIME LIMIT '10 min'` ends one that hangs.
+
+```sql
+ALTER SCHEDULE nightly DISABLE;
+ALTER SCHEDULE sweep EVERY '1 hour' TIME LIMIT '1 min';
+SELECT name, cron, every, is_enabled FROM nc_catalog.schedules ORDER BY name;
+```
+
+```text
+name | cron | every | is_enabled
+nightly | 30 2 * * mon-fri | NULL | f
+sweep | NULL | 1 hour | t
+```
+
+`RUN SCHEDULE sweep` runs it now, without waiting for its end.  How each
+run went is in `nc_catalog.schedule_runs`: `succeeded` with what it did,
+`failed` with its error, `skipped`, `missed` — or `unknown`.
+
+> **WARNING — `unknown` is not run again.**  Where the server went down in
+> the middle of a run, nobody can say whether its statement was done.
+> Write statements that may run twice without harm (`DELETE … WHERE until
+> < now()`, `INSERT … ON CONFLICT DO NOTHING`), look at what is `unknown`,
+> and `RUN SCHEDULE` it yourself.
+
+A schedule runs on the main branch; `ON BRANCH dev` on that one.  Dropping
+the branch switches it off.  In an embedded database schedules run only
+while it is open with the option `schedules=on`.
 
 ## Seeing them, switching one off
 

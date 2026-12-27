@@ -11,6 +11,7 @@ use crate::lexer::{Token, tokenize};
 use crate::routines::{
     CreateRoutine, Mode, Naming, NewArgument, RoutineChange, RoutineKind, RoutineOption,
 };
+use crate::schedules::Change as Schedules;
 use crate::schemas::{Mention, Names, beside, plain, qualified};
 use crate::triggers::Change as Triggers;
 use crate::types::{DataType, Value};
@@ -126,6 +127,10 @@ fn with_field(base: Expr, path: &[String], value: Expr) -> Expr {
         field: path[0].clone(),
         value: Box::new(value),
     }
+}
+
+fn schedule(c: Schedules) -> Statement {
+    Statement::Schedule(Box::new(c))
 }
 
 /// The name an identifier's text writes (`Orders`, `"Orders"`).
@@ -1017,6 +1022,66 @@ impl<'a> Parser<'a> {
         Ok((function, args))
     }
 
+    /// What `CREATE SCHEDULE name` and `ALTER SCHEDULE name` say, in any
+    /// order; `AS statement` last.
+    fn schedule_options(&mut self) -> Result<crate::schedules::Options> {
+        let mut o = crate::schedules::Options::default();
+        loop {
+            let again = if self.eat_kw("cron") {
+                o.cron.replace(self.string()?).is_some()
+            } else if self.eat_kw("every") {
+                o.every.replace(self.string()?).is_some()
+            } else if self.eat_kws(&["time", "zone"]) {
+                o.zone.replace(self.string()?).is_some()
+            } else if self.eat_kws(&["time", "limit"]) {
+                o.limit.replace(self.string()?).is_some()
+            } else if self.eat_kws(&["on", "branch"]) {
+                o.branch.replace(self.ident()?).is_some()
+            } else if self.eat_kws(&["on", "missed"]) {
+                let run = self.eat_kw("run");
+                if !run {
+                    self.expect_kw("skip")?;
+                }
+                o.make_up.replace(run).is_some()
+            } else if self.eat_kw("as") {
+                let (_, text) = self.text_of(|p| p.statement())?;
+                o.statement = Some(text);
+                return Ok(o);
+            } else if self.peek_kw("set") {
+                match self.routine_option()? {
+                    Some(RoutineOption::Set(name, value)) => o.settings.push((name, value)),
+                    _ => return Err(self.error("expected SET name = value")),
+                }
+                false
+            } else {
+                return Ok(o);
+            };
+            if again {
+                return Err(Error::syntax("conflicting or redundant options"));
+            }
+        }
+    }
+
+    /// `ALTER SCHEDULE name …` after its first two words.
+    fn alter_schedule(&mut self) -> Result<Statement> {
+        let name = self.ident()?;
+        Ok(schedule(if self.eat_kws(&["rename", "to"]) {
+            Schedules::Rename(name, self.ident()?)
+        } else if self.eat_kws(&["owner", "to"]) {
+            Schedules::Owner(name, self.role_or_self()?)
+        } else if self.eat_kw("enable") {
+            Schedules::Enabled(name, true)
+        } else if self.eat_kw("disable") {
+            Schedules::Enabled(name, false)
+        } else {
+            let o = self.schedule_options()?;
+            if o == Default::default() {
+                return Err(self.error("expected what to change of the schedule"));
+            }
+            Schedules::Alter(name, o)
+        }))
+    }
+
     /// `CREATE EVENT TRIGGER name ON event [WHEN TAG IN (…)] EXECUTE …`.
     fn create_event_trigger(&mut self) -> Result<Statement> {
         use crate::triggers::events::{EventTrigger, On};
@@ -1837,6 +1902,11 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Describe(Box::new(self.statement()?)))
             }
             "remember" => self.remember(),
+            "run" => {
+                self.pos += 1;
+                self.expect_kw("schedule")?;
+                Ok(schedule(Schedules::Run(self.ident()?)))
+            }
             "subscribe" => {
                 self.pos += 1;
                 let name = self.ident()?;
@@ -2131,6 +2201,15 @@ impl<'a> Parser<'a> {
                         Some(self.string()?)
                     };
                     return Ok(Statement::CommentView { name, text });
+                }
+                if self.eat_kw("schedule") {
+                    let name = self.ident()?;
+                    self.expect_kw("is")?;
+                    let text = match self.eat_kw("null") {
+                        true => None,
+                        false => Some(self.string()?),
+                    };
+                    return Ok(schedule(Schedules::Comment(name, text)));
                 }
                 let event = self.eat_kws(&["event", "trigger"]);
                 if event || self.eat_kw("trigger") {
@@ -2691,6 +2770,15 @@ impl<'a> Parser<'a> {
 
     fn create(&mut self) -> Result<Statement> {
         self.expect_kw("create")?;
+        if self.eat_kw("schedule") {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let name = self.ident()?;
+            let options = self.schedule_options()?;
+            if options.statement.is_none() {
+                return Err(self.error("expected AS and the statement to run"));
+            }
+            return Ok(schedule(Schedules::Create(name, options, if_not_exists)));
+        }
         if self.eat_kw("branch") {
             let name = self.ident()?;
             let from = if self.eat_kw("from") {
@@ -4137,6 +4225,14 @@ impl<'a> Parser<'a> {
                 if_exists,
             });
         }
+        if self.eat_kw("schedule") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.ident()?];
+            while self.eat_op(",") {
+                names.push(self.ident()?);
+            }
+            return Ok(schedule(Schedules::Drop(names, if_exists)));
+        }
         if self.eat_kws(&["event", "trigger"]) {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let name = self.ident()?;
@@ -5069,6 +5165,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("view") {
             return self.alter_view();
+        }
+        if self.eat_kw("schedule") {
+            return self.alter_schedule();
         }
         if self.eat_kws(&["event", "trigger"]) {
             use crate::triggers::events::Change;

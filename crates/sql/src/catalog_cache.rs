@@ -43,8 +43,9 @@ pub(crate) static WATCHED: [(&[u8], &[u8]); 7] = [
     (&[0x00, 0x2B], &[0x00, 0x2C]),
     // Views (`00 2C`), domains (`00 2D`), composite types (`00 2E`),
     // routines (`00 2F`), triggers (`00 30`), triggers of definitions
-    // (`00 31`).
-    (&[0x00, 0x2C], &[0x00, 0x32]),
+    // (`00 31`), schedules (`00 32`; not what they are at, `00 33`, nor
+    // their runs, `00 34`).
+    (&[0x00, 0x2C], &[0x00, 0x33]),
 ];
 
 /// Asks `kv` to watch the catalog.

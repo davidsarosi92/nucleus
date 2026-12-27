@@ -24,6 +24,7 @@ parallel_workers 0 false
 password_lifetime infinity false
 password_min_length 1 false
 routine_reach remote false
+schedule_history 30 days false
 statement_timeout 0 false
 work_mem 64MB false
 

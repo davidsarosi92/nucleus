@@ -76,7 +76,7 @@
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
 | `docs/memory.md` | — | the guide to memory for AI applications: a knowledge base with citations, a memory per user, read records, erasure, backups — in SQL, Python, JavaScript and over MCP | §M14.24 ✅ |
-| `docs/procedures.md` | — | the guide to functions, procedures, PL/pgSQL and triggers: writing, calling, listing, switching off, whose rights they have; its examples run by `crates/sql/tests/guide.rs` | §M30 A8 ✅ |
+| `docs/procedures.md` | — | the guide to functions, procedures, PL/pgSQL, triggers and schedules: writing, calling, listing, switching off, whose rights they have; its examples run by `crates/sql/tests/guide.rs` | §M30 A8 ✅ |
 | `docs/benchmarks.md`, `bench/` | — | the benchmark suite against PostgreSQL (`bench/run.py`, run in CI, `--engines btree,lsm` a system a table engine; `wamp/wamp.py`, write amplification, `--engine=lsm`, `--values=random`; `crates/sql/tests/ycsb.rs`, YCSB A, B and E on either engine; `tpch.py`, `clickbench.py`; `phases.py`, one build against another step by step; `bench/ann/`, the HNSW storage models on the KV with hnswlib and pgvector as references, and `sql.py`, the index through SQL; `bench/text/`, the full-text data), its latest results and targets | §M14.11, §M14.12 V4, §M14.21 |
 
 `crates/` is the core and the public API crates; `modules/` are modules,
@@ -4853,6 +4853,9 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 2F <name> 00 <n u32>` | a stored function or procedure, the `n`th of its name (§8.56) |
 | `00 30 <table> 00 <name>` | a trigger of a table or view (§8.57) |
 | `00 31 <name>` | an event trigger (§8.57) |
+| `00 32 <name>` | a schedule (§8.58) |
+| `00 33 <id>` | what a schedule is at: its next time, what runs; `00 33 <id> 01` when the one that runs it was last heard of |
+| `00 34 <id> <n>` | a schedule's run |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
@@ -7239,6 +7242,8 @@ column, not repeated below (§8.54).
 | `nc_catalog.routines` | a stored function or procedure (§8.56): `name`, `identity` (`f(integer, text)`: what `ALTER`, `DROP` and `GRANT` call it), `kind`, `language`, `argument_names`, `argument_types`, `argument_modes` (`in`, `out`, `inout`, `variadic`, `table`) and `argument_defaults`, in order, `arguments` (as written), `returns`, `returns_set`, `volatility`, `is_strict`, `is_security_definer`, `reach`, `is_enabled`, `body`, `definition`, `owner`, `comment` |
 | `nc_catalog.triggers` | a trigger of a table or view (§8.57): `table_name`, `name`, `timing` (`BEFORE`, `AFTER`, `INSTEAD OF`), `events` (text[]), `columns` (of `UPDATE OF`), `level` (`ROW`, `STATEMENT`), `condition`, `function`, `arguments`, `old_table`, `new_table`, `is_constraint`, `is_deferrable`, `initially_deferred`, `is_enabled`, `definition`, `comment` |
 | `nc_catalog.event_triggers` | `name`, `event`, `tags` (text[]; empty: all), `function`, `is_enabled`, `definition`, `owner`, `comment` |
+| `nc_catalog.schedules` | a schedule (§8.58), those the role may see: `name`, `cron`, `time_zone`, `every`, `branch`, `on_missed` (`run`, `skip`), `time_limit`, `statement`, `is_enabled`, `reason` (why off, if nobody switched it), `next_run`, `running_since`, `last_run`, `last_status`, `owner`, `definition`, `comment` |
+| `nc_catalog.schedule_runs` | a run of one: `schedule`, `run` (its number), `status` (`running`, `succeeded`, `failed`, `skipped`, `missed`, `unknown`), `due`, `started`, `finished`, `result` (`UPDATE 3`, `2 rows`), `error_code`, `error`, `notices`, `requested_by` (`RUN SCHEDULE`), `node` (a cluster's) |
 | `nc_catalog.composites` | `name`, `attributes` and `types` (its fields' names and types, in order), `definition`, `owner`, `comment` |
 | `nc_catalog.domains` | `name`, `type` (the base type), `over` (the domain or enum it is made over, or NULL), `not_null`, `default_expr`, `checks`, `definition`, `owner`, `comment` |
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
@@ -10692,6 +10697,7 @@ schedule.
 | `nucleus_branches` | gauge | branches, main included |
 | `nucleus_sessions{front_end}` | gauge | sessions open |
 | `nucleus_sessions_opened_total{front_end}` | counter | logins admitted |
+| `nucleus_schedule_runs_total{result}` | counter | schedules' runs (§8.58): `succeeded`, `failed`, `skipped`, `missed`, `unknown` |
 | `nucleus_logins_refused_total{front_end}`, `nucleus_logins_locked_total` | counter | logins refused; refused because the role was locked |
 | `nucleus_model_{calls,errors,tokens,cached}_total` | counter | embedding models' calls (§8.23) |
 | `nucleus_build_info{version}`, `nucleus_ready` | gauge | always 1; 1 once the server is ready |
@@ -13448,6 +13454,116 @@ the statement's end.  Transition tables are the executor's stashes, on
 disk past the memory limit.  What waits for the commit is kept as the
 deferred foreign keys are (§M30 A4).
 
+### 8.58 Schedules (`schedules`, §M30 A10)
+
+(The guide, with examples: `docs/procedures.md`.)  A statement the
+database runs by itself at its times:
+
+```sql
+CREATE SCHEDULE nightly CRON '30 2 * * mon-fri' TIME ZONE 'Europe/Budapest'
+    AS CALL close_day();
+CREATE SCHEDULE sweep EVERY '15 minutes' AS DELETE FROM carts WHERE until < now();
+```
+
+> **New in 0.5.0.** `CREATE SCHEDULE`, `ALTER SCHEDULE`, `DROP SCHEDULE`,
+> `RUN SCHEDULE`, `COMMENT ON SCHEDULE`, `nc_catalog.schedules`,
+> `nc_catalog.schedule_runs`, the database's setting `schedule_history`,
+> the server's flag `--no-schedules`, the embedded option `schedules`.
+
+```
+CREATE SCHEDULE [IF NOT EXISTS] name
+    { CRON 'line' [TIME ZONE 'zone'] | EVERY 'interval' }
+    [ON BRANCH branch] [ON MISSED { RUN | SKIP }] [TIME LIMIT 'duration']
+    [SET name { = | TO } value | SET name FROM CURRENT] …
+    AS statement
+ALTER SCHEDULE name { any of those | AS statement }
+ALTER SCHEDULE name { ENABLE | DISABLE | RENAME TO name | OWNER TO role }
+RUN SCHEDULE name
+DROP SCHEDULE [IF EXISTS] name, …
+COMMENT ON SCHEDULE name IS { 'text' | NULL }
+```
+
+**When.**  `CRON` takes cron's five fields — minute, hour, day of the
+month, month, day of the week — with lists, ranges, steps and names
+(`*/10 8-18 * jan,jul mon-fri`; Sunday is 0 and 7), or `@hourly`,
+`@daily` (`@midnight`), `@weekly`, `@monthly`, `@yearly` (`@annually`).
+Where both days are given either will do, as in cron.  A mistake, and a
+day that never comes (30 February), is refused at once (`22023`); a
+`NOTICE` says the next three runs.  Its zone is UTC unless said, whatever
+the session's.  On a night the clock is changed, a line that names its
+hours runs once: a time left out comes as much later, a time shown twice
+once; a line for every hour runs each hour that passes.  `EVERY` takes a
+second or more, in units of one length (no months), counted from when it
+was made.
+
+**What.**  One statement: a `CALL` for several.  It is read and bound as
+the schedule is made, so what does not exist is refused then.  Not a
+statement about its session or transaction (`SET`, `BEGIN`, `LISTEN`,
+`COPY`, …), nor about schedules (`0A000`).  It may read other systems and
+**writes none**, as a routine (§8.56).  Its names are looked up along the
+`search_path` it was made with; `SET` gives it another, or settings of
+your own (`app.name`).
+
+**Whose.**  It needs `CREATE` on the database, belongs to who made it, and
+runs as that role — with the rights the role has when it runs, not when
+it was made; `SECURITY DEFINER` of what it calls works as ever.  Its
+session's `nucleus.front_end` is `schedule`, which policies and a
+membership's `WHEN` may ask; access rules, which are about who connects,
+are not asked.  A session limited by a token or an access rule makes and
+changes none (`42501`).  Only its owner and administrators see, change or
+run it.  A role that owns one is not dropped (`2BP01`).
+
+**Once.**  A run that still goes on is not joined by the next: that time
+is `skipped`.  Times nobody was there for — the server was down — are
+made up by one run (`ON MISSED RUN`, the default), or by none (`SKIP`:
+`missed`), where the time is more than a minute past; while a schedule
+was switched off, nothing was missed.  A statement that collided with
+another (`40001`) is tried again, but for `CALL` and `DO`, which may have
+committed on their way: call what can be repeated.  Any other error is
+the run's end; the next comes at its time.  `TIME LIMIT` ends one that
+runs too long (`57014`).  A server runs eight at once; what is due more
+waits.
+
+> **WARNING — a run may be `unknown`.**  Where the server went down in the
+> middle of a run, whether its statement was done cannot be known.  It is
+> not run again: the log warns, and the run is `unknown`.  Look, and `RUN
+> SCHEDULE` if it was not.
+
+**On a cluster** one server runs it, once per time due: whichever comes
+first.  One not heard of for a minute is lost, its run `unknown`.  A
+replica runs none until it is the primary.
+
+**On a branch.**  `ON BRANCH dev` runs it there; without it, on the main
+one, however many branches there are.  All are kept and listed on the
+main one: a statement about schedules on another is refused (`0A000`).
+`DROP BRANCH` switches the branch's schedules off and names them (a
+`NOTICE`, the log, `nc_catalog.schedules.reason`); they do not run on the
+main branch instead, nor by themselves on a later branch of that name:
+`ON BRANCH` or `ENABLE` it.  `ALTER BRANCH … RESET` leaves them on.
+
+**Now, and not.**  `RUN SCHEDULE name` asks for a run at once: it answers
+before the run ends (within a second it begins), and one switched off
+runs too; `55006` while one goes on.  `ALTER SCHEDULE name DISABLE`
+switches it off, what runs is let end; to stop that,
+`nc_cancel_statement()` with the session's number (§8.11).
+
+**Seen.**  `nc_catalog.schedules` and `nc_catalog.schedule_runs` (§8.11);
+the runs of the last `schedule_history` (30 days; at most 10 000 of a
+schedule).  `nucleus_schedule_runs_total{result}` counts them, the log
+names each that failed.  What runs is in `nc_catalog.sessions`.
+`nc_catalog.definitions` has them, with `OWNER TO` where the reader is
+another.
+
+`nucleus server --no-schedules` runs none on that server.  An embedded
+database runs them only while it is open, and only where opened with
+`schedules=on`; `nucleus sql <dir>` never does.
+
+How it is done: a schedule is a record `00 32`, what it is at `00 33`, its
+runs `00 34` (§8.2).  A run begins with a transaction that moves the
+schedule to its next time and names who runs it: of several servers one
+commits.  On a cluster that one then says every 15 seconds that it is
+there.
+
 ## 9. Server (`nucleus-server`)
 
 ```
@@ -13455,7 +13571,7 @@ nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<add
                      [--mongo-compat [<addr:port>]] [--console [<addr:port>]] [--web [<addr:port>]]
                      [--front-end <name> [<addr:port>]]
                      [--metrics [<addr:port>]] [--otlp <endpoint>]
-                     [--user <name>] [--password <pw>] [--no-auth] [--log-queries]
+                     [--user <name>] [--password <pw>] [--no-auth] [--no-schedules] [--log-queries]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>]
                      [--subject-keys <file>] [--history <duration>]
@@ -14078,7 +14194,8 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 administrator's may call, §8.23), `external_roots` and `external_urls`
 (empty; the directories and URL prefixes a role not an administrator may
 read as foreign tables or by name, §8.53), `routine_reach` (`remote`;
-how far stored functions may read, §8.56); a duration
+how far stored functions may read, §8.56), `schedule_history` (`30 days`;
+how long a schedule's runs are kept, §8.58); a duration
 is milliseconds, `5s`, `100ms`, `2min`, `1h`, `1d` or an interval; a
 memory size kB, or with `B`, `kB`, `MB`, `GB`, `TB` (at least 64 kB).  *Passwords*: at least
 `password_min_length` characters and not the role's name (`22023`; a
@@ -16140,7 +16257,8 @@ options)` opens a database in directory `path` (made if missing) or, for
 `full`, `wal` `minimal` / `full`, `history` — how long every snapshot
 stays readable for `AS OF` and branches of the past, `1h`, none by
 default, as the server's `--history`; `upgrade`, `upgrade-backup`,
-`upgrade-backup-keep` as the server's flags, §6.3; in memory the page cache keeps the
+`upgrade-backup-keep` as the server's flags, §6.3; `schedules` `on` runs
+`CREATE SCHEDULE`'s statements while it is open, §8.58, `off` by default; in memory the page cache keeps the
 file's default, 128 MiB, and checkpoints come after 16 MiB of WAL).  It
 runs what `nucleus server` runs beside the sessions — the maintenance
 thread (`nucleus_server::maintain_until`) and the embedding columns'

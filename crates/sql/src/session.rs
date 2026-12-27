@@ -611,8 +611,13 @@ fn names_relations(stmt: &Statement) -> bool {
 /// Whether a statement is about the session or its transaction, or writes
 /// in transactions of its own: none a routine's body has.
 pub(crate) fn of_a_session(stmt: &Statement) -> bool {
+    writes_apart(stmt) || scheduled_never(stmt)
+}
+
+/// Whether a statement is about the session, its transaction or its
+/// client: none a schedule runs.
+pub(crate) fn scheduled_never(stmt: &Statement) -> bool {
     !names_relations(stmt)
-        || writes_apart(stmt)
         || matches!(
             stmt,
             Statement::Copy { .. }
@@ -633,6 +638,15 @@ pub(crate) fn columns_checked(
     stmt: &Statement,
 ) -> Result<Option<Vec<OutColumn>>> {
     Ok(Session::describe_in(txn, reg, stmt)?.1)
+}
+
+/// How many parameters `stmt` takes, bound with its privileges checked.
+pub(crate) fn parameters_checked(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    stmt: &Statement,
+) -> Result<usize> {
+    Ok(Session::describe_in(txn, reg, stmt)?.0.len())
 }
 
 /// Whether a statement only reads (a query, `EXPLAIN`, `SHOW`, `ANALYZE
@@ -878,8 +892,83 @@ impl Session {
     }
 
     fn admit_quietly(&mut self, context: crate::access::Context) -> Result<()> {
-        // Memberships under a WHEN condition the connection does not meet
-        // are not held in this session.
+        let suspended = self.suspended(&context)?;
+        let txn = self.kv.begin(TxnOptions::read_only())?;
+        // CONNECTION LIMIT (administrators are not held to it).
+        if !self.login.superuser
+            && let Some(limit) =
+                crate::roles::get(&*txn, &self.login.session_user)?.and_then(|r| r.connection_limit)
+            && crate::sessions::count_of(&self.kv, &self.login.session_user) >= limit as usize
+        {
+            return Err(Error::too_many_connections(format!(
+                "too many connections for role \"{}\"",
+                self.login.session_user
+            )));
+        }
+        let rule = crate::rules::admit(&*txn, &self.login.session_user, &context, &suspended)?;
+        let mut who = (*self.login).clone();
+        who.suspended = suspended;
+        if let Some(r) = &rule
+            && let crate::rules::Action::Allow { read_only, as_role } = &r.action
+        {
+            who.ceiling.read_only |= *read_only;
+            if as_role.is_some() {
+                who.ceiling.as_role = as_role.clone();
+            }
+        }
+        who.rule = rule.map(|r| r.name);
+        who.context = context;
+        self.begins_as(who, &*txn)
+    }
+
+    /// A schedule's session: `user`'s, whom nobody let in — the access
+    /// rules and limits of connections are not its.
+    pub(crate) fn run_as(&mut self, user: &str) -> Result<()> {
+        let context = crate::access::Context {
+            front_end: crate::schedules::FRONT_END.into(),
+            ..Default::default()
+        };
+        let suspended = self.suspended(&context)?;
+        let txn = self.kv.begin(TxnOptions::read_only())?;
+        let mut who = crate::roles::login_identity(&*txn, user)?;
+        who.suspended = suspended;
+        who.context = context;
+        self.begins_as(who, &*txn)
+    }
+
+    /// The session is `who`'s from now on, and listed.
+    fn begins_as(&mut self, who: crate::access::Who, txn: &dyn KvTxn) -> Result<()> {
+        let roles = crate::roles::effective_for(txn, &who)?;
+        let started = crate::datetime::from_system(self.kv.wall_clock());
+        self.listed = Some(crate::sessions::register(
+            &self.kv,
+            &self.requests,
+            crate::sessions::Info {
+                id: 0,
+                branch: self.kv.branch_name(),
+                token: who.token.clone(),
+                claims: who.claims.clone(),
+                user: who.user.clone(),
+                session_user: who.session_user.clone(),
+                context: who.context.clone(),
+                rule: who.rule.clone(),
+                read_only: who.ceiling.read_only,
+                as_role: who.ceiling.as_role.clone(),
+                roles: roles.into_iter().collect(),
+                started,
+            },
+        ));
+        self.login = Arc::new(who);
+        self.who = self.login.clone();
+        Ok(())
+    }
+
+    /// The memberships under a `WHEN` condition a connection of `context`
+    /// does not meet: not held in its session.
+    fn suspended(
+        &self,
+        context: &crate::access::Context,
+    ) -> Result<std::collections::BTreeSet<(String, String)>> {
         let mut suspended = std::collections::BTreeSet::new();
         let conditional: Vec<crate::roles::Membership> = {
             let txn = self.kv.begin(TxnOptions::read_only())?;
@@ -911,54 +1000,7 @@ impl Session {
                 }
             }
         }
-        let txn = self.kv.begin(TxnOptions::read_only())?;
-        // CONNECTION LIMIT (administrators are not held to it).
-        if !self.login.superuser
-            && let Some(limit) =
-                crate::roles::get(&*txn, &self.login.session_user)?.and_then(|r| r.connection_limit)
-            && crate::sessions::count_of(&self.kv, &self.login.session_user) >= limit as usize
-        {
-            return Err(Error::too_many_connections(format!(
-                "too many connections for role \"{}\"",
-                self.login.session_user
-            )));
-        }
-        let rule = crate::rules::admit(&*txn, &self.login.session_user, &context, &suspended)?;
-        let mut who = (*self.login).clone();
-        who.suspended = suspended;
-        if let Some(r) = &rule
-            && let crate::rules::Action::Allow { read_only, as_role } = &r.action
-        {
-            who.ceiling.read_only |= *read_only;
-            if as_role.is_some() {
-                who.ceiling.as_role = as_role.clone();
-            }
-        }
-        who.rule = rule.map(|r| r.name);
-        who.context = context;
-        let roles = crate::roles::effective_for(&*txn, &who)?;
-        let started = crate::datetime::from_system(self.kv.wall_clock());
-        self.listed = Some(crate::sessions::register(
-            &self.kv,
-            &self.requests,
-            crate::sessions::Info {
-                id: 0,
-                branch: self.kv.branch_name(),
-                token: who.token.clone(),
-                claims: who.claims.clone(),
-                user: who.user.clone(),
-                session_user: who.session_user.clone(),
-                context: who.context.clone(),
-                rule: who.rule.clone(),
-                read_only: who.ceiling.read_only,
-                as_role: who.ceiling.as_role.clone(),
-                roles: roles.into_iter().collect(),
-                started,
-            },
-        ));
-        self.login = Arc::new(who);
-        self.who = self.login.clone();
-        Ok(())
+        Ok(suspended)
     }
 
     /// A rate ceiling (statements a minute): `53400` when over it.
@@ -2055,7 +2097,22 @@ impl Session {
                         })?
                     }
                     Statement::DropBranch { name, if_exists } => {
-                        crate::branches::drop(&self.kv, name, *if_exists)?;
+                        if crate::branches::drop(&self.kv, name, *if_exists)? {
+                            let main = self.kv.branch(nucleus_kv::MAIN_BRANCH)?;
+                            let off = crate::schedules::branch_dropped(&main, name)?;
+                            if !off.is_empty() {
+                                crate::notices::send(
+                                    crate::notices::Level::Notice,
+                                    Error::with_state(
+                                        "00000",
+                                        format!(
+                                            "schedules of the branch are off: {}",
+                                            off.join(", ")
+                                        ),
+                                    ),
+                                );
+                            }
+                        }
                     }
                     Statement::ResetBranch { name } => crate::branches::reset(&self.kv, name)?,
                     _ => unreachable!(),
@@ -5776,6 +5833,10 @@ pub(crate) fn execute_statement(
             }
             crate::policies::put(txn, p)?;
             Output::Command("CREATE POLICY".into())
+        }
+        Statement::Schedule(c) => {
+            c.run(txn, reg)?;
+            Output::Command(c.tag().into())
         }
         Statement::Trigger(t) => {
             t.run(txn, reg)?;

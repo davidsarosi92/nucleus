@@ -104,7 +104,7 @@ usage:
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--mcp-allow-writes] [--mcp-memory] [--mcp-allow-erasure] [--mcp-origin <origin> …]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
-                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--log-queries]
+                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--no-schedules] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
                      [--oidc-issuer <url> --oidc-audience <name> [--oidc-jwks <file>]
                       [--oidc-user-claim <claim>] [--oidc-role-claim <claim>]]
@@ -184,6 +184,8 @@ usage:
                                     of roles without their own (over TLS).  Beyond
                                     loopback it refuses the default password of an
                                     unclaimed database and --no-auth unless --insecure;
+                                    --no-schedules runs no CREATE SCHEDULE's
+                                    statements here;
                                     --sync full flushes the drive's cache at each
                                     commit (on macOS; the default, ordered, keeps
                                     writes in order without it); --wal full logs

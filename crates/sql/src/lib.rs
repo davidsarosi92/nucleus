@@ -137,6 +137,7 @@ pub mod retype;
 pub mod roles;
 pub mod rules;
 pub mod sample;
+pub mod schedules;
 pub mod schema_diff;
 pub mod schemas;
 pub mod sealed;

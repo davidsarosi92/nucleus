@@ -490,6 +490,23 @@ bound it by `WHEN` or `nc_trigger_depth()`.  It writes no other system.
 `ALTER TABLE items DISABLE TRIGGER stamp` (or `ALL`) switches off;
 `nc_catalog.triggers`, `nc_catalog.event_triggers` list them.
 
+**At its times** (`CREATE` on the database):
+
+```sql
+CREATE SCHEDULE nightly CRON '30 2 * * mon-fri' TIME ZONE 'Europe/Budapest'
+    AS CALL close_day();                       -- UTC unless a zone is said
+CREATE SCHEDULE sweep EVERY '15 minutes' TIME LIMIT '1 min'
+    AS DELETE FROM carts WHERE until < now();  -- one statement
+SELECT name, next_run, last_status FROM nc_catalog.schedules;
+SELECT * FROM nc_catalog.schedule_runs WHERE status = 'failed';
+```
+
+It runs as its owner, never twice at once; a time missed while the server
+was down is made up by one run (`ON MISSED SKIP`: by none).  `RUN SCHEDULE
+name` runs it now (it does not wait for the end), `ALTER SCHEDULE name
+DISABLE | ENABLE` switches it.  A run may be `unknown` after a crash and is
+not repeated: write statements that can be.
+
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
 time: `BEGIN READ ONLY AS OF TIMESTAMP now() - interval '1 hour'` (the

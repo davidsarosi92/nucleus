@@ -127,8 +127,16 @@ fn key(d: &Definition) -> Key {
 
 /// The statements that make `from`'s schema `to`'s.
 pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
-    let a = definitions::all(from)?;
-    let b = definitions::all(to)?;
+    changes(from, to, definitions::all(from)?, definitions::all(to)?)
+}
+
+/// The statements that make the schema of definitions `a` that of `b`.
+fn changes(
+    from: &dyn KvTxn,
+    to: &dyn KvTxn,
+    a: Vec<Definition>,
+    b: Vec<Definition>,
+) -> Result<Diff> {
     let in_a: HashMap<Key, &Definition> = a.iter().map(|d| (key(d), d)).collect();
     let in_b: HashMap<Key, &Definition> = b.iter().map(|d| (key(d), d)).collect();
     let ta: HashMap<String, Table> = catalog::tables(from)?
@@ -157,12 +165,14 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     // Triggers made again: their state and comment too.
     let made_again: HashSet<(Option<&String>, &str)> = a
         .iter()
-        .filter(|d| matches!(d.kind, "trigger" | "event trigger"))
+        .filter(|d| matches!(d.kind, "trigger" | "event trigger" | "schedule"))
         .filter(|d| in_b.get(&key(d)).is_some_and(|e| e.sql != d.sql))
         .map(|d| (d.table.as_ref(), d.name.as_str()))
         .collect();
     let again = |d: &Definition| {
-        let of_trigger = d.kind.starts_with("trigger ") || d.kind.starts_with("event trigger ");
+        let of_trigger = ["trigger ", "event trigger ", "schedule "]
+            .iter()
+            .any(|k| d.kind.starts_with(k));
         d.table.as_ref().is_some_and(|t| remade.contains(t))
             || of_trigger && made_again.contains(&(d.table.as_ref(), d.name.as_str()))
     };
@@ -459,7 +469,18 @@ fn remade_views(
 pub fn between(from: &dyn nucleus_kv::Kv, to: &dyn nucleus_kv::Kv) -> Result<Diff> {
     let a = from.begin(nucleus_kv::TxnOptions::read_only())?;
     let b = to.begin(nucleus_kv::TxnOptions::read_only())?;
-    diff(&*a, &*b)
+    let (mut x, mut y) = (definitions::all(&*a)?, definitions::all(&*b)?);
+    // Schedules are the main branch's: those a branch began with are no
+    // difference of it.
+    if [from, to]
+        .iter()
+        .any(|kv| kv.branch_name() != nucleus_kv::MAIN_BRANCH)
+    {
+        for d in [&mut x, &mut y] {
+            d.retain(|d| !d.kind.starts_with("schedule"));
+        }
+    }
+    changes(&*a, &*b, x, y)
 }
 
 /// The statement that validates constraint `d`.
@@ -522,6 +543,10 @@ fn drop_sql(d: &Definition) -> Option<String> {
         "trigger" => Some(format!("DROP TRIGGER {name} ON {table}")),
         "event trigger" => Some(format!("DROP EVENT TRIGGER {name}")),
         "trigger state" => alter(&format!("ENABLE TRIGGER {name}")),
+        "schedule" => Some(format!("DROP SCHEDULE {name}")),
+        "schedule owner" => Some(format!("ALTER SCHEDULE {name} OWNER TO current_user")),
+        "schedule state" => Some(format!("ALTER SCHEDULE {name} ENABLE")),
+        "schedule comment" => Some(format!("COMMENT ON SCHEDULE {name} IS NULL")),
         "event trigger state" => Some(format!("ALTER EVENT TRIGGER {name} ENABLE")),
         "trigger comment" => Some(format!("COMMENT ON TRIGGER {name} ON {table} IS NULL")),
         "event trigger comment" => Some(format!("COMMENT ON EVENT TRIGGER {name} IS NULL")),

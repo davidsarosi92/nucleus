@@ -185,6 +185,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Fixed (security): `RETURNING` gave columns to a role that may write a
   table and not read it.  It asks for `SELECT` on what it returns, as
   PostgreSQL's does (`42501`).
+- Schedules (§M30 A10): `CREATE SCHEDULE name CRON '30 2 * * *' [TIME ZONE
+  …] | EVERY '15 minutes' [ON BRANCH …] [ON MISSED RUN | SKIP] [TIME LIMIT
+  …] AS statement`, `ALTER | DROP | RUN SCHEDULE`: run by the server as
+  their owner, on a cluster by one server, once per time due.
+  `nc_catalog.schedules`, `nc_catalog.schedule_runs`, the database's
+  setting `schedule_history`, `nucleus server --no-schedules`, the
+  embedded option `schedules=on`, `nucleus_schedule_runs_total`.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

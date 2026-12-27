@@ -897,6 +897,8 @@ pub enum Statement {
     CreatePolicy(crate::policies::Policy),
     /// Of triggers and event triggers.
     Trigger(crate::triggers::Change),
+    /// Of schedules.
+    Schedule(Box<crate::schedules::Change>),
     /// `DROP POLICY [IF EXISTS] name ON table`.
     DropPolicy {
         /// The policy.

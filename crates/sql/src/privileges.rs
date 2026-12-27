@@ -1348,6 +1348,8 @@ pub fn authorize_ddl(
             }
         }
         Statement::Trigger(t) => t.authorize(txn, &c)?,
+        // (Looked at where it is done.)
+        Statement::Schedule(_) => {}
         Statement::AddColumn { table, column, .. } => {
             if crate::catalog::get_table(txn, table)?.is_some() {
                 c.require_owner(txn, Kind::Table, table)?;

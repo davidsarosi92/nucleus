@@ -51,6 +51,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut extra: Vec<(String, Option<String>)> = Vec::new();
     // NUCLEUS_PASSWORD: --password's default (a container's settings come
     // as its environment).
+    let mut schedules = true;
     let mut password = Some(
         std::env::var("NUCLEUS_PASSWORD")
             .ok()
@@ -151,6 +152,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--user" => user = rest.next().ok_or("--user needs a name")?.clone(),
             "--password" => password = Some(rest.next().ok_or("--password needs a value")?.clone()),
             "--no-auth" => password = None,
+            "--no-schedules" => schedules = false,
             "--sync" => {
                 sync = match rest.next().map(String::as_str) {
                     Some("ordered") => nucleus_kv::SyncPolicy::Ordered,
@@ -1239,6 +1241,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !kv.is_replica() {
         nucleus_sql::embedding::serve(Arc::clone(&kv), Arc::clone(&config.registry));
     }
+    // The schedules (§M30 A10): a replica's from when it is a primary, a
+    // cluster's on whichever server comes first.
+    let _runners: Vec<_> = std::iter::once((&kv, true))
+        .chain(cluster_sql.as_ref().map(|(_, ckv)| (ckv, false)))
+        .filter(|_| schedules)
+        .map(|(kv, alone)| {
+            nucleus_sql::schedules::serve(Arc::clone(kv), Arc::clone(&config.registry), alone)
+        })
+        .collect();
     #[cfg(unix)]
     if let Some(l) = local_listener {
         let (kv, config) = (Arc::clone(&kv), config.clone());

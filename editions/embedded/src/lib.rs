@@ -78,7 +78,16 @@ pub fn registry() -> Arc<Registry> {
 /// `upgrade` (`auto` or `hold`), `upgrade-backup` (`on`, `off` or a
 /// directory), `upgrade-backup-keep` (`30d`): a database a newer release
 /// opens is backed up, then upgraded (PLAN.md §M29 U2).
+///
+/// `schedules` (`on` or `off`, the default) is [`Database::open`]'s: whether
+/// `CREATE SCHEDULE`'s statements run while it is open.
 pub fn options(text: &str, memory: bool) -> Result<Options, String> {
+    Ok(read_options(text, memory)?.0)
+}
+
+/// The options, and whether schedules run.
+fn read_options(text: &str, memory: bool) -> Result<(Options, bool), String> {
+    let mut schedules = false;
     let mut o = if memory {
         Options::in_memory()
     } else {
@@ -117,17 +126,24 @@ pub fn options(text: &str, memory: bool) -> Result<Options, String> {
                     .map_err(|e| format!("history: {}", e.message))?;
                 o.history_time = std::time::Duration::from_micros(us.max(0) as u64);
             }
+            "schedules" => {
+                schedules = match v {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("schedules takes on or off".into()),
+                }
+            }
             other => {
                 if !o.upgrade.set(other, v)? {
                     return Err(format!(
-                        "no option {other:?} (there are: cache, sync, wal, history, upgrade, \
-                         upgrade-backup, upgrade-backup-keep)"
+                        "no option {other:?} (there are: cache, sync, wal, history, schedules, \
+                         upgrade, upgrade-backup, upgrade-backup-keep)"
                     ));
                 }
             }
         }
     }
-    Ok(o)
+    Ok((o, schedules))
 }
 
 /// The browser's pool of storage ([`host`]'s slots), opened once.
@@ -193,6 +209,8 @@ struct Inner {
     stop: Stop,
     background: Mutex<Vec<JoinHandle<()>>>,
     sessions: Mutex<Vec<Session>>,
+    /// What runs its schedules, if asked for.
+    schedules: Mutex<Option<nucleus_sql::schedules::Runner>>,
     next_id: AtomicU32,
     /// Open [`Database`] handles.
     handles: AtomicUsize,
@@ -233,10 +251,10 @@ impl Database {
     /// then are the first opening's).
     pub fn open(path: &str, options_text: &str) -> Result<Self, String> {
         let memory = path == MEMORY;
-        let opts = options(options_text, memory)?;
+        let (opts, schedules) = read_options(options_text, memory)?;
         if memory {
             let db = nucleus_kv::Database::open_in_memory(opts).map_err(|e| e.to_string())?;
-            return Ok(Self::start(path.to_string(), db, None));
+            return Ok(Self::start(path.to_string(), db, None, schedules));
         }
         if path.is_empty() {
             return Err("give a directory, or :memory:".into());
@@ -263,12 +281,17 @@ impl Database {
             None => nucleus_kv::Database::open(&key, opts),
         }
         .map_err(|e| format!("{path}: {e}"))?;
-        let d = Self::start(path.to_string(), db, Some(key.clone()));
+        let d = Self::start(path.to_string(), db, Some(key.clone()), schedules);
         open.insert(key, Arc::downgrade(&d.inner));
         Ok(d)
     }
 
-    fn start(name: String, db: nucleus_kv::Database, key: Option<PathBuf>) -> Self {
+    fn start(
+        name: String,
+        db: nucleus_kv::Database,
+        key: Option<PathBuf>,
+        schedules: bool,
+    ) -> Self {
         let db = Arc::new(db);
         let kv: Arc<dyn Kv> = db.clone();
         let config = Config {
@@ -294,6 +317,9 @@ impl Database {
         } else {
             Vec::new()
         };
+        let schedules = (THREADS && schedules).then(|| {
+            nucleus_sql::schedules::serve(Arc::clone(&kv), Arc::clone(&config.registry), true)
+        });
         Self {
             inner: Arc::new(Inner {
                 name,
@@ -301,6 +327,7 @@ impl Database {
                 config,
                 stop,
                 background: Mutex::new(background),
+                schedules: Mutex::new(schedules),
                 sessions: Mutex::new(Vec::new()),
                 next_id: AtomicU32::new(1),
                 handles: AtomicUsize::new(1),
@@ -401,6 +428,8 @@ impl Database {
         for s in sessions {
             let _ = s.thread.join();
         }
+        // (Stopped as it is dropped.)
+        drop(lock(&inner.schedules).take());
         inner.stop.stop();
         nucleus_sql::embedding::stop(&*kv);
         for t in std::mem::take(&mut *lock(&inner.background)) {

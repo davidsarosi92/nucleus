@@ -1143,6 +1143,25 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             def("event trigger comment", &g.name, None, sql);
         }
     }
+    let who = crate::access::current();
+    for s in crate::schedules::here(txn)? {
+        let name = ident(&s.name);
+        def("schedule", &s.name, None, s.definition());
+        // (Whose rights it runs with is not to change by a dump read back:
+        // said where it is not the reader's.)
+        if s.owner != who.user {
+            let sql = format!("ALTER SCHEDULE {name} OWNER TO {}", ident(&s.owner));
+            def("schedule owner", &s.name, None, sql);
+        }
+        if !s.enabled {
+            let sql = format!("ALTER SCHEDULE {name} DISABLE");
+            def("schedule state", &s.name, None, sql);
+        }
+        if let Some(c) = &s.comment {
+            let sql = format!("COMMENT ON SCHEDULE {name} IS {}", literal(c));
+            def("schedule comment", &s.name, None, sql);
+        }
+    }
     Ok(out)
 }
 

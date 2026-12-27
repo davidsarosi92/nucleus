@@ -23245,7 +23245,7 @@ has the feature), DOCS, changelog.
   FROM (…)`, `unnest(a, b)`, `OVERLAPS`, `SIMILAR TO`, `FETCH … WITH
   TIES`, `b'…'`, `x'…'`, `U&'…'`; a server-side file in `COPY`; `TIMETZ`;
   arrays of several dimensions.
-- **A10 — schedules** (the owner, 2026-12-26; after A8).  `CREATE SCHEDULE
+- **A10 — schedules** ✅ 2026-12-27 (the owner, 2026-12-26; after A8).  `CREATE SCHEDULE
   name CRON '0 3 * * *' [TIME ZONE 'Europe/Budapest'] AS statement` — a
   `CALL`, or any one statement —, or `EVERY '15 minutes'` where a cron
   line says it badly.  Cron's five fields and `@daily`'s kind, a mistake
@@ -23274,6 +23274,18 @@ has the feature), DOCS, changelog.
     instead, and not on again by itself when a branch of that name is
     made: `ENABLE` is a person's.  `RESET BRANCH` leaves them on.
   An embedded database runs them only while it is open, and only if asked.
+  *As built* (DOCS §8.58, `crates/sql/src/schedules.rs`): cron read from
+  its documented meaning (POSIX `crontab`, Vixie cron's names, steps and
+  `@daily`; its rule for the night the clock is changed — a line for
+  every hour goes by the time that passes, others by the clock on the
+  wall), the statement kept in the database and its runs in a table from
+  `pg_cron`'s documentation; no code of either.  A run begins with a
+  transaction that moves the schedule on, so the store decides among a
+  cluster's servers, without an elected one; a lease (60 s, told every
+  15 s) says when one is lost.  The statement is bound as the schedule is
+  made.  Its rights are looked at anew at each run.  A dump says `OWNER
+  TO` where the reader is another, so none comes back as an
+  administrator's.  Not taken: `@reboot`, seconds in a cron line.
 - **A11 — several databases in one server** (the owner, 2026-12-26).
   `CREATE DATABASE name [OWNER r]`, `ALTER`, `DROP DATABASE [WITH
   (FORCE)]`, `nc_catalog.databases`, `pg_database`, `psql`'s `\l` and

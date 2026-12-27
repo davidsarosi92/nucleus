@@ -838,23 +838,7 @@ impl Routine {
                 RoutineOption::Reset(None) => self.settings.clear(),
                 RoutineOption::Reset(Some(n)) => self.settings.retain(|(k, _)| k != n),
                 RoutineOption::Set(name, value) => {
-                    if name != crate::schemas::SEARCH_PATH && !name.contains('.') {
-                        return Err(Error::feature(format!(
-                            "SET {name} on a routine: search_path and settings of your own \
-                             (app.name) are"
-                        )));
-                    }
-                    let value = match value {
-                        Some(v) => v.clone(),
-                        None if name == crate::schemas::SEARCH_PATH => {
-                            crate::schemas::current_path()
-                        }
-                        None => crate::access::current()
-                            .settings
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_default(),
-                    };
+                    let value = own_setting(name, value.as_deref(), "routine")?;
                     self.settings.retain(|(k, _)| k != name);
                     self.settings.push((name.clone(), value));
                 }
@@ -862,6 +846,20 @@ impl Routine {
         }
         Ok(())
     }
+}
+
+/// The value of `SET name = value | FROM CURRENT` on a `what`.
+pub(crate) fn own_setting(name: &str, value: Option<&str>, what: &str) -> Result<String> {
+    if name != crate::schemas::SEARCH_PATH && !name.contains('.') {
+        return Err(Error::feature(format!(
+            "SET {name} on a {what}: search_path and settings of your own (app.name) are"
+        )));
+    }
+    Ok(match value {
+        Some(v) => v.to_string(),
+        None if name == crate::schemas::SEARCH_PATH => crate::schemas::current_path(),
+        None => (crate::access::current().settings.get(name).cloned()).unwrap_or_default(),
+    })
 }
 
 /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE`.

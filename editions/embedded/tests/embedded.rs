@@ -124,6 +124,49 @@ fn a_large_result_streams_through_the_pipe() {
     assert_eq!(rows.len(), 20000);
 }
 
+/// Schedules run while a database is open with `schedules=on`, and only
+/// then; closed, what runs is stopped and told of.
+#[test]
+fn schedules_run_only_where_asked() {
+    let dir = TempDir::new("schedules");
+    let runs = "SELECT count(*) FROM nc_catalog.schedule_runs";
+    let db = Database::open(dir.path(), "").unwrap();
+    let mut c = client(&db);
+    c.execute("CREATE TABLE t (x int)", &[]).unwrap();
+    c.execute(
+        "CREATE PROCEDURE add() LANGUAGE plpgsql AS
+           $$ BEGIN INSERT INTO t VALUES (1); COMMIT; LOOP PERFORM 1; END LOOP; END $$",
+        &[],
+    )
+    .unwrap();
+    c.execute("CREATE SCHEDULE q EVERY '1 second' AS CALL add()", &[])
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(one(&mut c, runs), Value::Int(0));
+    drop(c);
+    db.close().unwrap();
+
+    let db = Database::open(dir.path(), "schedules=on").unwrap();
+    let mut c = client(&db);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while one(&mut c, "SELECT count(*) FROM t") != Value::Int(1) {
+        assert!(std::time::Instant::now() < until, "no run in 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(c);
+    db.close().unwrap();
+
+    let db = Database::open(dir.path(), "schedules=off").unwrap();
+    let mut c = client(&db);
+    assert_eq!(
+        one(
+            &mut c,
+            "SELECT error_code FROM nc_catalog.schedule_runs WHERE run = 1"
+        ),
+        Value::Text("57P01".into())
+    );
+}
+
 #[test]
 fn options_are_checked() {
     assert!(Database::open(MEMORY, "cache=nonsense").is_err());

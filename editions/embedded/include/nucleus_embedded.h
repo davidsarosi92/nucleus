@@ -39,7 +39,8 @@ const char *nce_version(void);
  * Opens the database in directory `path` (made if missing), or a new one
  * in memory for ":memory:".  `options` (NULL for none):
  * "cache=64MB; sync=ordered|full; wal=minimal|full; history=1h;
- * upgrade=auto|hold; upgrade-backup=on|off|<dir>; upgrade-backup-keep=30d"
+ * upgrade=auto|hold; upgrade-backup=on|off|<dir>; upgrade-backup-keep=30d;
+ * schedules=on|off"
  * (a database a newer release opens is backed up, then upgraded; hold:
  * kept at its level).  A directory this process has open already is
  * shared; another process's is refused (its lock).

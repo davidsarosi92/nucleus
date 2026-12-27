@@ -199,6 +199,9 @@ fn lifetime(v: &str) -> Result<String> {
 /// The setting that limits every routine's reach.
 pub const ROUTINE_REACH: &str = "routine_reach";
 
+/// The setting that says how long schedules' runs are kept.
+pub const SCHEDULE_HISTORY: &str = "schedule_history";
+
 /// The settings, and their defaults.
 pub const KNOWN: &[Known] = &[
     Known {
@@ -302,6 +305,12 @@ pub const KNOWN: &[Known] = &[
         default: "remote",
         description: "how far stored functions and procedures may read, whatever their own REACH: database (this one), server (another database of the server too), remote (foreign tables, attached servers and files too)",
         check: reach,
+    },
+    Known {
+        name: SCHEDULE_HISTORY,
+        default: "30 days",
+        description: "how long nc_catalog.schedule_runs keeps a run (an interval; infinity: by number alone, a schedule's last 10000)",
+        check: lifetime,
     },
     Known {
         name: "login_lock_failures",

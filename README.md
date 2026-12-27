@@ -44,7 +44,8 @@ inside a program, a browser page or a phone app.
   citations, provable erasure (`FORGET SUBJECT`, backups included), and an
   MCP server (`nucleus mcp`, or remote at the server's `/mcp`).  See [`docs/memory.md`](docs/memory.md).
 - **Functions, procedures and triggers** in SQL and PL/pgSQL, as in
-  PostgreSQL.  See [`docs/procedures.md`](docs/procedures.md).
+  PostgreSQL, and **schedules** that run them at their times.  See
+  [`docs/procedures.md`](docs/procedures.md).
 - **Time and branches**: reading the whole database as of a past time,
   and copy-on-write branches made in constant time.
 - **Operations**: online schema changes, migrations, incremental and
