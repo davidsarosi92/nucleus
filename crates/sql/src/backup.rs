@@ -96,10 +96,12 @@ pub struct Backup {
     pub name: String,
     /// Older backups removed (`KEEP`).
     pub removed: u64,
+    /// The database.
+    pub database: String,
 }
 
 /// The columns `BACKUP` returns.
-pub const RESULT: [(&str, DataType); 9] = [
+pub const RESULT: [(&str, DataType); 10] = [
     ("commit", DataType::BigInt),
     ("entries", DataType::BigInt),
     ("sealed", DataType::BigInt),
@@ -109,6 +111,7 @@ pub const RESULT: [(&str, DataType); 9] = [
     ("kind", DataType::Text),
     ("backup", DataType::Text),
     ("removed", DataType::BigInt),
+    ("database", DataType::Text),
 ];
 
 impl Backup {
@@ -127,6 +130,7 @@ impl Backup {
         row.push(Value::Text(self.kind.into()));
         row.push(Value::Text(self.name.as_str().into()));
         row.push(Value::Int(self.removed as i64));
+        row.push(Value::Text(self.database.as_str().into()));
         row
     }
 }
@@ -624,7 +628,7 @@ fn wrapped_keys(kv: &Arc<dyn Kv>, key: Option<&BackupKey>) -> Result<String> {
     let Some(c) = crate::keys::custody_of(kv.instance()) else {
         return Ok(String::new());
     };
-    let Some(root) = c.root(false).map_err(custody_error)? else {
+    let Some(root) = c.backup_root().map_err(custody_error)? else {
         return Ok(String::new());
     };
     let mut out = String::new();
@@ -892,7 +896,8 @@ fn listing(t: &dyn Target) -> Result<Vec<(u64, String)>> {
         }
         match backup_number(&name) {
             Some(n) => out.push((n, name)),
-            None if name.starts_with('.') => {}
+            // (Hidden; the backups of the server's other databases.)
+            None if name.starts_with('.') || name == DATABASES => {}
             None => {
                 return Err(Error::invalid_parameter(format!(
                     "{} is not a repository of backups (it holds {name}): \
@@ -1206,6 +1211,7 @@ fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 pub fn backup(kv: &Arc<dyn Kv>, to: &str, full: bool, keep: Option<u64>) -> Result<Backup> {
     let started = std::time::Instant::now();
     let r = backup_once(kv, to, full).and_then(|mut b| {
+        b.database = crate::databases::here(&*kv.begin(TxnOptions::read_only())?)?;
         if let Some(keep) = keep {
             b.removed = prune(kv, to, keep)?.len() as u64;
         }
@@ -1217,6 +1223,64 @@ pub fn backup(kv: &Arc<dyn Kv>, to: &str, full: bool, keep: Option<u64>) -> Resu
         .map_or(0, |d| d.as_secs());
     crate::metrics::backup_done(r.as_ref().ok().map(|b| b.bytes), started.elapsed(), now);
     r
+}
+
+/// Where in the main database's repository those of the server's other
+/// databases are, one each.
+const DATABASES: &str = "databases";
+
+/// The repository of database `id` in the one at `to`, its server's.
+pub fn repository_of(to: &str, id: u64) -> String {
+    format!("{}/{DATABASES}/{id:016x}", to.trim_end_matches('/'))
+}
+
+/// [`backup`] of the whole server where `kv` is its main database
+/// (PLAN.md §M30 A11): each other one into a repository of its own inside
+/// `to`, then the main one, which lists them — so that all a restore to
+/// the main one's time asks for is there.  One that fails does not keep
+/// the others from theirs; the error, once all are done, names it.
+pub fn backup_all(
+    kv: &Arc<dyn Kv>,
+    to: &str,
+    full: bool,
+    keep: Option<u64>,
+) -> Result<Vec<Backup>> {
+    let mut done = Vec::new();
+    let mut failed: Option<Error> = None;
+    let mut note = |name: &str, r: Result<Backup>, done: &mut Vec<Backup>| match r {
+        Ok(b) => done.push(b),
+        Err(mut e) => {
+            if name != crate::privileges::DATABASE {
+                e.message = format!("database \"{name}\": {}", e.message);
+            }
+            match &mut failed {
+                Some(f) => f.message = format!("{}; {}", f.message, e.message),
+                None => failed = Some(e),
+            }
+        }
+    };
+    for (id, name, db) in crate::databases::beside(kv)? {
+        let r = match db {
+            Some(db) => backup(&db, &repository_of(to, id), full, keep),
+            None => Err(Error::io("it is not open: see the server's log")),
+        };
+        note(&name, r, &mut done);
+    }
+    note(
+        crate::privileges::DATABASE,
+        backup(kv, to, full, keep),
+        &mut done,
+    );
+    match failed {
+        None => Ok(done),
+        Some(mut e) => {
+            if !done.is_empty() {
+                let names: Vec<_> = done.iter().map(|b| b.database.as_str()).collect();
+                e.hint = Some(format!("Backed up: {}.", names.join(", ")));
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Retention (PLAN.md §M14.18 O3c): repository `to`'s backups older
@@ -1301,6 +1365,8 @@ pub fn restore_test(
         restored: Restored::default(),
         problems: Vec::new(),
     };
+    // (Its keys: another database's than the process's.)
+    let _lent = crate::databases::lend_keys(scratch, kv);
     match restore_to(scratch, reg, to, &Until::Name(last.name.clone())) {
         Err(e) => t
             .problems
@@ -1746,6 +1812,8 @@ pub struct Restored {
     /// The data keys the last backup carried wrapped: (purpose, the root's
     /// id, the wrapped key) — for the restored database's keyring.
     pub keys: Vec<(String, String, Vec<u8>)>,
+    /// When the last backup was made, in microseconds since the Unix epoch.
+    pub time: u64,
 }
 
 /// A manifest read.
@@ -2088,7 +2156,7 @@ fn reading_key(kv: &Arc<dyn Kv>, chain: &[(String, Manifest)]) -> Result<Option<
         return Err(needs());
     };
     let Some(root) = custody
-        .map(|c| c.root(false))
+        .map(|c| c.backup_root())
         .transpose()
         .map_err(custody_error)?
         .flatten()
@@ -2176,6 +2244,7 @@ pub fn restore_to(kv: &Arc<dyn Kv>, reg: &Registry, from: &str, until: &Until) -
         commit: m.commit,
         backups: chain.len() as u64,
         keys: m.wrapped.clone(),
+        time: m.time,
         ..Restored::default()
     };
     // The tables whose rows were left out, by id.

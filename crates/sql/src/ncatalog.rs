@@ -227,6 +227,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("connection_limit", I),
             ("created", DataType::TimestampTz),
             ("comment", T),
+            ("directory", T),
         ],
     ),
     (

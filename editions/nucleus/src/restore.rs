@@ -112,7 +112,7 @@ fn test_restore(
             let carried =
                 nucleus_sql::backup::carried_keys(&kv, backup, &nucleus_sql::backup::Until::Latest)
                     .map_err(|e| e.message)?;
-            take_keys(&ring, &carried)?;
+            take_keys(&ring, ring.root(false)?, &carried)?;
             nucleus_sql::subject_keys::set_subject_keys(Some(Arc::new(SubjectKeyFile::sealed(
                 std::path::PathBuf::from(path),
                 Arc::clone(&kv),
@@ -165,11 +165,15 @@ fn set_custody(
 }
 
 /// The data keys `carried` (a backup's, wrapped) taken into `ring` when
-/// its root wrapped them: their purposes.
-fn take_keys(ring: &Keyring, carried: &[(String, String, Vec<u8>)]) -> Result<Vec<String>, String> {
+/// `root` wrapped them: their purposes.
+fn take_keys(
+    ring: &Keyring,
+    root: Option<Arc<dyn nucleus_server::keyring::KeyProvider>>,
+    carried: &[(String, String, Vec<u8>)],
+) -> Result<Vec<String>, String> {
     let mut taken = Vec::new();
     for (purpose, root_id, blob) in carried {
-        match ring.root(false)? {
+        match &root {
             Some(root) if root.id() == *root_id => {
                 ring.import(purpose, &root.unwrap(purpose, blob)?)?;
                 taken.push(purpose.clone());
@@ -191,42 +195,121 @@ fn restore_into(
     key_options: &crate::keys::KeyOptions,
 ) -> Result<(), String> {
     let db = crate::keys::open_database(dir, &key_options.settings(dir), Options::default())?;
-    let kv: Arc<dyn Kv> = Arc::new(db);
-    let path = keys.map_or_else(|| SubjectKeyFile::beside(dir), Into::into);
-    if !path.exists() {
-        eprintln!(
-            "nucleus: no file of subject keys at {}: the rows of subjects are left out \
-             (--subject-keys names the file)",
-            path.display()
-        );
-    }
+    let kv: Arc<dyn Kv> = Arc::new(db.clone());
     let ring = set_custody(dir, &kv, key_options)?;
-    // The data keys the backup carried, wrapped by the root: into the
-    // restored database's keyring first — the subject keys' table sealed
-    // with one of them opens then (§M14.30 K1d).
-    let carried = nucleus_sql::backup::carried_keys(&kv, backup, until).map_err(|e| e.message)?;
-    let taken = take_keys(&ring, &carried)?;
-    nucleus_sql::subject_keys::set_subject_keys(Some(Arc::new(SubjectKeyFile::sealed(
-        path,
-        Arc::clone(&kv),
-        Arc::clone(&ring),
-    ))));
-    let r = nucleus_sql::backup::restore_to(&kv, &crate::sql::registry(), backup, until);
+    let path = keys.map_or_else(|| SubjectKeyFile::beside(dir), Into::into);
+    let r = restore_one("", backup, path, until, &kv, &ring, &ring);
+    let r = r.and_then(|r| restore_others(dir, backup, r.time, &db, &kv, &ring, key_options));
     // The keys' stores hold on to the database: let them go.
     nucleus_sql::subject_keys::set_subject_keys(None);
     nucleus_sql::keys::set_custody(None);
-    drop(kv);
-    let r = r.map_err(|e| e.message)?;
+    r
+}
+
+/// The databases beside the main one, restored just before (PLAN.md §M30
+/// A11): each from its own repository in the server's, `backup`, as it was
+/// when the main one's backup was made (`time`).  One with no backup by
+/// then is taken off the list, and said.
+fn restore_others(
+    dir: &str,
+    backup: &str,
+    time: u64,
+    main: &nucleus_kv::Database,
+    kv: &Arc<dyn Kv>,
+    ring: &Arc<Keyring>,
+    key_options: &crate::keys::KeyOptions,
+) -> Result<(), String> {
+    use nucleus_sql::backup::Until;
+    let listed = nucleus_sql::databases::beside(kv).map_err(|e| e.message)?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    main.raise_level(nucleus_storage::compat::SEVERAL_DATABASES)
+        .map_err(|e| e.to_string())?;
+    let settings = crate::databases::settings(dir, ring, key_options)?;
+    for (id, name, _) in listed {
+        let from = nucleus_sql::backup::repository_of(backup, id);
+        let until = Until::Time(time);
+        let there = nucleus_sql::backup::last_backup(kv, &from).is_ok_and(|l| l.is_some())
+            && nucleus_sql::backup::carried_keys(kv, &from, &until).is_ok();
+        if !there {
+            eprintln!(
+                "nucleus: database {name} is left out: {from} holds no backup of it from before \
+                 the server's"
+            );
+            nucleus_sql::databases::strike(kv, id).map_err(|e| e.message)?;
+            continue;
+        }
+        let keys_at = crate::databases::keys_at(dir, id);
+        let path = crate::databases::path_of(dir, id);
+        std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let db = crate::keys::open_database_with(
+            &path.to_string_lossy(),
+            &keys_at,
+            &settings,
+            Options::default(),
+        )?;
+        let db: Arc<dyn Kv> = Arc::new(db);
+        let its = Arc::new(Keyring::new(&keys_at, settings.clone(), Arc::clone(&db)));
+        nucleus_sql::keys::set_custody(Some(Arc::new(crate::keys::Under {
+            ring: Arc::clone(&its),
+            server: Arc::clone(ring),
+        })));
+        let subjects = nucleus_server::keyring::beside(&keys_at, "subject-keys");
+        restore_one(
+            &format!("database {name}: "),
+            &from,
+            subjects,
+            &until,
+            &db,
+            &its,
+            ring,
+        )?;
+    }
+    Ok(())
+}
+
+/// Database `kv`, new, from the backups at `backup`; its keyring is
+/// `ring`, and `server`'s root wrapped the keys the backup carries.  What
+/// is said of it begins with `what`.
+fn restore_one(
+    what: &str,
+    backup: &str,
+    subject_keys: std::path::PathBuf,
+    until: &nucleus_sql::backup::Until,
+    kv: &Arc<dyn Kv>,
+    ring: &Arc<Keyring>,
+    server: &Keyring,
+) -> Result<nucleus_sql::backup::Restored, String> {
+    if !subject_keys.exists() {
+        eprintln!(
+            "nucleus: {what}no file of subject keys at {}: the rows of subjects are left out \
+             (--subject-keys names the file)",
+            subject_keys.display()
+        );
+    }
+    // The data keys the backup carried, wrapped by the root: into the
+    // restored database's keyring first — the subject keys' table sealed
+    // with one of them opens then (§M14.30 K1d).
+    let carried = nucleus_sql::backup::carried_keys(kv, backup, until).map_err(|e| e.message)?;
+    let taken = take_keys(ring, server.root(false)?, &carried)?;
+    nucleus_sql::subject_keys::set_subject_keys(Some(Arc::new(SubjectKeyFile::sealed(
+        subject_keys,
+        Arc::clone(kv),
+        Arc::clone(ring),
+    ))));
+    let r = nucleus_sql::backup::restore_to(kv, &crate::sql::registry(), backup, until)
+        .map_err(|e| format!("{what}{}", e.message))?;
     if !taken.is_empty() {
         println!(
-            "keys: {} in {}, wrapped by the root ({}) — start the database with it",
+            "{what}keys: {} in {}, wrapped by the root ({}) — start the database with it",
             taken.join(", "),
             ring.path().display(),
-            ring.root(false)?.map_or(String::new(), |r| r.describe())
+            server.root(false)?.map_or(String::new(), |r| r.describe())
         );
     }
     println!(
-        "restored commit {} from {} backup{}: {} entries ({} opened), {} deleted, \
+        "{what}restored commit {} from {} backup{}: {} entries ({} opened), {} deleted, \
          {} indexes rebuilt; left out {} entries of forgotten subjects, blanked {} audit \
          details, set {} references",
         r.commit,
@@ -240,7 +323,7 @@ fn restore_into(
         r.blanked,
         r.nulled
     );
-    Ok(())
+    Ok(r)
 }
 
 /// `--at`'s value: a commit (a number), a backup (its directory's name,

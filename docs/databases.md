@@ -96,6 +96,39 @@ None of these runs in a transaction block.  `DROP DATABASE` removes the
 files and the keys at once: there is no way back but a backup.  A role
 that owns a database, or anything in one, is not dropped (`2BP01`).
 
+## Backups
+
+In the main database, `BACKUP TO` takes **every database of the server**, and
+so do the server's scheduled backups and restore tests:
+
+```sql
+BACKUP TO '/backups/nucleus';
+```
+
+It answers with a row for each.  The main one's backups are in the
+repository itself, another's in `databases/<number>` inside it, a chain
+of its own: `nc_catalog.databases.directory` tells which.  If one cannot be
+backed up, the others are, and the statement fails naming it.
+
+```
+nucleus restore /backups/nucleus /data/new
+nucleus restore /backups/nucleus /data/then --at '2026-12-27 14:00'
+```
+
+makes the whole server again, every database as it was when the main one's
+backup was made (the others are taken just before it; they are not one
+snapshot, as no transaction spans two).  One made later is not there; one
+whose backup is missing is left out, and said.
+
+One alone, without the rest: `nucleus restore
+/backups/nucleus/databases/7df5609b77b0ed1f /data/shop`.  It becomes the main
+database of a server of its own, with its tables and rights but no roles
+— those are the server's: claim it with `nucleus init`.
+
+`BACKUP TO` said inside another database takes that one alone; give it a
+repository of its own.  The backups of a database dropped stay until you
+remove them.
+
 ## Where they are
 
 Each is a directory in the server's, named by a number, so renaming moves

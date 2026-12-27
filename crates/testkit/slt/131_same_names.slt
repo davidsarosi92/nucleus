@@ -1,0 +1,141 @@
+# Tables of one name in two schemas, joined: told apart by the schema or by
+# an alias, never guessed (PLAN.md §M30 A11).
+
+statement ok
+CREATE SCHEMA a
+
+statement ok
+CREATE SCHEMA b
+
+statement ok
+CREATE TABLE a.t (id int, x text)
+
+statement ok
+CREATE TABLE b.t (id int, x text)
+
+statement ok
+CREATE TABLE t (id int, x text)
+
+statement ok
+INSERT INTO a.t VALUES (1, 'a1')
+
+statement ok
+INSERT INTO b.t VALUES (1, 'b1')
+
+statement ok
+INSERT INTO t VALUES (1, 'p1')
+
+query TT
+SELECT a.t.x, b.t.x FROM a.t JOIN b.t ON a.t.id = b.t.id
+----
+a1 b1
+
+query TT
+SELECT p.x, q.x FROM a.t p JOIN b.t q ON p.id = q.id
+----
+a1 b1
+
+query TT
+SELECT p.x, q.x FROM a.t p, a.t q WHERE p.id = q.id
+----
+a1 a1
+
+query ITTT
+SELECT * FROM a.t JOIN b.t USING (id) JOIN t USING (id)
+----
+1 a1 b1 p1
+
+query T
+SELECT a.t.x FROM a.t WHERE EXISTS (SELECT 1 FROM a.t WHERE a.t.id = 1)
+----
+a1
+
+statement error 42P09
+SELECT t.x FROM a.t JOIN b.t ON a.t.id = b.t.id
+
+statement error 42702
+SELECT x FROM a.t p JOIN b.t q ON p.id = q.id
+
+statement error 42712
+SELECT 1 FROM a.t JOIN a.t ON true
+
+statement error 42712
+SELECT 1 FROM t, public.t
+
+statement error 42712
+SELECT 1 FROM a.t p JOIN b.t p ON true
+
+statement error 42712
+SELECT 1 FROM a.t AS t, (SELECT 1) AS t
+
+statement error 42712
+SELECT 1 FROM generate_series(1, 2) g, generate_series(1, 2) g
+
+statement error 42712
+SELECT 1 FROM a.t AS t JOIN b.t ON true
+
+statement error 42701
+CREATE VIEW v AS SELECT * FROM a.t JOIN b.t ON a.t.id = b.t.id
+
+statement ok
+CREATE VIEW v AS SELECT p.id, p.x AS ax, q.x AS bx FROM a.t p JOIN b.t q ON p.id = q.id
+
+query ITT
+SELECT * FROM v
+----
+1 a1 b1
+
+# A view may tell them apart by the schema, and goes on so.
+
+statement ok
+CREATE VIEW w AS SELECT a.t.id, a.t.x AS ax, b.t.x AS bx FROM a.t JOIN b.t ON a.t.id = b.t.id
+
+query ITT
+SELECT * FROM w
+----
+1 a1 b1
+
+query T
+SELECT public.t.x FROM t
+----
+p1
+
+statement ok
+CREATE VIEW u AS SELECT public.t.x FROM t
+
+query T
+SELECT * FROM u
+----
+p1
+
+statement ok
+UPDATE a.t SET x = b.t.x FROM b.t WHERE a.t.id = b.t.id
+
+query ITT
+SELECT * FROM w
+----
+1 b1 b1
+
+query I
+SELECT a.t.id FROM a.t JOIN b.t ON a.t.id = b.t.id FOR UPDATE
+----
+1
+
+statement ok
+CREATE SCHEMA c
+
+statement ok
+ALTER TABLE a.t SET SCHEMA c
+
+query ITT
+SELECT * FROM w
+----
+1 b1 b1
+
+statement ok
+ALTER TABLE b.t RENAME TO other
+
+query ITT
+SELECT * FROM w
+----
+1 b1 b1

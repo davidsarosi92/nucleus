@@ -68,23 +68,32 @@ pub fn start(kv: Arc<dyn Kv>, s: Schedule, stop: Stop) -> std::thread::JoinHandl
                 continue;
             }
             let full = since_full.is_none_or(|n| n + 1 >= s.full_every);
-            match nucleus_sql::backup::backup(&kv, &s.to, full, s.keep) {
-                Ok(b) => {
-                    nucleus_platform::log!(
-                        "nucleus: backup {} to {} ({}, commit {}, {} entries, {} bytes{})",
-                        b.name,
-                        s.to,
-                        b.kind,
-                        b.commit,
-                        b.entries,
-                        b.bytes,
-                        if b.removed > 0 {
-                            format!("; {} older removed", b.removed)
+            match nucleus_sql::backup::backup_all(&kv, &s.to, full, s.keep) {
+                Ok(done) => {
+                    for b in &done {
+                        let database = if done.len() > 1 {
+                            format!(" of database {}", b.database)
                         } else {
                             String::new()
-                        }
-                    );
-                    since_full = Some(if b.kind == "full" {
+                        };
+                        nucleus_platform::log!(
+                            "nucleus: backup {}{database} to {} ({}, commit {}, {} entries, {} bytes{})",
+                            b.name,
+                            s.to,
+                            b.kind,
+                            b.commit,
+                            b.entries,
+                            b.bytes,
+                            if b.removed > 0 {
+                                format!("; {} older removed", b.removed)
+                            } else {
+                                String::new()
+                            }
+                        );
+                    }
+                    // (The main one's last: the chains go together.)
+                    let made_full = done.last().is_none_or(|b| b.kind == "full");
+                    since_full = Some(if made_full {
                         0
                     } else {
                         since_full.unwrap_or(0) + 1
@@ -92,7 +101,12 @@ pub fn start(kv: Arc<dyn Kv>, s: Schedule, stop: Stop) -> std::thread::JoinHandl
                     due = now.saturating_add(every);
                 }
                 Err(e) => {
-                    nucleus_platform::log!("nucleus: backup to {} failed: {}", s.to, e.message);
+                    nucleus_platform::log!(
+                        "nucleus: backup to {} failed: {}{}",
+                        s.to,
+                        e.message,
+                        e.hint.map_or(String::new(), |h| format!(" ({h})"))
+                    );
                     due = now.saturating_add(every.min(RETRY.as_micros() as u64));
                 }
             }
@@ -214,34 +228,45 @@ pub fn start_restore_tests(
                 }
                 continue;
             }
-            due = match test_once(&kv, &registry, &s.to, &s.scratch) {
-                Ok(None) => now.saturating_add(every.min(60_000_000)),
-                Ok(Some(t)) => {
-                    if t.problems.is_empty() {
-                        nucleus_platform::log!(
-                            "nucleus: restore test of {} in {}: it holds (commit {}, {} entries, \
-                             {} indexes rebuilt)",
-                            t.backup,
-                            s.to,
-                            t.restored.commit,
-                            t.restored.entries,
-                            t.restored.indexes
-                        );
-                    } else {
-                        nucleus_platform::log!(
-                            "nucleus: restore test of {} in {} FAILED: {}",
-                            t.backup,
-                            s.to,
-                            t.problems.join("; ")
-                        );
-                    }
-                    now.saturating_add(every)
-                }
+            // Each database's of the server, the main one's last.
+            let mut all = match nucleus_sql::databases::beside(&kv) {
+                Ok(others) => others
+                    .into_iter()
+                    .filter_map(|(id, name, db)| {
+                        let to = nucleus_sql::backup::repository_of(&s.to, id);
+                        Some((format!(" of database {name}"), db?, to))
+                    })
+                    .collect(),
                 Err(e) => {
-                    nucleus_platform::log!("nucleus: restore test of {}: {e}", s.to);
-                    now.saturating_add(every.min(RETRY.as_micros() as u64))
+                    nucleus_platform::log!("nucleus: restore tests of {}: {}", s.to, e.message);
+                    Vec::new()
                 }
             };
+            all.push((String::new(), Arc::clone(&kv), s.to.clone()));
+            let mut next = every;
+            for (of, db, to) in &all {
+                match test_once(db, &registry, to, &s.scratch) {
+                    Ok(None) => next = next.min(60_000_000),
+                    Ok(Some(t)) if t.problems.is_empty() => nucleus_platform::log!(
+                        "nucleus: restore test of {}{of} in {to}: it holds (commit {}, {} entries, \
+                         {} indexes rebuilt)",
+                        t.backup,
+                        t.restored.commit,
+                        t.restored.entries,
+                        t.restored.indexes
+                    ),
+                    Ok(Some(t)) => nucleus_platform::log!(
+                        "nucleus: restore test of {}{of} in {to} FAILED: {}",
+                        t.backup,
+                        t.problems.join("; ")
+                    ),
+                    Err(e) => {
+                        nucleus_platform::log!("nucleus: restore test of {to}: {e}");
+                        next = next.min(RETRY.as_micros() as u64);
+                    }
+                }
+            }
+            due = now.saturating_add(next);
             if stop.stopped() {
                 return;
             }

@@ -75,7 +75,11 @@ impl Sides {
             .scope
             .cols
             .iter()
-            .any(|c| c.table.as_deref() == Some(name))
+            // (One of the same name in another schema stands beside it.)
+            .any(|c| {
+                c.table.as_deref() == Some(name)
+                    && (alias.is_some() || c.origin.as_ref().is_none_or(|(o, _)| *o == t.name))
+            })
         {
             return Err(Error::duplicate_alias(format!(
                 "table name \"{name}\" specified more than once"

@@ -23208,6 +23208,27 @@ has the feature), DOCS, changelog.
     furthest it may read, checked where it runs, a setting of the
     database the limit for all.  If writes further out are ever allowed,
     `server` comes first: both stores are one process's.
+    *Names, where two tables are called the same* (the owner, 2026-12-27:
+    two databases joined, a table of one name in each).  As with schemas,
+    a part longer: `shop.public.t` and `store.public.t` are two tables; a
+    column is told by as much of the name as it takes
+    (`shop.public.t.x`), or by an alias, which then stands alone for its
+    table.  To hold, tested and documented each: `t.x` where both have a
+    `t` is refused, naming both and the alias as the way out, never
+    guessed; the same name or alias twice in one `FROM` is `42712` (found
+    missing 2026-12-27, for schemas too); `a.t` always is schema `a`,
+    never database `a`, one of that name being hinted at in the error; a
+    join's result with two columns `x` keeps both, and `CREATE TABLE …
+    AS`, a view and a subquery over it ask for names, as today; `USING`
+    and `NATURAL`; `search_path` is not carried across: another database's
+    schema is always written; a type, collation or enum of one name in
+    both is compared by its text, not by its number; a database renamed or
+    dropped under a view or a routine; names that need quotes; an attached
+    server and a database called the same; two snapshots, so a join of two
+    databases may see one's commit and not yet the other's — said in the
+    documentation, with `EXPLAIN` naming the database of each scan; on a
+    cluster `0A000` until its databases are there, not a table of the
+    wrong one.
   - *F5 — a guide*, `docs/procedures.md`: writing one, calling, listing
     and switching one off, binding it to each event, with examples that
     CI runs.  ✅ 2026-12-27: every block of it runs as it stands, those
@@ -23406,6 +23427,42 @@ has the feature), DOCS, changelog.
   another then, and all its sessions end either way; starting servers on
   other machines, which is the client's.  When it is done, what came of it
   is written to the workbench's issue.
+- **A13 — what goes from one database to another is encrypted** (the
+  owner, 2026-12-27: as strictly as can be, for it points outwards).
+  Before `server` reach.  Found so: a foreign server of `ncp-fdw` has
+  `tls` off unless told, and says nothing of it; `no-verify` encrypts
+  without knowing to whom; `pg-fdw` asks for `prefer`, which whoever
+  stands between can turn into plain text; a cluster's members speak
+  plain without `--peer-tls-ca`.  To be:
+  - *nucleus to nucleus* (`ncp-fdw`, `ATTACH`): TLS 1.3 alone, whose keys
+    the two ends agree on afresh for each connection and forget after it
+    (nobody who records it and later gets a key reads it); the other's
+    certificate checked, name and issuer, or held to one named by its
+    hash (`tls_pin`, for a certificate of one's own making); the login
+    bound to that very channel (SCRAM-SHA-256-PLUS, required, its absence
+    an error and not a fallback).  `tls 'on'` is the default.  `off` only
+    to a loopback address; `no-verify` is gone.  Refused where it is
+    written and again where it connects, so a server defined before is not
+    used in the clear: `nucleus upgrade check` names those;
+  - *a cluster's members and replicas*: the same, both ends showing a
+    certificate; none beyond loopback in plain text unless the owner says
+    `--insecure`, which the log and the metrics then keep saying.  The
+    Helm chart's clusters with it;
+  - *to PostgreSQL*: `verify-full` by default; a weaker `sslmode` must be
+    written, by an administrator, and `nc_catalog.foreign_servers` shows
+    how each is secured;
+  - *two databases of one server*: one process, nothing is sent; rows of
+    one kept past `work_mem` while another reads them are sealed on disk
+    wherever either database is;
+  - *what comes back is a stranger's*: sizes, types and times bounded; no
+    password of the caller's passed on, no secret in an error, the log,
+    `EXPLAIN` or a dump; every link made audited;
+  - *tried by attack*: one who listens finds no value on the wire; one who
+    stands between is refused with a certificate of another name, issuer
+    or date, a relayed login, TLS 1.2, SCRAM without its binding.
+  Post-quantum key agreement (X25519MLKEM768) is not in ring, the
+  library in use (§M14.25): its price, aws-lc-rs in place of it, is to be
+  measured, then decided with the owner.
 
 **B — drivers and distribution.**
 

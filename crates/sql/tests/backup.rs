@@ -169,7 +169,7 @@ fn a_restore_is_the_database_as_the_backup_saw_it() {
     // Writes after the backup are not in it.
     s.execute("INSERT INTO cities VALUES ('Győr', 130000)")
         .unwrap();
-    assert_eq!(f[6..], ["full", "000001-full", "0"], "{got:?}");
+    assert_eq!(f[6..], ["full", "000001-full", "0", "nucleus"], "{got:?}");
     // Refused: in a block, by a role not an administrator, a relative
     // path, a directory holding something else.
     assert_eq!(code(&mut s, "BEGIN; BACKUP TO '/backups/two'"), "25001");

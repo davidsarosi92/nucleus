@@ -2898,6 +2898,12 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     let _ = primary.0.wait();
     until("the replica elected", &|| ok(&mb, "/health/primary"));
     assert!(!ok(&mb, "/health/replica"));
+    // (Its lease lapses for a moment where the machine is busy.)
+    until("it takes writes", &|| {
+        nucleus(&["cluster", "status", "-h", &b], "")
+            .1
+            .ends_with("taking writes: b\n")
+    });
     let (ok, out) = nucleus(&["cluster", "status", "-h", &b], "");
     assert!(ok, "{out}");
     assert!(out.contains("unreachable"), "{out}");
@@ -3427,4 +3433,138 @@ fn access_lost_and_regained() {
     );
     assert!(ok && out.contains("ALTER ROLE"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `BACKUP TO` in the main database takes every database of the server,
+/// encrypted under the owner's root key; `nucleus restore` makes the whole
+/// server of it, as it was when the main one's was made, and one of them
+/// by itself.
+#[test]
+fn every_database_backed_up_and_restored() {
+    let root = temp_dir("databases-backup");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.join("db");
+    let (repo, key) = (root.join("repo"), root.join("root.key"));
+    std::fs::write(&key, format!("{}\n", "5c".repeat(32))).unwrap();
+    let (d, repo, key) = (
+        dir.to_str().unwrap(),
+        repo.to_str().unwrap(),
+        key.to_str().unwrap(),
+    );
+    let start = |d: &str| {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["server", d, "--listen", "127.0.0.1:0", "--root-key", key])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let line = listening_line(server.stderr.take().unwrap());
+        let addr = line
+            .split_whitespace()
+            .find(|w| w.starts_with("127.0.0.1:"))
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+            .to_string();
+        (server, addr)
+    };
+    let sql = |addr: &str, user: &str, password: &str, database: &str, text: &str| {
+        let (ok, out) = nucleus(
+            &[
+                "sql",
+                "-h",
+                addr,
+                "-U",
+                user,
+                "--password",
+                password,
+                "-d",
+                database,
+                "-c",
+                text,
+            ],
+            "",
+        );
+        assert!(ok, "{text}: {out}");
+        out
+    };
+    let (server, addr) = start(d);
+    let main = |text: &str| sql(&addr, "nucleus", "nucleus", "nucleus", text);
+    main("CREATE ROLE root SUPERUSER LOGIN PASSWORD 'pw'");
+    let main = |text: &str| sql(&addr, "root", "pw", "nucleus", text);
+    main("CREATE TABLE home (x int); INSERT INTO home VALUES (41)");
+    main("CREATE DATABASE shop");
+    let shop = |text: &str| sql(&addr, "root", "pw", "shop", text);
+    shop("CREATE TABLE t (x text); INSERT INTO t VALUES ('first'); CREATE SECRET k VALUE 'v'");
+    let out = main(&format!("BACKUP TO '{repo}'"));
+    assert!(out.contains("shop") && out.contains("nucleus"), "{out}");
+    shop("INSERT INTO t VALUES ('second')");
+    let out = main(&format!("BACKUP TO '{repo}'"));
+    assert_eq!(out.matches("incremental").count(), 2, "{out}");
+    let at = main("SELECT 'at ' || now()::text AS t");
+    let at = at.split("at ").nth(1).unwrap().lines().next().unwrap();
+    let at = at.trim().to_string();
+    shop("INSERT INTO t VALUES ('third')");
+    main("CREATE DATABASE late");
+    main(&format!("BACKUP TO '{repo}'"));
+    let directory = main("SELECT directory FROM nc_catalog.databases WHERE name = 'shop'");
+    let directory = directory
+        .split_whitespace()
+        .find(|w| w.starts_with("databases/"))
+        .unwrap()
+        .to_string();
+    let mut server = server;
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(files_holding(repo.as_ref(), b"second").is_empty());
+
+    // All of it, at the last backup.
+    let whole = root.join("whole");
+    let w = whole.to_str().unwrap();
+    let (ok, out) = nucleus(&["restore", repo, w, "--root-key", key], "");
+    assert!(ok && out.contains("database shop: restored"), "{out}");
+    let (mut server, addr) = start(w);
+    let out = sql(
+        &addr,
+        "root",
+        "pw",
+        "shop",
+        "SELECT count(*) AS rows, max(x) FROM t; SELECT name FROM nc_catalog.secrets",
+    );
+    assert!(out.contains("third") && out.contains(" k "), "{out}");
+    let out = sql(&addr, "root", "pw", "late", "SELECT current_database()");
+    assert!(out.contains("late"), "{out}");
+    let out = sql(&addr, "root", "pw", "nucleus", "SELECT x FROM home");
+    assert!(out.contains("41"), "{out}");
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    // As it was before: with the database of then alone.
+    let then = root.join("then");
+    let t = then.to_str().unwrap();
+    let (ok, out) = nucleus(&["restore", repo, t, "--at", &at, "--root-key", key], "");
+    assert!(ok, "{at}: {out}");
+    let (mut server, addr) = start(t);
+    let out = sql(&addr, "root", "pw", "shop", "SELECT x FROM t");
+    assert!(out.contains("second") && !out.contains("third"), "{out}");
+    let out = sql(
+        &addr,
+        "root",
+        "pw",
+        "nucleus",
+        "SELECT name FROM nc_catalog.databases",
+    );
+    assert!(out.contains("shop") && !out.contains("late"), "{out}");
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    // One by itself, a server's main database.
+    let one = root.join("one");
+    let o = one.to_str().unwrap();
+    let from = format!("{repo}/{directory}");
+    let (ok, out) = nucleus(&["restore", &from, o, "--root-key", key], "");
+    assert!(ok, "{out}");
+    let (ok, out) = nucleus(
+        &["sql", o, "--root-key", key, "-c", "SELECT max(x) FROM t"],
+        "",
+    );
+    assert!(ok && out.contains("third"), "{out}");
+    std::fs::remove_dir_all(&root).unwrap();
 }

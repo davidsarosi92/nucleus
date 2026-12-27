@@ -450,20 +450,35 @@ pub fn definition(txn: &dyn KvTxn, v: &View) -> Result<String> {
     if forms.is_empty() {
         return Ok(v.query.clone());
     }
-    let (read, _) = crate::parser::relations_read(&v.query)?;
+    let (read, qualified) = crate::parser::relations_read(&v.query)?;
+    // `schema.table.` before a column: by the table's name now, where it
+    // stands without an alias.
+    let told = !qualified.is_empty();
+    // (Where it begins and ends, the relation, and in `FROM` whether an
+    // alias follows.)
+    let mut spans: Vec<(usize, usize, String, Option<bool>)> = (qualified.into_iter())
+        .map(|q| (q.schema.start, q.end, q.name, None))
+        .collect();
+    spans.extend((read.into_iter()).map(|r| (r.start, r.end, r.name, Some(r.aliased))));
+    spans.sort_by_key(|s| s.0);
     let mut out = String::with_capacity(v.query.len());
     let mut at = 0;
-    for r in read {
-        let Some((form, alias)) = forms.get(&r.name) else {
+    for (start, end, name, aliased) in spans {
+        let Some((form, alias)) = forms.get(&name) else {
             continue;
         };
-        out.push_str(&v.query[at..r.start]);
-        out.push_str(form);
-        if *alias && !r.aliased {
-            out.push_str(" AS ");
-            out.push_str(&ident(plain(&r.name)));
+        // (A form in parentheses goes by an alias, any other by its name.)
+        let nested = form.starts_with('(');
+        out.push_str(&v.query[at..start]);
+        match aliased {
+            None if nested => out.push_str(&ident(plain(&name))),
+            _ => out.push_str(form),
         }
-        at = r.end;
+        if *alias && aliased == Some(false) && (nested || !told) {
+            out.push_str(" AS ");
+            out.push_str(&ident(plain(&name)));
+        }
+        at = end;
     }
     out.push_str(&v.query[at..]);
     Ok(out)
@@ -532,17 +547,22 @@ pub fn create(
     };
     let (mut bound, mut bases) = bind(&*txn, &v.query)?;
     // `schema.table.column` would name the schema of today: `table.column`
-    // says the same by the name `FROM` gives it.
+    // says the same by the name `FROM` gives it — unless two of its tables
+    // are called so.
     let (_, qualified) = crate::parser::relations_read(&v.text)?;
     let mut text = v.text.clone();
     if !qualified.is_empty() {
         for r in qualified.into_iter().rev() {
-            text.replace_range(r, "");
+            text.replace_range(r.schema, "");
         }
         let crate::ast::Statement::Query(q) = crate::parser::parse_one(&text)? else {
             return Err(Error::internal("a view's query"));
         };
-        (bound, bases) = bind(&*txn, &q)?;
+        match bind(&*txn, &q) {
+            Ok(b) => (bound, bases) = b,
+            Err(e) if matches!(e.code, "42P09" | "42702") => text.clone_from(&v.text),
+            Err(e) => return Err(e),
+        }
     }
     let mut columns: Vec<(String, DataType)> = Vec::new();
     for c in bound.scope.cols.into_iter().filter(|c| !c.hidden) {

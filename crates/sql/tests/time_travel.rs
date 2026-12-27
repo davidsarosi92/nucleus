@@ -593,3 +593,18 @@ fn a_logged_workload_reads_back_at_random_times_through_every_index() {
         );
     });
 }
+
+/// The same text run again reads the time of that run: its plan holds the
+/// snapshot, and is not kept.
+#[test]
+fn a_query_as_of_now_is_read_anew_each_time() {
+    let p = Arc::new(SimPlatform::new(7));
+    let mut s = Session::new(db(&p, Duration::from_secs(3600)));
+    s.execute("CREATE TABLE again (x int)").unwrap();
+    for n in 0..5 {
+        p.clock().sleep(Duration::from_secs(1));
+        let q = "SELECT count(*) FROM again AS OF TIMESTAMP now()";
+        assert_eq!(texts(&mut s, q), [n.to_string()]);
+        s.execute("INSERT INTO again VALUES (1)").unwrap();
+    }
+}

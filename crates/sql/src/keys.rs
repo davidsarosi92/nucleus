@@ -43,6 +43,14 @@ pub trait Custody: Send + Sync {
     /// custody allows and there is none.
     fn root(&self, create: bool) -> Result<Option<Arc<dyn KeyProvider>>, String>;
 
+    /// The root a backup's keys are wrapped by, which alone restores it
+    /// anywhere.  The default: [`root`](Self::root); a server's database
+    /// beside its main one, whose keyring is under a key of the main's,
+    /// says the server's.
+    fn backup_root(&self) -> Result<Option<Arc<dyn KeyProvider>>, String> {
+        self.root(false)
+    }
+
     /// Whether backups are encrypted without being asked (the owner's
     /// setting; by default when the root was given explicitly).
     fn encrypt_backups(&self) -> bool;

@@ -111,6 +111,39 @@ fn io(e: impl std::fmt::Display) -> Error {
     Error::io(e.to_string())
 }
 
+/// The directory of database `id` of the server in `dir`.
+pub fn path_of(dir: &str, id: u64) -> PathBuf {
+    PathBuf::from(dir)
+        .join(DIRECTORY)
+        .join(format!("{id:016x}"))
+}
+
+/// Where its keys are: the files' names' beginning.
+pub fn keys_at(dir: &str, id: u64) -> String {
+    format!("{}.db-{id:016x}", dir.trim_end_matches(['/', '\\']))
+}
+
+/// The key settings of the databases beside the main one in `dir`, whose
+/// keyring is `ring`.  Their keyrings' root is a key of that one,
+/// `databases`: so there is one root key to keep, however many they are,
+/// and `nucleus keys <dir> rotate-root` reaches them all by wrapping that
+/// one again.  Encrypted if the main one is.
+pub fn settings(
+    dir: &str,
+    ring: &Keyring,
+    keys: &KeyOptions,
+) -> std::result::Result<Settings, String> {
+    let key = ring
+        .dek("databases", true)?
+        .ok_or("no key for the databases' keyrings")?;
+    let mut s = keys.settings(dir);
+    s.root = crate::keys::held(key, &format!("the keyring of {dir}"));
+    if nucleus_kv::is_encrypted(dir).map_err(|e| e.to_string())? == Some(true) {
+        s.encrypt_data = Some(true);
+    }
+    Ok(s)
+}
+
 impl Files {
     /// Those of the server whose main database is `home`, in `dir`, opened
     /// as it was.
@@ -128,7 +161,7 @@ impl Files {
         let total = options.cache_bytes / nucleus_storage::PAGE_SIZE;
         std::thread::spawn(move || share_memory(main, &all, total));
         Self {
-            dir: dir.trim_end_matches(['/', '\\']).to_string(),
+            dir: dir.to_string(),
             home,
             keys,
             options,
@@ -143,33 +176,6 @@ impl Files {
         lock(&self.running)
     }
 
-    fn at(&self, id: u64) -> PathBuf {
-        PathBuf::from(&self.dir)
-            .join(DIRECTORY)
-            .join(format!("{id:016x}"))
-    }
-
-    /// Where its keys are: the names' beginning.
-    fn keys_at(&self, id: u64) -> String {
-        format!("{}.db-{id:016x}", self.dir)
-    }
-
-    /// The root of the databases' keyrings: a key of the main one's keyring,
-    /// `databases`.  So there is one root key to keep, however many they
-    /// are, and `nucleus keys <dir> rotate-root` reaches them all by
-    /// wrapping that one again.  Encrypted if the main one is.
-    fn settings(&self) -> Result<Settings> {
-        let key = (self.ring.dek("databases", true))
-            .map_err(io)?
-            .ok_or_else(|| io("no key for the databases' keyrings"))?;
-        let mut s = self.keys.settings(&self.dir);
-        s.root = crate::keys::held(key, &format!("the keyring of {}", self.dir));
-        if nucleus_kv::is_encrypted(&self.dir).map_err(io)? == Some(true) {
-            s.encrypt_data = Some(true);
-        }
-        Ok(s)
-    }
-
     /// A checkpoint of each, so that the next start replays nothing.
     pub fn checkpoint(&self) -> std::result::Result<(), nucleus_kv::Error> {
         let all: Vec<Database> = self.running().values().map(|r| r.db.clone()).collect();
@@ -182,7 +188,7 @@ impl Files {
 
 impl Host for Files {
     fn open(&self, id: u64, new: bool) -> Result<Opened> {
-        let at = self.at(id);
+        let at = path_of(&self.dir, id);
         if new {
             // A release that knows one database only must not open the
             // directory and miss the others.
@@ -196,14 +202,14 @@ impl Host for Files {
         let path = at
             .to_str()
             .ok_or_else(|| io(format!("{}: not UTF-8", at.display())))?;
-        let keys_at = self.keys_at(id);
-        let settings = self.settings()?;
+        let keys_at = keys_at(&self.dir, id);
+        let settings = settings(&self.dir, &self.ring, &self.keys).map_err(io)?;
         let db = crate::keys::open_database_with(path, &keys_at, &settings, self.options.clone())
             .map_err(io)?;
         // Until the memory is shared out again.
         db.limit_cache(LEAST).map_err(io)?;
         let kv: Arc<dyn Kv> = Arc::new(db.clone());
-        let keys = crate::keys::of_database(&keys_at, &kv, settings).map_err(io)?;
+        let keys = crate::keys::of_database(&keys_at, &kv, settings, &self.ring).map_err(io)?;
         self.running().insert(
             id,
             Running {
@@ -246,10 +252,10 @@ impl Host for Files {
         };
         // Its keys first: from then on what is left of an encrypted one, or
         // of its secrets, opens with nothing.
-        let keys = self.keys_at(id);
+        let keys = keys_at(&self.dir, id);
         for end in KEY_FILES {
             gone(std::fs::remove_file(format!("{keys}.{end}")))?;
         }
-        gone(std::fs::remove_dir_all(self.at(id)))
+        gone(std::fs::remove_dir_all(path_of(&self.dir, id)))
     }
 }

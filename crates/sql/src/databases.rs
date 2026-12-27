@@ -723,6 +723,57 @@ pub fn named(home: &Arc<dyn Kv>, name: &str) -> Result<Option<Arc<dyn Kv>>> {
         .and_then(|d| store(home, d.id)))
 }
 
+/// The databases beside `home`, a server's main one, that are there to
+/// enter: number, name, and the store unless it did not open.  None beside
+/// one that is not a server's main database, or a branch of it.
+#[allow(clippy::type_complexity)]
+pub fn beside(home: &Arc<dyn Kv>) -> Result<Vec<(u64, String, Option<Arc<dyn Kv>>)>> {
+    if home.instance() != home.database_instance() || place_of(home.instance()).is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(all(&*home.begin(TxnOptions::read_only())?)?
+        .into_iter()
+        .filter(|d| d.state == State::Ready)
+        .map(|d| (d.id, d.name, store(home, d.id)))
+        .collect())
+}
+
+/// Takes database `id` off `home`'s list: a restored one no backup of
+/// which is there.
+pub fn strike(home: &Arc<dyn Kv>, id: u64) -> Result<()> {
+    let mut txn = home.begin(TxnOptions::default())?;
+    for d in all(&*txn)?.into_iter().filter(|d| d.id == id) {
+        txn.delete(&key(&d.name))?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+/// The store of a restore test of `of`'s backups, `scratch`, opens what is
+/// sealed in them with `of`'s keys, until the value returned is dropped.
+pub(crate) fn lend_keys(scratch: &Arc<dyn Kv>, of: &Arc<dyn Kv>) -> Option<Lent> {
+    let place = place_of(of.instance())?;
+    let instance = scratch.database_instance();
+    homes()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(instance, place);
+    crate::subject_keys::changed();
+    Some(Lent(instance))
+}
+
+/// See [`lend_keys`].
+pub(crate) struct Lent(u64);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        homes()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// `53300` if the database of `kv` has the sessions its own limit allows.
 pub(crate) fn room(kv: &Arc<dyn Kv>) -> Result<()> {
     let Some(place) = place_of(kv.instance()) else {
@@ -827,6 +878,8 @@ pub(crate) fn rows(txn: &dyn KvTxn) -> Result<Vec<crate::types::Row>> {
         .into_iter()
         .map(|(name, d)| {
             let current = Value::Bool(name == current);
+            // (A backup of it is under the same name in the main one's.)
+            let directory = d.as_ref().map(|d| format!("databases/{:016x}", d.id));
             let (owner, limit, created, comment) = match d {
                 Some(d) => (
                     Some(d.owner),
@@ -843,6 +896,7 @@ pub(crate) fn rows(txn: &dyn KvTxn) -> Result<Vec<crate::types::Row>> {
                 limit.map_or(Value::Null, |n| Value::Int(i64::from(n))),
                 created,
                 text(comment),
+                text(directory),
             ]
         })
         .collect())

@@ -2146,7 +2146,7 @@ impl Session {
                 if !self.who.superuser {
                     return Err(crate::access::denied("BACKUP needs a superuser"));
                 }
-                let b = crate::backup::backup(&self.kv, to, *full, *keep)?;
+                let done = crate::backup::backup_all(&self.kv, to, *full, *keep)?;
                 Ok(Output::Rows {
                     columns: crate::backup::RESULT
                         .iter()
@@ -2156,7 +2156,7 @@ impl Session {
                             not_null: false,
                         })
                         .collect(),
-                    rows: vec![b.row()],
+                    rows: done.iter().map(crate::backup::Backup::row).collect(),
                 })
             }
             Statement::Database(c) => {

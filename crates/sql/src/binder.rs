@@ -74,14 +74,37 @@ impl Scope {
                     if table.is_none() && c.hidden {
                         continue; // USING columns: the visible copy wins
                     }
-                    return Err(Error::ambiguous_column(format!(
-                        "column reference \"{name}\" is ambiguous"
-                    )));
+                    return Err(self.ambiguous(table, name));
                 }
                 found = Some(i);
             }
         }
         Ok(found)
+    }
+
+    /// Why `table.name` (or `name`) says too little.
+    fn ambiguous(&self, table: Option<&str>, name: &str) -> Error {
+        let Some(t) = table else {
+            return Error::ambiguous_column(format!("column reference \"{name}\" is ambiguous"));
+        };
+        // Tables of one name in two schemas: the ways to tell them apart.
+        let mut ways: Vec<String> = Vec::new();
+        for c in self.cols.iter().filter(|c| c.name == name && c.of_table(t)) {
+            if let Some((o, _)) = &c.origin {
+                let (schema, table) = crate::schemas::split(o);
+                let way = format!("{schema}.{table}.{name}");
+                if !ways.contains(&way) {
+                    ways.push(way);
+                }
+            }
+        }
+        if ways.len() < 2 {
+            return Error::ambiguous_column(format!("column reference \"{name}\" is ambiguous"));
+        }
+        Error::ambiguous_alias(format!("table reference \"{t}\" is ambiguous")).with_hint(format!(
+            "Write {}, or give the tables aliases.",
+            ways.join(" or ")
+        ))
     }
 
     pub(crate) fn has_table(&self, t: &str) -> bool {
@@ -275,7 +298,7 @@ impl LockedKey {
                 .iter()
                 .map(|&k| {
                     let from = (table.name.clone(), table.columns[k].name.clone());
-                    find(&|c| c.table.as_deref() == Some(item) && c.origin.as_ref() == Some(&from))
+                    find(&|c| c.of_table(item) && c.origin.as_ref() == Some(&from))
                 })
                 .collect(),
             LockedKey::Columns(names) => names.iter().map(|n| find(&|c| c.name == *n)).collect(),
@@ -1787,7 +1810,69 @@ impl<'a> Binder<'a> {
 
     // ------------------------------------------------------------------ FROM
 
+    /// `42712` if a table's name or an alias is written twice in one
+    /// `FROM`.  Two tables of one name in two schemas may stand together:
+    /// the schema tells them apart.
+    fn each_name_once(&self, items: &[TableRef]) -> Result<()> {
+        // (name, the table unless it is an alias)
+        type Name<'a> = (&'a str, Option<(Option<&'a str>, &'a str)>);
+        fn names<'a>(t: &'a TableRef, out: &mut Vec<Name<'a>>) {
+            match t {
+                TableRef::Table {
+                    schema,
+                    name,
+                    alias,
+                    ..
+                } => out.push(match alias {
+                    Some(a) => (a, None),
+                    None => (name, Some((schema.as_deref(), name))),
+                }),
+                TableRef::Subquery { alias, .. } => out.push((alias, None)),
+                TableRef::Function { name, alias, .. } => {
+                    out.push((alias.as_ref().unwrap_or(name), None));
+                }
+                TableRef::Lateral(t) => names(t, out),
+                TableRef::Join { left, right, .. } => {
+                    names(left, out);
+                    names(right, out);
+                }
+                TableRef::GraphTable(_) | TableRef::GraphCall(_) => {}
+            }
+        }
+        // A view made before this was asked goes on working.
+        if self.within > 0 {
+            return Ok(());
+        }
+        let mut all = Vec::new();
+        items.iter().for_each(|t| names(t, &mut all));
+        for (i, (name, table)) in all.iter().enumerate() {
+            for (other, before) in &all[..i] {
+                if name != other {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (table, before)
+                    && a.0 != b.0
+                {
+                    let id = |(schema, name): (Option<&str>, &str)| {
+                        catalog::get_table(self.txn, &crate::schemas::with_schema(schema, name))
+                            .map(|t| t.map(|t| t.id))
+                    };
+                    let (a, b) = (id(*a)?, id(*b)?);
+                    if a.is_none() || a != b {
+                        continue;
+                    }
+                }
+                return Err(Error::duplicate_alias(format!(
+                    "table name \"{name}\" specified more than once"
+                ))
+                .with_hint("Give each its own alias: FROM t AS a JOIN t AS b."));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn from(&mut self, items: &[TableRef]) -> Result<Bound> {
+        self.each_name_once(items)?;
         let mut acc: Option<Bound> = None;
         for item in items {
             acc = Some(match acc {
@@ -1984,6 +2069,8 @@ impl<'a> Binder<'a> {
                 "AS OF applies to a table, not to a WITH query",
             ));
         }
+        // (`now()` is another time in the next run.)
+        crate::matview::not_kept();
         let (_, kv) = crate::datetime::current()
             .ok_or_else(|| Error::internal("AS OF outside a statement"))?;
         let at = crate::time_travel::snapshot(&kv, self.registry, as_of)?;
@@ -2029,6 +2116,30 @@ impl<'a> Binder<'a> {
     }
 
     fn table_ref(&mut self, t: &TableRef) -> Result<Bound> {
+        let mut b = self.table_ref_plain(t)?;
+        // In a view's query a table without an alias keeps its schema as
+        // written: `schema.t.column` means it wherever the table has gone.
+        if self.viewing.is_some()
+            && let TableRef::Table {
+                schema,
+                name,
+                alias: None,
+                ..
+            } = t
+            && (schema.is_some() || !self.ctes.iter().any(|c| c.name == *name))
+        {
+            let schema = schema.as_deref().unwrap_or(crate::schemas::PUBLIC);
+            let full = format!("{schema}{}{name}", crate::schemas::SEPARATOR);
+            for c in &mut b.scope.cols {
+                if c.table.as_ref() == Some(name) {
+                    c.table = Some(full.clone());
+                }
+            }
+        }
+        Ok(b)
+    }
+
+    fn table_ref_plain(&mut self, t: &TableRef) -> Result<Bound> {
         match t {
             TableRef::Lateral(inner) => self.table_ref(inner),
             TableRef::Function {
@@ -2319,11 +2430,10 @@ impl<'a> Binder<'a> {
                         LockedKey::Of(qual.clone())
                     };
                     let locks = self.locks.as_mut().expect("held by a clause");
-                    if locks
-                        .held
-                        .iter()
-                        .any(|h| matches!(&h.key, LockedKey::Of(n) if *n == qual))
-                    {
+                    if locks.held.iter().any(|h| {
+                        matches!(&h.key, LockedKey::Of(n) if *n == qual)
+                            && h.table.name == table.name
+                    }) {
                         return Err(Error::duplicate_alias(format!(
                             "table name \"{qual}\" specified more than once"
                         )));

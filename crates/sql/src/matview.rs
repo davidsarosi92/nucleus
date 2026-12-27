@@ -38,7 +38,8 @@ pub const CHANGED_HEAD: u32 = u32::MAX - 10;
 thread_local! {
     /// A refresh is writing a view's rows (other writes are refused).
     static REFRESHING: Cell<bool> = const { Cell::new(false) };
-    /// A real-time view was bound (since [`binding`] began).
+    /// A real-time view, or a table of the past, was bound (since
+    /// [`binding`] began).
     static READ_REALTIME: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -50,6 +51,12 @@ pub(crate) fn binding<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let out = f();
     let read = READ_REALTIME.with(|r| r.replace(before));
     (out, read)
+}
+
+/// Notes that the plan being bound holds what was read as it was bound: it
+/// is this run's alone ([`binding`]).
+pub(crate) fn not_kept() {
+    READ_REALTIME.with(|r| r.set(true));
 }
 
 /// Refuses writes to a materialized view but a refresh's.
@@ -531,7 +538,7 @@ pub(crate) fn realtime(txn: &dyn KvTxn, view: &Table) -> Result<Option<ast::Quer
         return Ok(None);
     };
     // Its rows depend on the log as read now: a plan not to keep.
-    READ_REALTIME.with(|r| r.set(true));
+    not_kept();
     let ch = changed(txn, view)?;
     if ch.is_empty() {
         return Ok(None);

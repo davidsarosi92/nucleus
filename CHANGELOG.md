@@ -216,6 +216,18 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - `REPLICATION` for roles: a replica or a cluster's node no longer needs an
   administrator's login.
 - **Fixed:** `pg_roles.rolcreatedb` said no for a role that may.
+- Fixed: a query with `AS OF TIMESTAMP now()` (or another time that moves)
+  sent again and again as the same text read the time of its first run.
+- Fixed: a view over two tables of one name in two schemas could not be
+  made, even with each column's schema written.
+- **Changed:** `BACKUP TO` in the main database backs up every database of
+  the server, each into a repository of its own inside the one named, a row
+  for each (its last column, `database`); `nucleus restore`, scheduled
+  backups and restore tests too.
+- **Changed:** a table's name or an alias written twice in one `FROM` is
+  refused (`42712`), as in PostgreSQL; it was taken, and what a name then
+  meant was unclear.  `t.x`, where two schemas' tables called `t` are
+  joined, is `42P09` and says how to tell them apart.
 - The page cache takes memory for its bookkeeping as it fills: an empty
   server with `--cache 8GB` used 334 MB, now 31 MB.
 

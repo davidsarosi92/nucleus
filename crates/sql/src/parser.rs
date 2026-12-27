@@ -377,6 +377,17 @@ pub struct ReadRelation {
     pub aliased: bool,
 }
 
+/// A `schema.table.` before a column (or `*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qualified {
+    /// Where `schema.` is in the text.
+    pub schema: std::ops::Range<usize>,
+    /// The end of the table's name.
+    pub end: usize,
+    /// The table, as the engine has it.
+    pub name: String,
+}
+
 /// Tokens while parsing: each relation's first, the one past its last,
 /// its name and whether it has an alias; and the first of each
 /// `schema.table.column`.
@@ -416,7 +427,7 @@ pub fn parse_body(sql: &str) -> Result<(Vec<Statement>, usize)> {
 /// What a query's text reads: the relations its `FROM`s name, and where
 /// a column (or `*`) is named with its table's schema, `schema.` — all in
 /// order.
-pub fn relations_read(sql: &str) -> Result<(Vec<ReadRelation>, Vec<std::ops::Range<usize>>)> {
+pub fn relations_read(sql: &str) -> Result<(Vec<ReadRelation>, Vec<Qualified>)> {
     let mut p = Parser::new(sql)?;
     p.read = Some(ReadSpans::default());
     p.query()?;
@@ -445,8 +456,18 @@ pub fn relations_read(sql: &str) -> Result<(Vec<ReadRelation>, Vec<std::ops::Ran
     let qualified: std::collections::BTreeSet<usize> = read.qualified.into_iter().collect();
     let qualified = qualified
         .into_iter()
-        .map(|at| p.toks[at].1..p.toks[at + 2].1)
-        .collect();
+        .map(|at| {
+            let mut name = Parser {
+                pos: at,
+                ..Parser::new(sql)?
+            };
+            Ok(Qualified {
+                schema: p.toks[at].1..p.toks[at + 2].1,
+                end: ends[at + 2],
+                name: name.own_name()?,
+            })
+        })
+        .collect::<Result<_>>()?;
     Ok((relations, qualified))
 }
 

@@ -264,19 +264,71 @@ pub fn install(
     Ok(ring)
 }
 
+/// The custody of a server's database beside its main one: a keyring of
+/// its own under a key of the server's, whose root is the server's — what
+/// a backup's keys are wrapped by — and whose ways with backups are too.
+pub struct Under {
+    /// Its own.
+    pub ring: Arc<Keyring>,
+    /// The server's.
+    pub server: Arc<Keyring>,
+}
+
+impl nucleus_sql::keys::Custody for Under {
+    fn dek(
+        &self,
+        purpose: &str,
+        create: bool,
+    ) -> Result<Option<nucleus_crypto::keys::Key>, String> {
+        self.ring.dek(purpose, create)
+    }
+
+    fn root(&self, create: bool) -> Result<Option<Arc<dyn keyring::KeyProvider>>, String> {
+        self.ring.root(create)
+    }
+
+    fn backup_root(&self) -> Result<Option<Arc<dyn keyring::KeyProvider>>, String> {
+        self.server.root(false)
+    }
+
+    fn encrypt_backups(&self) -> bool {
+        nucleus_sql::keys::Custody::encrypt_backups(&*self.server)
+    }
+
+    fn list(&self) -> Result<Vec<nucleus_sql::keys::KeyInfo>, String> {
+        self.ring.list()
+    }
+
+    fn rotate(&self, purpose: &str) -> Result<nucleus_crypto::keys::Key, String> {
+        nucleus_sql::keys::Custody::rotate(&*self.ring, purpose)
+    }
+
+    fn rotating(&self, purpose: &str) -> Result<bool, String> {
+        nucleus_sql::keys::Custody::rotating(&*self.ring, purpose)
+    }
+
+    fn retire(&self, purpose: &str) -> Result<(), String> {
+        nucleus_sql::keys::Custody::retire(&*self.ring, purpose)
+    }
+}
+
 /// The keys of a database of a server's beside its main one, kept as
-/// `keys_at`'s ([`install`] is the main one's).
+/// `keys_at`'s ([`install`] is the main one's); `server`: the main one's.
 pub fn of_database(
     keys_at: &str,
     kv: &Arc<dyn Kv>,
     settings: Settings,
+    server: &Arc<Keyring>,
 ) -> Result<nucleus_sql::databases::Keys, String> {
     let ring = Arc::new(Keyring::new(keys_at, settings, Arc::clone(kv)));
     let subjects = subject_keys(&ring, kv, keyring::beside(keys_at, "subject-keys"))?;
     let keys = nucleus_sql::databases::Keys {
         secrets: Some(Arc::new(SecretsKey(Arc::clone(&ring)))),
         subjects: Some(subjects),
-        custody: Some(ring),
+        custody: Some(Arc::new(Under {
+            ring,
+            server: Arc::clone(server),
+        })),
     };
     Ok(keys)
 }

@@ -195,6 +195,7 @@ codes! {
     duplicate_column => "42701",
     duplicate_object => "42710",
     ambiguous_column => "42702",
+    ambiguous_alias => "42P09",
     invalid_column_reference => "42P10",
     invalid_recursion => "42P19",
     duplicate_alias => "42712",

@@ -89,6 +89,13 @@ pub fn plain(name: &str) -> &str {
 /// `origin` if it is one's, is what `t.column` or `schema.t.column` names:
 /// `t` as the parser gives it, with the schema written (`public` too).
 pub fn column_of(t: &str, table: Option<&str>, origin: Option<&str>) -> bool {
+    // Where the item keeps its name as written, `schema.t` (a view's), as
+    // much of its end as says it.
+    if let Some(full) = table.filter(|q| q.contains(SEPARATOR)) {
+        return full
+            .strip_suffix(t)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(SEPARATOR));
+    }
     match t.split_once(SEPARATOR) {
         None => table == Some(t),
         // (An alias hides its table's name; a subquery's and a catalog
