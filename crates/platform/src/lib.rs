@@ -29,6 +29,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+pub mod beside;
 pub mod harness;
 pub mod memory;
 pub mod metrics;
@@ -305,6 +306,14 @@ pub trait FileSystem: Send + Sync {
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<bool> {
         let _ = (from, to);
         Ok(false)
+    }
+
+    /// Whether the directory `dir` has nothing beside it to keep files in:
+    /// it is a volume of its own, or what is beside it is not this
+    /// process's to write ([`beside`]).
+    fn kept_apart(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
     }
 
     /// The bytes this process may still write on the volume of `path`,

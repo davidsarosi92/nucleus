@@ -23699,11 +23699,20 @@ has the feature), DOCS, changelog.
   not look at cancellations; it does.  Left out of both: the embedded
   engine, sync, memories.
 - **B4 — a Helm chart**, and the Grafana dashboard published.
-  Found by it, to fix: in the container image `CREATE SECRET` (all that
-  makes a key) fails, `/data.root-key: Permission denied`: the keys are
-  kept beside the database's directory, and beside `/data` is outside the
-  volume.  Volumes in use have the database at their root, so its place
-  stays and the keys' must be found otherwise.
+  Found by it: in the container image `CREATE SECRET` (all that makes a
+  key) failed, `/data.root-key: Permission denied`: the keys are kept
+  beside the database's directory, and beside `/data` is outside the
+  volume.  ✅ 2026-12-27: volumes in use have the database at their root,
+  so its place stays; a directory that is another volume than its parent,
+  or beside which nothing may be written, has what goes with it in
+  `beside/` within (`nucleus_platform::beside`): keys, the backup before an
+  upgrade, a replaced primary's database (a mount is not renamed: moved
+  name by name, the mark last).  Keys already beside a directory win.
+  Tried with volumes that 0.3.0's and 0.4.9's images wrote.
+  The chart ✅ 2026-12-27, on a real Kubernetes 1.37 (kind): one server,
+  its pod lost, upgraded; three nodes with TLS made in the two steps, a pod
+  lost, upgraded node by node under writes, no row answered for lost.
+  The dashboard on grafana.com is the owner's to upload.
 
 ---
 

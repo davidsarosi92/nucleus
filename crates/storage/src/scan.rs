@@ -197,6 +197,8 @@ pub fn find_in(
     let mut out = BTreeSet::new();
     let mut files = Vec::new();
     walk(fs, dir, &mut files)?;
+    // (Its keys, a backup of it: beside others.)
+    files.retain(|f| !f.starts_with(dir.join(nucleus_platform::beside::INSIDE)));
     for path in files {
         if path.file_name().is_some_and(|f| f == "LOCK") {
             continue;

@@ -2430,6 +2430,23 @@ targeted policy, `nucleus-selinux` comes with it), and gpgv on the
 indexes.  A noarch package (`nucleus-selinux`) goes into every
 architecture's directory, since dnf reads only `$basearch`'s.
 
+**A volume of its own.**  What goes with a database is kept beside its
+directory: `<dir>.keyring`, `<dir>.root-key`, the backup before an upgrade
+`<dir>.before-level-<n>`, a replaced primary's `<dir>.forked-<epoch>`.
+Where the directory is a volume of its own, as a container's `/data`, or
+where the server may not write beside it, they are within it:
+`/data/beside/data.keyring` and so on.  Keys that are beside a directory
+already stay there and are used.  A copy of such a volume carries its root
+key with it: hold the key yourself (`--root-key`, `--root-kms`, §9) where a
+copy must not open.
+
+> **Changed in 0.5.0.** In a container `/data`'s keys are on the volume.
+> Before, `CREATE SECRET` failed there (`/data.root-key: Permission denied`);
+> run as root it worked, but the key was in the container's own file system:
+> before you remove such a container, copy `/data.keyring` and
+> `/data.root-key` out of it to `/data/beside/data.keyring` and
+> `/data/beside/data.root-key`.
+
 **Kubernetes** (§M30 B4; `packaging/helm/nucleus`, its README the how-to).
 A Helm chart: a StatefulSet of one server, or of a cluster's nodes
 (§6.7).  The database is `/data/db` on the volume, so that its keyring,
@@ -14375,7 +14392,8 @@ purpose as associated data — 61 bytes, opened only by its root and for
 its purpose.  The root's custody is the owner's (`nucleus server`,
 `nucleus sql <dir>`, `nucleus keys`): *database-managed* by default,
 `<dir>.root-key` made at first use (mode 0600: it guards a copied
-directory or a stolen backup, not a compromised host); *user-managed*
+directory or a stolen backup, not a compromised host; where nothing
+beside `<dir>` lasts, within it, below); *user-managed*
 with `--root-key FILE` (64 hex digits; or `NUCLEUS_ROOT_KEY_FILE`),
 `--root-key-env VAR`, or `--root-passphrase-env VAR` (PBKDF2-HMAC-SHA-256,
 600,000 rounds, its salt in the keyring); or a KMS's key that never
@@ -14863,7 +14881,8 @@ statement returns), `SCAN n` (the most it reads) — `54000` — `TIMEOUT
 1000 SCAN 100000 TIMEOUT '5s' RATE 60 PER MINUTE`.  *An insecure start*:
 `nucleus server` refuses to listen beyond loopback without
 authentication, or with the default password while the database is
-unclaimed, unless `--insecure`.
+unclaimed, unless `--insecure`; and with that too where
+`NUCLEUS_PASSWORD` is set and empty.
 
 **The audit log** (`audit.rs`; catalog `00 12 <seq>`, its head `00
 13`): every login — admitted, with the rule, or refused, with why (a

@@ -294,6 +294,43 @@ impl FileSystem for RealFs {
         clone_file(from, to)
     }
 
+    fn kept_apart(&self, dir: &Path) -> bool {
+        let up = match dir.parent() {
+            None => return true,
+            Some(p) if p.as_os_str().is_empty() => Path::new("."),
+            Some(p) => p,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let volume = |p| fs::metadata(p).map(|m| m.dev());
+            if let (Ok(a), Ok(b)) = (volume(dir), volume(up))
+                && a != b
+            {
+                return true;
+            }
+        }
+        // Tried, as only that says it whatever grants or refuses it.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = up.join(format!(".nucleus-probe-{}-{n}", std::process::id()));
+        let made = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe);
+        match made {
+            Ok(f) => {
+                drop(f);
+                let _ = fs::remove_file(&probe);
+                false
+            }
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ),
+        }
+    }
+
     fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
         free_space(path)
     }

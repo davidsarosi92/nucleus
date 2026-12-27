@@ -3505,6 +3505,54 @@ fn several_databases_in_a_server() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A directory with nothing beside it to write in, a container's volume:
+/// its keys, and its other databases', are within it, and found again.
+#[cfg(unix)]
+#[test]
+fn keys_within_where_nothing_goes_beside() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("within");
+    let dir = root.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(&root, PermissionsExt::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(root.join("x"), "").is_ok() {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let d = dir.to_str().unwrap();
+    let (ok, out) = nucleus(&["sql", d, "-c", "CREATE SECRET s VALUE 'v'"], "");
+    assert!(ok && out.contains("beside/data.root-key"), "{out}");
+    assert!(dir.join("beside/data.keyring").exists());
+    // As someone who may write beside it, the same keys: none are made.
+    mode(0o755);
+    let (ok, out) = nucleus(&["sql", d, "-c", "CREATE SECRET t VALUE 'v'"], "");
+    assert!(ok && !out.contains("made"), "{out}");
+    let (ok, out) = nucleus(&["keys", d, "rotate-root", "--to-managed-root"], "");
+    assert!(ok, "{out}");
+    let (ok, out) = nucleus(&["keys", d, "encrypt"], "");
+    assert!(ok, "{out}");
+    let (ok, out) = nucleus(
+        &["sql", d, "-c", "SELECT count(*) FROM nc_catalog.secrets"],
+        "",
+    );
+    assert!(ok && out.contains('2'), "{out}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A password meant for the server and empty is not the default one.
+#[test]
+fn an_empty_password_is_none() {
+    let dir = temp_dir("empty-password");
+    let d = dir.to_str().unwrap();
+    let args = ["server", d, "--listen", "0.0.0.0:0", "--insecure"];
+    let env = [("NUCLEUS_PASSWORD".to_string(), String::new())];
+    let (ok, out) = nucleus_with(&args, "", &env);
+    assert!(!ok && out.contains("NUCLEUS_PASSWORD is empty"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `nucleus admin`: another administrator, another password, on the
 /// directory of a stopped server alone; recorded.
 #[test]

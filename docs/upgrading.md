@@ -20,7 +20,9 @@ own level:
 1. **A backup first** (on by default): the database's directory copied
    to `<dir>.before-level-<n>` beside it — cloned, at once and taking no
    room, where the file system can (APFS, Btrfs, XFS), copied elsewhere,
-   and only if the volume has the room.  Short of room, the database
+   and only if the volume has the room.  (A directory that is a volume of
+   its own, a container's `/data`, has it within:
+   `/data/beside/data.before-level-<n>`.)  Short of room, the database
    opens at its old level and the log says why: the upgrade never runs
    without its backup unless you turn the backup off.
 2. **The level raised** — *finalized* —, and only then are the new

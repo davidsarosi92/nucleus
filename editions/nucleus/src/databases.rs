@@ -124,7 +124,7 @@ pub fn path_of(dir: &str, id: u64) -> PathBuf {
 
 /// Where its keys are: the files' names' beginning.
 pub fn keys_at(dir: &str, id: u64) -> String {
-    format!("{}.db-{id:016x}", dir.trim_end_matches(['/', '\\']))
+    format!("{}.db-{id:016x}", nucleus_server::keyring::names_of(dir))
 }
 
 /// The key settings of the databases beside the main one in `dir`, whose

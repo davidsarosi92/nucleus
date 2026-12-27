@@ -36,11 +36,7 @@ impl KeyFile {
 
     /// The default file for data directory `dir`: `<dir>.secrets-key`.
     pub fn beside(dir: &str) -> PathBuf {
-        let d = dir.trim_end_matches(['/', '\\']);
-        PathBuf::from(format!(
-            "{}.secrets-key",
-            if d.is_empty() { dir } else { d }
-        ))
+        crate::keyring::beside(dir, "secrets-key")
     }
 
     fn read(&self) -> Result<Option<[u8; KEY_LEN]>, String> {
@@ -64,6 +60,7 @@ impl KeyFile {
         let mut k = [0u8; KEY_LEN];
         self.kv.random_bytes(&mut k);
         let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+        crate::keyring::make_room(&self.path).map_err(|e| e.to_string())?;
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]

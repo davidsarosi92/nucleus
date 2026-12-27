@@ -92,11 +92,7 @@ impl SubjectKeyFile {
 
     /// The default file for data directory `dir`: `<dir>.subject-keys`.
     pub fn beside(dir: &str) -> PathBuf {
-        let d = dir.trim_end_matches(['/', '\\']);
-        PathBuf::from(format!(
-            "{}.subject-keys",
-            if d.is_empty() { dir } else { d }
-        ))
+        crate::keyring::beside(dir, "subject-keys")
     }
 
     fn load(&self) -> Result<KeyTable, String> {
@@ -161,6 +157,7 @@ impl SubjectKeyFile {
     fn save(&self, t: &KeyTable) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let new = self.path.with_extension("subject-keys.new");
+        crate::keyring::make_room(&self.path).map_err(fail)?;
         let _ = std::fs::remove_file(&new);
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);

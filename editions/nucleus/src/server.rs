@@ -1234,7 +1234,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         nucleus_platform::log!("nucleus: WARNING: {OPEN} (--insecure)");
         nucleus_server::replication::in_the_clear();
     }
-    if !exposed.is_empty() && !insecure {
+    // A password meant and not there (`-e NUCLEUS_PASSWORD=$UNSET`): the
+    // default one in its place is what nobody asked for, --insecure or not.
+    let meant = weak_password && std::env::var("NUCLEUS_PASSWORD").is_ok_and(|p| p.is_empty());
+    if !exposed.is_empty() && (!insecure || meant) {
         let unclaimed = || -> Result<bool, String> {
             let txn = kv
                 .begin(nucleus_kv::TxnOptions::read_only())
@@ -1248,7 +1251,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 f.name() == "console" && l.local_addr().is_ok_and(|a| !a.ip().is_loopback())
             });
         const CLAIM: &str = "claim the database (nucleus init), give --password, or say --insecure";
-        let why = if no_auth {
+        let why = if insecure {
+            unclaimed()?.then_some((
+                "with the default password: NUCLEUS_PASSWORD is empty",
+                "give it a value, or do not set it",
+            ))
+        } else if no_auth {
             Some(("without authentication (--no-auth)", CLAIM))
         } else if console_plain {
             Some((

@@ -87,6 +87,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
   that is not there is refused.
 - Fixed: `nucleus migrate diff` dropped a `serial` column's sequence a
   second time after its table, so that `down` failed.
+- Fixed: in a container, `/data` a volume, `CREATE SECRET` and whatever else
+  makes a key failed, or, run as root, kept the key outside the volume.
+  A directory that is a volume of its own, or beside which the server may
+  not write, has its keys and backups before upgrades in `beside/` within.
+- A server given an empty `NUCLEUS_PASSWORD` and `--insecure` beyond
+  loopback does not start on an unclaimed database; its password was the
+  default one.
 - A Helm chart (`packaging/helm/nucleus`, §M30 B4): a single server or a
   cluster of three nodes or more, with TLS, health checks, and the
   Prometheus Operator's scrape job and alerts.

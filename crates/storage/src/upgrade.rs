@@ -33,6 +33,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use nucleus_platform::beside::INSIDE;
 use nucleus_platform::{FileSystem, OpenMode, Platform};
 
 use crate::compat;
@@ -283,7 +284,7 @@ pub(crate) fn prepare(
         let to_dir = opts
             .backup_dir
             .clone()
-            .unwrap_or_else(|| beside(dir, &format!("before-level-{to}")));
+            .unwrap_or_else(|| beside(fs, dir, &format!("before-level-{to}")));
         if fs.exists(&to_dir)? {
             if fs.exists(&to_dir.join(DONE))? {
                 return held(
@@ -299,6 +300,7 @@ pub(crate) fn prepare(
             // One a crash cut short.
             remove_tree(fs, &to_dir)?;
         }
+        nucleus_platform::beside::make_room(fs, &to_dir)?;
         if let Err(why) = backup(fs, dir, &to_dir)? {
             return held(fs, dir, record, why);
         }
@@ -382,12 +384,13 @@ fn dirs(files: &[PathBuf]) -> Vec<PathBuf> {
     d
 }
 
-/// The files under `dir` (relative paths), all but the lock.
+/// The files under `dir` (relative paths), all but the lock, and what is
+/// not the database's own (its keys, a backup of it).
 fn files(fs: &dyn FileSystem, dir: &Path, rel: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for name in fs.list_dir(&dir.join(rel))? {
         let r = rel.join(&name);
-        if rel.as_os_str().is_empty() && (name == "LOCK" || name == RECORD) {
+        if rel.as_os_str().is_empty() && (name == "LOCK" || name == RECORD || name == INSIDE) {
             continue;
         }
         match fs.list_dir(&dir.join(&r)) {
@@ -463,8 +466,14 @@ fn write_file(fs: &dyn FileSystem, path: &Path, bytes: &[u8]) -> std::io::Result
     fs.sync_dir(path.parent().unwrap_or(Path::new("")))
 }
 
-/// `dir`'s sibling named `<dir's name>.<suffix>`.
-fn beside(dir: &Path, suffix: &str) -> PathBuf {
+/// `dir`'s sibling named `<dir's name>.<suffix>`, or that name within it
+/// where it can have none ([`nucleus_platform::beside`]).
+fn beside(fs: &dyn FileSystem, dir: &Path, suffix: &str) -> PathBuf {
+    if let Some(stem) = nucleus_platform::beside::inside(fs, dir) {
+        let mut p = stem.into_os_string();
+        p.push(format!(".{suffix}"));
+        return p.into();
+    }
     let name = dir
         .file_name()
         .map_or_else(|| "database".into(), |n| n.to_string_lossy().into_owned());
@@ -537,7 +546,7 @@ impl Status {
         let to = opts
             .backup_dir
             .clone()
-            .unwrap_or_else(|| beside(dir, &format!("before-level-{build}")));
+            .unwrap_or_else(|| beside(fs, dir, &format!("before-level-{build}")));
         let need = files(fs, dir, Path::new(""))
             .and_then(|f| {
                 f.iter()

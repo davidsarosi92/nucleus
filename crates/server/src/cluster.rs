@@ -114,8 +114,13 @@ pub fn mark_rejoin(dir: &Path, what: Rejoin) -> io::Result<()> {
 /// (`-2`, `-3`, … should that be taken), whatever it committed after the
 /// fork kept there — and makes `dir` anew, holding only its vote (a
 /// member votes once per epoch, whatever its database) and
-/// [`Rejoin::Follow`].  Where it was set aside.
+/// [`Rejoin::Follow`].  Where it was set aside.  (A volume of its own is
+/// not renamed: what is in it is moved to `beside/` within.)
 pub fn set_aside(dir: &Path, epoch: u64) -> io::Result<PathBuf> {
+    let fs = nucleus_platform::real::RealFs::new(Default::default());
+    if let Some(stem) = nucleus_platform::beside::inside(&fs, dir) {
+        return set_aside_within(dir, &stem, epoch);
+    }
     let d = dir.to_string_lossy();
     let d = d.trim_end_matches(['/', '\\']);
     let mut to = PathBuf::from(format!("{d}.forked-{epoch}"));
@@ -133,6 +138,41 @@ pub fn set_aside(dir: &Path, epoch: u64) -> io::Result<PathBuf> {
     let _ = std::fs::remove_file(to.join(REJOIN_FILE));
     mark_rejoin(dir, Rejoin::Follow)?;
     Ok(to)
+}
+
+/// [`set_aside`] within `dir`, one name after another: cut short, it goes
+/// on where it was, for the mark to do it goes last.
+fn set_aside_within(dir: &Path, stem: &Path, epoch: u64) -> io::Result<PathBuf> {
+    let named = |end: &str| PathBuf::from(format!("{}.forked-{end}", stem.display()));
+    let moving = named(&format!("{epoch}.moving"));
+    let mut to = named(&epoch.to_string());
+    let mut last = to.clone();
+    let mut n = 1;
+    while to.exists() {
+        n += 1;
+        last = std::mem::replace(&mut to, named(&format!("{epoch}-{n}")));
+    }
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let name = e?.file_name();
+        if name != nucleus_platform::beside::INSIDE && name != REJOIN_FILE && name != VOTE_FILE {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() || moving.exists() {
+        std::fs::create_dir_all(&moving)?;
+        for name in names {
+            std::fs::rename(dir.join(&name), moving.join(&name))?;
+        }
+        match std::fs::copy(dir.join(VOTE_FILE), moving.join(VOTE_FILE)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::rename(&moving, &to)?;
+        last = to;
+    }
+    mark_rejoin(dir, Rejoin::Follow)?;
+    Ok(last)
 }
 
 /// The members and the lease.
@@ -979,6 +1019,43 @@ mod tests {
         assert_eq!(rejoin_state(&d).unwrap(), Rejoin::No);
         std::fs::write(d.join(REJOIN_FILE), b"what").unwrap();
         assert!(rejoin_state(&d).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_volume_of_its_own_set_aside_within() {
+        let base = std::env::temp_dir().join(format!("nucleus-within-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d = base.join("a");
+        // (As one is known that has something within already.)
+        std::fs::create_dir_all(d.join("beside")).unwrap();
+        std::fs::write(d.join("beside/a.keyring"), b"keys").unwrap();
+        let old = |d: &Path| {
+            std::fs::create_dir_all(d.join("wal")).unwrap();
+            std::fs::write(d.join("wal/1"), b"log").unwrap();
+            std::fs::write(d.join("data"), b"old").unwrap();
+        };
+        old(&d);
+        std::fs::write(d.join(VOTE_FILE), b"vote").unwrap();
+        mark_rejoin(&d, Rejoin::SetAside(3)).unwrap();
+        // Cut short once: some of it moved, none of it lost.
+        let moving = d.join("beside/a.forked-3.moving");
+        std::fs::create_dir_all(&moving).unwrap();
+        std::fs::rename(d.join("data"), moving.join("data")).unwrap();
+        let to = set_aside(&d, 3).unwrap();
+        assert_eq!(to, d.join("beside/a.forked-3"));
+        assert_eq!(std::fs::read(to.join("data")).unwrap(), b"old");
+        assert_eq!(std::fs::read(to.join("wal/1")).unwrap(), b"log");
+        assert_eq!(std::fs::read(to.join(VOTE_FILE)).unwrap(), b"vote");
+        assert!(!to.join(REJOIN_FILE).exists() && !moving.exists());
+        assert!(!d.join("data").exists() && !d.join("wal").exists());
+        assert_eq!(std::fs::read(d.join(VOTE_FILE)).unwrap(), b"vote");
+        assert_eq!(std::fs::read(d.join("beside/a.keyring")).unwrap(), b"keys");
+        assert_eq!(rejoin_state(&d).unwrap(), Rejoin::Follow);
+        // Cut short before the mark: nothing is left to move.
+        assert_eq!(set_aside(&d, 3).unwrap(), to);
+        old(&d);
+        assert_eq!(set_aside(&d, 3).unwrap(), d.join("beside/a.forked-3-2"));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

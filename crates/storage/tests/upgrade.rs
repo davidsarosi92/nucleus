@@ -232,6 +232,50 @@ fn on_a_real_disk_the_backup_opens() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A directory with nothing beside it to write in (a container's volume):
+/// the backup within it, and no backup in the backup.
+#[cfg(unix)]
+#[test]
+fn the_backup_within_where_nothing_goes_beside() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = nucleus_platform::temp_dir().join(format!("nucleus-within-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(&root, PermissionsExt::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(root.join("x"), "").is_ok() {
+        // Root writes anywhere.
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let p: Arc<dyn Platform> = Arc::new(nucleus_platform::real::RealPlatform::new().unwrap());
+    let open = |d: &std::path::Path, level| Store::open(Arc::clone(&p), d, &opts(level, |_| {}));
+    let (s, _) = open(&dir, 1).unwrap();
+    put(&s, b"k");
+    s.close().unwrap();
+    std::fs::create_dir_all(dir.join("beside")).unwrap();
+    std::fs::write(dir.join("beside/db.keyring"), "keys").unwrap();
+    let (s, _) = open(&dir, 2).unwrap();
+    assert_eq!(s.versions().level, 2);
+    s.close().unwrap();
+    let kept = dir.join("beside/db.before-level-2");
+    assert!(!kept.join("beside").exists());
+    let (b, _) = open(&kept, 1).unwrap();
+    assert!(b.get(b"k").unwrap().is_some());
+    b.close().unwrap();
+    // The next one's, and the one before it gone.
+    let (s, _) = open(&dir, 3).unwrap();
+    s.close().unwrap();
+    assert!(!kept.exists() && dir.join("beside/db.before-level-3").exists());
+    assert_eq!(
+        std::fs::read(dir.join("beside/db.keyring")).unwrap(),
+        b"keys"
+    );
+    mode(0o755);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn a_held_open_keeps_the_last_backup_and_its_time() {
     let p = level_1(7);

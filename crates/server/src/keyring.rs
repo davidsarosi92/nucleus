@@ -177,10 +177,27 @@ impl Settings {
     }
 }
 
-/// `<dir>.<what>` beside data directory `dir`.
+/// `<dir>.<what>` beside data directory `dir`; within it where nothing
+/// beside it lasts ([`nucleus_platform::beside`]).
 pub fn beside(dir: &str, what: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{what}", names_of(dir)))
+}
+
+/// The beginning of the names of what is beside data directory `dir`.
+pub fn names_of(dir: &str) -> String {
+    let fs = nucleus_platform::real::RealFs::new(Default::default());
+    if let Some(stem) = nucleus_platform::beside::keys_inside(&fs, Path::new(dir)) {
+        return stem.to_string_lossy().into_owned();
+    }
     let d = dir.trim_end_matches(['/', '\\']);
-    PathBuf::from(format!("{}.{what}", if d.is_empty() { dir } else { d }))
+    if d.is_empty() { dir } else { d }.to_string()
+}
+
+/// Makes the directory a file beside a database goes into, where it is not
+/// there yet.
+pub(crate) fn make_room(path: &Path) -> std::io::Result<()> {
+    let fs = nucleus_platform::real::RealFs::new(Default::default());
+    nucleus_platform::beside::make_room(&fs, path)
 }
 
 /// A data key wrapped, as the keyring keeps it.
@@ -274,6 +291,7 @@ pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
     let mut new = path.as_os_str().to_owned();
     new.push(".new");
     let new = PathBuf::from(new);
+    make_room(path).map_err(fail)?;
     let _ = std::fs::remove_file(&new);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -624,6 +642,7 @@ impl Keyring {
         self.kv.random_bytes(&mut b);
         let key = Key::new(b);
         b.fill(0);
+        make_room(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
