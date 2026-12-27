@@ -43,6 +43,7 @@ pub fn table_scope_as(table: &Table, alias: Option<&str>) -> Scope {
                 ty: Some(c.ty),
                 hidden: false,
                 origin: Some((table.name.clone(), c.name.clone())),
+                denied: None,
                 not_null: !c.nullable,
             })
             .collect(),
@@ -2196,6 +2197,7 @@ impl Upsert {
             ty: Some(c.ty),
             hidden: false,
             origin: None,
+            denied: None,
             not_null: !c.nullable,
         }));
         let mut sets: Vec<(usize, Expr)> = Vec::new();

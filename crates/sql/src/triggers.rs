@@ -861,6 +861,7 @@ pub(crate) fn when(
                 ty: Some(c.ty),
                 hidden: false,
                 origin: None,
+                denied: None,
                 not_null: false,
             }));
     }

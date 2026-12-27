@@ -209,6 +209,7 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
                 ty: Some(c.ty),
                 hidden: false,
                 origin: None,
+                denied: None,
                 not_null: !c.nullable,
             })
             .collect(),

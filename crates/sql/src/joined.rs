@@ -970,6 +970,7 @@ fn bind_merge(
         ty: Some(DataType::Text),
         hidden: true,
         origin: None,
+        denied: None,
         not_null: true,
     });
     let all: Vec<usize> = (sides.width..n).chain(0..sides.width).collect();

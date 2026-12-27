@@ -150,6 +150,7 @@ pub(crate) fn apply(
             ty,
             hidden,
             origin: None,
+            denied: None,
             not_null: false,
         });
     };

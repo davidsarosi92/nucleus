@@ -594,7 +594,13 @@ pub struct Checker {
     roles: RefCell<Option<BTreeSet<String>>>,
     acls: RefCell<HashMap<(Kind, String), Acl>>,
     owners: RefCell<HashMap<(Kind, String), Option<String>>>,
+    /// In a statement that reads the past ([`crate::time_travel::past`]):
+    /// the checks of today, made beside those of then.
+    today: Option<std::cell::OnceCell<Today>>,
 }
+
+/// The checks of today, and the transaction they read.
+type Today = Box<(Checker, Box<dyn KvTxn>)>;
 
 impl Checker {
     /// Checks for the current identity ([`crate::access::current`]).
@@ -604,7 +610,51 @@ impl Checker {
             roles: RefCell::new(None),
             acls: RefCell::new(HashMap::new()),
             owners: RefCell::new(HashMap::new()),
+            today: crate::time_travel::in_the_past().then(Default::default),
         }
+    }
+
+    /// Whether what `ask` asks of an object holds today too, where the
+    /// statement reads the past: of what is still there, by the name it
+    /// has now.
+    fn today(
+        &self,
+        then: &dyn KvTxn,
+        kind: Kind,
+        name: &str,
+        ask: impl FnOnce(&Checker, &dyn KvTxn, &str) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(cell) = &self.today else {
+            return Ok(true);
+        };
+        if self.who.superuser && self.who.ceiling.as_role.is_none() {
+            return Ok(true);
+        }
+        if cell.get().is_none() {
+            let checker = Checker {
+                who: self.who.clone(),
+                roles: Default::default(),
+                acls: Default::default(),
+                owners: Default::default(),
+                today: None,
+            };
+            let _ = cell.set(Box::new((checker, crate::time_travel::present()?)));
+        }
+        let (checker, now) = &**cell.get().expect("just set");
+        let now = &**now;
+        let called = match kind {
+            Kind::Table => crate::time_travel::table_now(now, then, name)?.map(|t| t.name),
+            _ => None,
+        };
+        let called = match called {
+            Some(n) => n,
+            // Dropped since: as it was.
+            None if owner(now, kind, name)?.is_none() && owner(then, kind, name)?.is_some() => {
+                return Ok(true);
+            }
+            None => name.to_string(),
+        };
+        ask(checker, now, &called)
     }
 
     /// The roles whose privileges the current role has (itself, those it
@@ -676,7 +726,9 @@ impl Checker {
 
     /// Whether the current role owns the object (or is an administrator).
     pub fn owns(&self, txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<bool> {
-        if !self.within_ceiling(kind, name, 0) {
+        if !self.within_ceiling(kind, name, 0)
+            || !self.today(txn, kind, name, |c, now, name| c.owns(now, kind, name))?
+        {
             return Ok(false);
         }
         let owner = self.owner_of(txn, kind, name)?;
@@ -702,6 +754,20 @@ impl Checker {
         if matches!(kind, Kind::Table | Kind::Sequence | Kind::Type)
             && !self.may_look_in(txn, schemas::schema_of(name))?
         {
+            return Ok(false);
+        }
+        if !self.today(txn, kind, name, |c, now, name| {
+            // (A column gone since: any of the table's.)
+            let gone = match column {
+                Some(col) if kind == Kind::Table => crate::catalog::get_table(now, name)?
+                    .is_some_and(|t| !t.columns.iter().any(|c| c.name == col)),
+                _ => false,
+            };
+            match gone {
+                true => c.has_any_column(now, name, privilege),
+                false => c.has(now, kind, name, privilege, column),
+            }
+        })? {
             return Ok(false);
         }
         let owner = self.owner_of(txn, kind, name)?;
@@ -752,6 +818,11 @@ impl Checker {
             return Ok(true);
         }
         if !self.within_ceiling(Kind::Table, table, privilege) {
+            return Ok(false);
+        }
+        if !self.today(txn, Kind::Table, table, |c, now, name| {
+            c.has_any_column(now, name, privilege)
+        })? {
             return Ok(false);
         }
         let owner = self.owner_of(txn, Kind::Table, table)?;

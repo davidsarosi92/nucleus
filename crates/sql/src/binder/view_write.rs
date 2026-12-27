@@ -395,6 +395,7 @@ impl<'a> Binder<'a> {
                         ty: None,
                         hidden: true,
                         origin: None,
+                        denied: None,
                         not_null: false,
                     })
                     .collect(),
@@ -408,6 +409,7 @@ impl<'a> Binder<'a> {
                     ty: Some(*ty),
                     hidden: false,
                     origin: Some((view.name.clone(), name.clone())),
+                    denied: None,
                     not_null,
                 };
                 match value {

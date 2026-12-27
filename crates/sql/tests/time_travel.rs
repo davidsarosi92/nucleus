@@ -384,6 +384,104 @@ fn reading_the_past_needs_the_privilege_now() {
     );
 }
 
+/// A column's privilege holds for the table as it was too: granted one
+/// column, a role reads that one of the past, then and now both asked.
+#[test]
+fn a_columns_privilege_holds_in_the_past() {
+    let p = Arc::new(SimPlatform::new(7));
+    let mut s = Session::new(db(&p, Duration::from_secs(3600)));
+    s.execute(
+        "CREATE TABLE t (id int, open text, secret text); INSERT INTO t VALUES (1, 'o', 's'); \
+         CREATE USER app; GRANT SELECT (id, open) ON t TO app",
+    )
+    .unwrap();
+    p.clock().sleep(Duration::from_secs(5));
+    let then = now(&mut s);
+    p.clock().sleep(Duration::from_secs(5));
+    s.execute("REVOKE SELECT (open) ON t FROM app; SET ROLE app")
+        .unwrap();
+    let of = format!("t AS OF TIMESTAMP '{then}'");
+    assert_eq!(texts(&mut s, &format!("SELECT id FROM {of}")), ["1"]);
+    assert_eq!(texts(&mut s, &format!("SELECT count(*) FROM {of}")), ["1"]);
+    for q in [
+        format!("SELECT secret FROM {of}"),
+        format!("SELECT open FROM {of}"),
+        format!("SELECT * FROM {of}"),
+        format!("SELECT x.secret FROM {of} AS x"),
+        format!("SELECT a FROM {of} AS x (i, o, a)"),
+        format!("SELECT id FROM {of} WHERE secret = 's'"),
+        format!("SELECT a.id FROM {of} AS a JOIN {of} AS b USING (secret)"),
+        format!("SELECT id FROM {of} ORDER BY secret"),
+        format!("SELECT x FROM {of} AS x"),
+    ] {
+        assert_eq!(code(&mut s, &q), "42501", "{q}");
+    }
+    // A whole transaction in the past asks the same.
+    for q in ["SELECT open FROM t", "SELECT secret FROM t"] {
+        s.execute(&format!("BEGIN READ ONLY AS OF TIMESTAMP '{then}'"))
+            .unwrap();
+        assert_eq!(texts(&mut s, "SELECT id FROM t"), ["1"]);
+        assert_eq!(code(&mut s, q), "42501", "{q}");
+        s.execute("ROLLBACK").unwrap();
+    }
+}
+
+/// What was closed since stays closed in the past: under a table's new
+/// name, by a policy made since, to a plan kept from before.
+#[test]
+fn the_past_does_not_give_back_what_was_taken() {
+    let p = Arc::new(SimPlatform::new(8));
+    let mut s = Session::new(db(&p, Duration::from_secs(3600)));
+    s.execute(
+        "CREATE USER app; CREATE TABLE renamed (id int); INSERT INTO renamed VALUES (1); \
+         CREATE TABLE rows (id int, of text); INSERT INTO rows VALUES (1, 'app'), (2, 'other'); \
+         CREATE TABLE gone (id int); INSERT INTO gone VALUES (1); \
+         CREATE TABLE kept (id int); INSERT INTO kept VALUES (1); \
+         CREATE VIEW v AS SELECT id FROM kept; \
+         GRANT SELECT ON renamed, rows, gone, kept, v TO app",
+    )
+    .unwrap();
+    p.clock().sleep(Duration::from_secs(5));
+    let then = now(&mut s);
+    p.clock().sleep(Duration::from_secs(5));
+    s.execute("SET ROLE app").unwrap();
+    for _ in 0..3 {
+        // (Its plan is kept by its text.)
+        assert_eq!(texts(&mut s, "SELECT id FROM kept"), ["1"]);
+    }
+    s.execute(
+        "RESET ROLE; ALTER TABLE renamed RENAME TO other; REVOKE SELECT ON other FROM app; \
+         ALTER TABLE rows ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY mine ON rows USING (of = current_user); \
+         DROP TABLE gone; REVOKE SELECT ON kept, v FROM app; SET ROLE app",
+    )
+    .unwrap();
+    let check = |s: &mut Session, of: &dyn Fn(&str) -> String| {
+        for t in ["renamed", "kept", "v"] {
+            assert_eq!(
+                code(s, &format!("SELECT id FROM {}", of(t))),
+                "42501",
+                "{t}"
+            );
+            assert_eq!(
+                code(s, &format!("SELECT count(*) FROM {}", of(t))),
+                "42501",
+                "{t}"
+            );
+        }
+        assert_eq!(texts(s, &format!("SELECT id FROM {}", of("rows"))), ["1"]);
+        assert_eq!(texts(s, &format!("SELECT id FROM {}", of("gone"))), ["1"]);
+    };
+    check(&mut s, &|t| format!("{t} AS OF TIMESTAMP '{then}'"));
+    s.execute(&format!("SET read_as_of = '{then}'")).unwrap();
+    check(&mut s, &str::to_string);
+    s.execute("RESET read_as_of").unwrap();
+    // An administrator reads all of it.
+    s.execute("RESET ROLE").unwrap();
+    let q = format!("SELECT count(*) FROM rows AS OF TIMESTAMP '{then}'");
+    assert_eq!(texts(&mut s, &q), ["2"]);
+}
+
 /// A row of the logged workload: `k`, the text, the vector.
 type Row4 = (i64, String, [f64; 4]);
 

@@ -36,6 +36,9 @@ pub struct ScopeCol {
     pub hidden: bool,
     /// The table column it is (table, column), for privilege checks.
     pub origin: Option<(String, String)>,
+    /// Why it may not be read, where `origin` cannot say (a table of the
+    /// past): found when the table was, told when the column is read.
+    pub denied: Option<Box<Error>>,
     /// Known never to be `NULL`: a `NOT NULL` column read where no outer
     /// join pads it, a plain reference to one, a non-`NULL` literal,
     /// `count`, an ordinality (`DESCRIBE`; PLAN.md §M14.16 M6).  `false`
@@ -891,6 +894,9 @@ impl<'a> Binder<'a> {
 
     /// `SELECT` on a column of a table, if this binding checks.
     pub(crate) fn read_column(&self, col: &ScopeCol) -> Result<()> {
+        if let Some(why) = &col.denied {
+            return Err((**why).clone());
+        }
         self.last_origin.replace(col.origin.clone());
         if let (Some(v), Some((t, name))) = (&self.viewing, &col.origin)
             && v.recording
@@ -1020,6 +1026,7 @@ impl<'a> Binder<'a> {
                                 ty: *ty,
                                 hidden: false,
                                 origin: None,
+                                denied: None,
                                 not_null: false,
                             })
                             .collect(),
@@ -1362,6 +1369,7 @@ impl<'a> Binder<'a> {
                 ty,
                 hidden: false,
                 origin: None,
+                denied: None,
                 not_null: false,
             })
             .collect();
@@ -1372,6 +1380,7 @@ impl<'a> Binder<'a> {
                 ty: Some(DataType::BigInt),
                 hidden: false,
                 origin: None,
+                denied: None,
                 not_null: true,
             });
         }
@@ -1508,6 +1517,7 @@ impl<'a> Binder<'a> {
                     ty: Some(c.ty),
                     hidden: false,
                     origin: None,
+                    denied: None,
                     not_null: !c.nullable,
                 })
                 .collect(),
@@ -1798,6 +1808,7 @@ impl<'a> Binder<'a> {
                     ty: *t,
                     hidden: false,
                     origin: None,
+                    denied: None,
                     not_null: false,
                 })
                 .collect(),
@@ -2091,19 +2102,29 @@ impl<'a> Binder<'a> {
                 None,
             ));
         }
-        let mut then = Binder::new(&*past, self.registry);
-        if self.checker.is_some() {
-            then = then.checked();
-        }
-        let mut b = then.table_ref(&TableRef::Table {
-            schema: schema.clone(),
-            name: name.clone(),
-            alias: Some(qual),
-            columns: columns.clone(),
-            sample: sample.clone(),
-            as_of: None,
+        let (checker, mut b) = crate::time_travel::past(|| {
+            let mut then = Binder::new(&*past, self.registry);
+            if self.checker.is_some() {
+                then = then.checked();
+            }
+            let b = then.table_ref(&TableRef::Table {
+                schema: schema.clone(),
+                name: name.clone(),
+                alias: Some(qual),
+                columns: columns.clone(),
+                sample: sample.clone(),
+                as_of: None,
+            })?;
+            Ok::<_, Error>((then.checker.take(), b))
         })?;
         for c in &mut b.scope.cols {
+            if let (Some(checker), Some((t, col))) = (&checker, &c.origin) {
+                let kind = crate::privileges::Kind::Table;
+                match checker.require(&*past, kind, t, crate::privileges::SELECT, Some(col)) {
+                    Err(e) if e.code == "42501" => c.denied = Some(Box::new(e)),
+                    r => r?,
+                }
+            }
             c.origin = None;
         }
         Ok(Bound {
@@ -2218,6 +2239,7 @@ impl<'a> Binder<'a> {
                                 ty: Some(a.ty),
                                 hidden: false,
                                 origin: None,
+                                denied: None,
                                 not_null: false,
                             })
                             .collect(),
@@ -2323,6 +2345,7 @@ impl<'a> Binder<'a> {
                                         ty: Some(ty),
                                         hidden: false,
                                         origin: None,
+                                        denied: None,
                                         not_null: false,
                                     })
                                     .collect(),
@@ -2418,6 +2441,7 @@ impl<'a> Binder<'a> {
                             ty: Some(c.ty),
                             hidden: false,
                             origin: Some((table.name.clone(), c.name.clone())),
+                            denied: None,
                             not_null: !c.nullable,
                         })
                         .collect(),
@@ -2466,6 +2490,27 @@ impl<'a> Binder<'a> {
                     Some(a) => Some(self.policy_condition(&table, &a.using)?),
                     None => None,
                 };
+                // The past is read under today's policies as well: rows
+                // closed to a role since stay so.
+                if self.checker.is_some()
+                    && crate::time_travel::in_the_past()
+                    && !crate::access::current().superuser
+                {
+                    let now = crate::time_travel::present()?;
+                    if let Some(t) = crate::time_travel::table_now(&*now, self.txn, &table.name)?
+                        && let Some(a) =
+                            crate::policies::applied(&*now, &t, crate::policies::Command::Select)?
+                    {
+                        let today = self.policy_condition(&table, &a.using).map_err(|e| {
+                            Error::insufficient_privilege(format!(
+                                "the row-level security policies of table \"{}\" cannot be \
+                                 applied to it as it was: {}",
+                                t.name, e.message
+                            ))
+                        })?;
+                        policy = conjunction(policy.into_iter().chain([today]).collect());
+                    }
+                }
                 // (Held, those it may update: PostgreSQL's rule.)
                 if lock.is_some()
                     && self.checker.is_some()
@@ -2713,6 +2758,7 @@ impl<'a> Binder<'a> {
                             ty: *ty,
                             hidden: false,
                             origin: None,
+                            denied: None,
                             not_null: false,
                         });
                     }
@@ -2880,6 +2926,7 @@ impl<'a> Binder<'a> {
                         ty,
                         hidden: true,
                         origin: None,
+                        denied: None,
                         not_null: false,
                     };
                     keys.push((
@@ -2991,6 +3038,7 @@ impl<'a> Binder<'a> {
                             ty: c.ty,
                             hidden: false,
                             origin: None,
+                            denied: None,
                             not_null: grouping.is_none() && c.not_null,
                         });
                     }
@@ -3009,6 +3057,7 @@ impl<'a> Binder<'a> {
                             ty: Some(ty),
                             hidden: false,
                             origin: None,
+                            denied: None,
                             not_null: false,
                         });
                     }
@@ -3052,6 +3101,7 @@ impl<'a> Binder<'a> {
                         ty: t,
                         hidden: false,
                         origin: None,
+                        denied: None,
                         not_null,
                     });
                 }
@@ -3579,6 +3629,7 @@ impl<'a> Binder<'a> {
             ty: Some(ty),
             hidden: false,
             origin: None,
+            denied: None,
             not_null: false,
         };
         let cols = algorithm
@@ -5711,6 +5762,7 @@ impl<'a> Binder<'a> {
                 ty: Some(ty),
                 hidden: false,
                 origin: None,
+                denied: None,
                 not_null: false,
             }],
         };
@@ -6186,6 +6238,7 @@ fn hidden_key(name: String) -> ScopeCol {
         ty: None,
         hidden: true,
         origin: None,
+        denied: None,
         not_null: false,
     }
 }

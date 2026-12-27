@@ -6950,10 +6950,20 @@ plan }`, which the executor runs in a transaction of its own at `at`
 and materializes, as a CTE's rows (`EXPLAIN` shows `As Of commit n`) —
 the whole table: the statement's filters and its indexes do not reach
 into it yet, so an indexed lookup at a past time is a block's `AS OF`.
-Privileges are the present's: a table that still exists needs `SELECT`
-now; one dropped since is readable only to whom the past catalog's
-grants allowed.  A CTE's name with `AS OF` is `0A000`.  `WITH` is a
+A CTE's name with `AS OF` is `0A000`.  `WITH` is a
 reserved word (as in PostgreSQL), so it ends a table's alias.
+
+**What a role may read of the past** — by all three, a block, a session
+and a table.  What it might read then *and* may read today: privileges on
+tables, columns, schemas and views are asked of both, of the table under
+whatever name it has now; of a column dropped since, a privilege on any of
+the table's.  The policies of row-level security then and today's hold
+both; where today's cannot be applied to the table as it was (they name a
+column it had not), the read is `42501`.  One dropped since goes by the
+past catalog's grants alone.  Administrators are held to none of it, as
+ever.  No plan kept from the present is used (`time_travel::past`).
+
+> **Changed in 0.5.0.** A privilege taken away, or a row-level security policy made since, holds for the past too. Before, a column's privilege was not asked by `FROM t AS OF …`, and a block or a session at a past time went by the grants and policies of then alone.
 
 ### 8.8 Statistics and costs (`stats`)
 

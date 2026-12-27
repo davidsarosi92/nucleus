@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use nucleus_kv::{Kv, Timestamp, TxnOptions};
+use nucleus_kv::{Kv, KvTxn, Timestamp, TxnOptions};
 
 use crate::ast::{self, AsOf};
 use crate::error::{Error, Result};
@@ -78,6 +78,54 @@ pub fn snapshot(kv: &Arc<dyn Kv>, registry: &Registry, as_of: &AsOf) -> Result<T
             "AS OF names no time or commit (NULL, or not positive)",
         )),
     }
+}
+
+thread_local! {
+    static PAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, which reads a past snapshot: what the current role may read
+/// there is what it may read of it today too ([`in_the_past`]) — a
+/// privilege taken away is not had again by reading yesterday's rows.  No
+/// plan kept from the present is used, whose checks were made then.
+pub(crate) fn past<T>(f: impl FnOnce() -> T) -> T {
+    let before = PAST.with(|p| p.replace(true));
+    let (out, _) = crate::catalog_cache::with(Default::default(), f);
+    PAST.with(|p| p.set(before));
+    out
+}
+
+/// Whether the statement reads a past snapshot ([`past`]).
+pub(crate) fn in_the_past() -> bool {
+    PAST.with(std::cell::Cell::get)
+}
+
+/// A transaction at the present, beside one of the past.
+pub(crate) fn present() -> Result<Box<dyn KvTxn>> {
+    let kv = crate::datetime::current_kv()
+        .ok_or_else(|| Error::internal("a past snapshot outside a statement"))?;
+    Ok(kv.begin(TxnOptions::read_only())?)
+}
+
+/// What table `name` of the snapshot `then` is now: the same one, whatever
+/// it is called since, else another that has its name; `None`: dropped.
+pub(crate) fn table_now(
+    now: &dyn KvTxn,
+    then: &dyn KvTxn,
+    name: &str,
+) -> Result<Option<crate::catalog::Table>> {
+    use crate::catalog::get_table;
+    let named = get_table(now, name)?;
+    let Some(was) = get_table(then, name)? else {
+        return Ok(named);
+    };
+    if named.as_ref().is_some_and(|t| t.id == was.id) {
+        return Ok(named);
+    }
+    let same = crate::catalog::tables(now)?
+        .into_iter()
+        .find(|t| t.id == was.id);
+    Ok(same.or(named))
 }
 
 /// `snapshot_commit()`: the commit the statement reads — its

@@ -32,6 +32,7 @@ pub(crate) fn scope(t: &ForeignTable) -> Scope {
                 ty: Some(c.ty),
                 hidden: false,
                 origin: Some((t.name.clone(), c.name.clone())),
+                denied: None,
                 not_null: !c.nullable,
             })
             .collect(),

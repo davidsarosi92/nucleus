@@ -23208,6 +23208,13 @@ has the feature), DOCS, changelog.
     furthest it may read, checked where it runs, a setting of the
     database the limit for all.  If writes further out are ever allowed,
     `server` comes first: both stores are one process's.
+    Found while reading how a table of another snapshot is planned, which
+    `server` reach is built like (2026-12-27): `FROM t AS OF …` asked no
+    column's privilege, and a block at a past time went by the grants and
+    policies of then alone.  Closed: then's and today's both hold
+    (`time_travel::past`, `Checker::today`), a table followed by its
+    number through a rename.  Missing, met on the way: `ALTER TABLE …
+    OWNER TO`.
     *Names, where two tables are called the same* (the owner, 2026-12-27:
     two databases joined, a table of one name in each).  As with schemas,
     a part longer: `shop.public.t` and `store.public.t` are two tables; a

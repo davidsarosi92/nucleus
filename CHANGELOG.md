@@ -34,6 +34,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
   demoted, or left without `LOGIN` or a password (`55000`): the database
   was then unclaimed again, and the server's configured credentials — by
   default `nucleus` / `nucleus` — were an administrator's.
+- Security: what a role may no longer read, it does not read in the past
+  either.  A role with `SELECT` on some of a table's columns read the
+  others by `FROM t AS OF …`; a privilege taken away, or a row-level
+  security policy made since, did not hold in `BEGIN … AS OF` nor under
+  `read_as_of`.  Now both hold, then's and today's (DOCS §8.7).  It
+  concerns servers that keep history (`--history`) in every release with
+  `AS OF`.
 - Deferrable foreign keys (§M30 A4): `DEFERRABLE`, `INITIALLY DEFERRED`,
   `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`, `ALTER TABLE
   … ALTER CONSTRAINT`: checked as the transaction commits, so tables that

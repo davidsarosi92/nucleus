@@ -322,6 +322,8 @@ struct Block {
     /// `now()` of the transaction: when it started.
     now: i64,
     mode: TxnMode,
+    /// Its transaction reads a past snapshot.
+    past: bool,
     failed: bool,
     /// An index dropped in it: its entries removed once it commits
     /// (`crate::online_index::after_statement`).
@@ -1752,6 +1754,7 @@ impl Session {
                         txn: None,
                         now: 0,
                         mode,
+                        past: false,
                         failed: false,
                         dropped: false,
                         savepoints: Vec::new(),
@@ -3104,7 +3107,10 @@ impl Session {
                 let mut opts = options(&block.mode, default, false);
                 opts.read_only |= self.who.ceiling.read_only;
                 match past {
-                    Some(Ok(at)) => opts.at = Some(at),
+                    Some(Ok(at)) => {
+                        opts.at = Some(at);
+                        block.past = true;
+                    }
                     Some(Err(e)) => {
                         block.failed = true;
                         return Err(e);
@@ -3121,6 +3127,7 @@ impl Session {
                     block.now = crate::datetime::from_system(self.kv.wall_clock());
                 }
             }
+            let past = block.past;
             let txn = block.txn.as_mut().expect("just started");
             let r = if self.format_checked {
                 Ok(())
@@ -3136,7 +3143,12 @@ impl Session {
                 crate::datetime::with_now(now, &self.kv, || {
                     crate::catalog_cache::with_text(stmt, text, || {
                         crate::claims::lend(claims, || {
-                            execute(txn.as_mut(), &self.registry, stmt, params, sink)
+                            let mut run =
+                                || execute(txn.as_mut(), &self.registry, stmt, params, sink);
+                            match past {
+                                true => crate::time_travel::past(run),
+                                false => run(),
+                            }
                         })
                     })
                 })
@@ -3280,8 +3292,14 @@ impl Session {
                             crate::claims::lend(&mut claims, || {
                                 crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
                                     crate::routines::reading(may && opts.read_only, || {
-                                        let mut run =
-                                            || execute(txn, &self.registry, stmt, params, sink);
+                                        let mut run = || {
+                                            let mut run =
+                                                || execute(txn, &self.registry, stmt, params, sink);
+                                            match opts.at {
+                                                Some(_) => crate::time_travel::past(run),
+                                                None => run(),
+                                            }
+                                        };
                                         if !hosted {
                                             return run();
                                         }

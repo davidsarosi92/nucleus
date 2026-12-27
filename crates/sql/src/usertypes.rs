@@ -351,6 +351,7 @@ pub(crate) fn condition(txn: &dyn KvTxn, reg: &Registry, ty: DataType, text: &st
             ty: Some(ty),
             hidden: false,
             origin: None,
+            denied: None,
             not_null: false,
         }],
     };
