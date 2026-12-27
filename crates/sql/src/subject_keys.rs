@@ -407,6 +407,15 @@ pub fn epoch() -> u64 {
     EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The store of subject keys of the database of `instance`
+/// ([`nucleus_kv::Kv::instance`]): its own, or the process's.
+pub fn of(instance: u64) -> Option<Arc<dyn SubjectKeys>> {
+    match crate::databases::keys_of(instance) {
+        Some(k) => k.subjects.clone(),
+        None => subject_keys(),
+    }
+}
+
 /// The process's store of subject keys.
 pub fn subject_keys() -> Option<Arc<dyn SubjectKeys>> {
     KEYS.read().unwrap_or_else(|e| e.into_inner()).clone()

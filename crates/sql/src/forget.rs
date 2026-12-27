@@ -448,8 +448,12 @@ fn forget_rows(
 /// keys, if one is set (the pepper made if there is none yet: a backup
 /// running meanwhile must not make the key anew), marked with the
 /// erasure's commit.
-fn destroy_keys(texts: &[String], committed: nucleus_kv::Timestamp) -> Result<()> {
-    let Some(store) = crate::subject_keys::subject_keys() else {
+fn destroy_keys(
+    kv: &std::sync::Arc<dyn Kv>,
+    texts: &[String],
+    committed: nucleus_kv::Timestamp,
+) -> Result<()> {
+    let Some(store) = crate::subject_keys::of(kv.instance()) else {
         return Ok(());
     };
     if texts.is_empty() {
@@ -622,7 +626,7 @@ pub(crate) fn finish(
     };
     // First the subject's keys (§M14.24 R6): the backups holding its rows
     // no longer open, whatever the scrub does.
-    destroy_keys(&p.texts, committed)?;
+    destroy_keys(kv, &p.texts, committed)?;
     let system = std::sync::Arc::new(crate::access::Who::system());
     // (Under a clock: an analyzed table is analyzed again, its samples
     // holding the subject's values.)

@@ -341,3 +341,103 @@ fn a_flush_makes_no_frames() {
     pool.flush().unwrap();
     assert_eq!(pool.frames_made(), 3);
 }
+
+/// A pool given a lower limit gives the memory back, keeps every page's
+/// contents, and grows again when the limit is raised.
+#[test]
+fn a_limit_gives_memory_back() {
+    let (_p, pool) = pool(2048);
+    let ids = make_pages(&pool, 2000);
+    assert_eq!(pool.frames_made(), 2000);
+    pool.set_limit(300);
+    pool.trim().unwrap();
+    assert!(pool.frames_made() <= 304, "{}", pool.frames_made());
+    for id in &ids {
+        assert_eq!(tag(&pool, *id), id.0);
+    }
+    assert!(pool.frames_made() <= 304, "reads stay in the limit");
+    pool.set_limit(2048);
+    for id in &ids {
+        assert_eq!(tag(&pool, *id), id.0);
+    }
+    assert_eq!(pool.frames_made(), 2000);
+    // Pinned pages are not taken, and a page is still found a frame.
+    let pinned: Vec<_> = ids[..200].iter().map(|&i| pool.fetch(i).unwrap()).collect();
+    pool.set_limit(1);
+    pool.trim().unwrap();
+    assert!(pool.frames_made() >= 200);
+    assert_eq!(tag(&pool, ids[1999]), ids[1999].0);
+    drop(pinned);
+}
+
+/// The limit moved up and down while threads read and write: every read
+/// sees the thread's last write.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn limits_move_under_load() {
+    let (_p, pool) = pool(1024);
+    let pool = Arc::new(pool);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let threads: Vec<_> = (0..4u64)
+        .map(|t| {
+            let (pool, stop) = (Arc::clone(&pool), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let ids: Vec<PageId> = (0..200).map(|_| pool.create(USER).unwrap().id()).collect();
+                let mut last = vec![0u64; ids.len()];
+                let mut x = t + 1;
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || n < 2000 {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let k = (x >> 33) as usize % ids.len();
+                    let r = pool.fetch(ids[k]).unwrap();
+                    if x >> 63 == 0 {
+                        n += 1;
+                        last[k] = n;
+                        write_u64_at(r.write().unwrap().payload_mut(), 8, n);
+                    } else {
+                        let seen = r.read().payload()[8..16].try_into().unwrap();
+                        assert_eq!(u64::from_le_bytes(seen), last[k]);
+                    }
+                }
+            })
+        })
+        .collect();
+    for i in 0..200 {
+        pool.set_limit([32, 1024, 100, 600][i % 4]);
+        pool.trim().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(pool.stats().evictions > 100);
+}
+
+/// Memory shared among pools: never more than there is, by what each is
+/// asked for, and no pool starved.
+#[test]
+fn memory_is_shared_by_use() {
+    use nucleus_storage::buffer::{Use, share};
+    let of = |pages, asked, missed| Use {
+        pages,
+        asked,
+        missed,
+    };
+    // Alone, or with idle ones: all of it to grow in.
+    let s = share(10_000, 100, &[of(5000, 1000, 10), of(100, 0, 0)]);
+    assert!(s[0] > 7000 && s.iter().sum::<usize>() <= 10_000, "{s:?}");
+    // Full, and another begins to read: it gets room at once, more as it
+    // is asked for more.
+    let s = share(10_000, 100, &[of(9900, 1000, 0), of(100, 1000, 100)]);
+    assert!(s[1] >= 250 && s.iter().sum::<usize>() <= 10_000, "{s:?}");
+    // Both could use it all: by how much each is asked for.
+    let s = share(10_000, 100, &[of(9000, 3000, 9), of(9000, 1000, 9)]);
+    assert!(s[0] > 2 * s[1] && s[1] > 2000, "{s:?}");
+    assert!(s.iter().sum::<usize>() <= 10_000);
+    // More pools than memory: each its least.
+    assert_eq!(share(100, 100, &[of(0, 0, 0); 3]), [100; 3]);
+    assert!(share(100, 100, &[]).is_empty());
+}

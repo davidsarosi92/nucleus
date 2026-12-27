@@ -21,6 +21,15 @@
 /// The newest level this build writes: every gate's at most.
 pub const LEVEL: u32 = 1;
 
+/// The level of a server's main database once it has others beside it
+/// (PLAN.md §M30 A11): raised when the first is made, so that a release
+/// which would open the main one alone, and miss the others, refuses it.  A
+/// database without others stays at [`LEVEL`].
+pub const SEVERAL_DATABASES: u32 = 2;
+
+/// The newest level this build opens; [`LEVEL`] is what it writes unasked.
+pub const READS: u32 = SEVERAL_DATABASES;
+
 /// The oldest level this build opens.
 pub const OLDEST_LEVEL: u32 = 1;
 
@@ -153,7 +162,7 @@ impl Versions {
 
     /// Refuses a level this build does not open, naming what it needs.
     pub fn check(&self) -> crate::Result<()> {
-        self.check_up_to(LEVEL)
+        self.check_up_to(READS)
     }
 
     /// [`check`](Self::check) against `level` — the build's, or a test's
@@ -205,13 +214,13 @@ mod tests {
     #[test]
     fn a_newer_level_is_refused_naming_its_release() {
         let v = Versions {
-            level: LEVEL + 1,
+            level: READS + 1,
             raised_by: pack(9, 8, 7),
             opened_by: pack(9, 8, 7),
         };
         let e = v.check().unwrap_err().to_string();
         assert!(
-            e.contains("9.8.7") && e.contains(&format!("level {}", LEVEL + 1)),
+            e.contains("9.8.7") && e.contains(&format!("level {}", READS + 1)),
             "{e}"
         );
     }

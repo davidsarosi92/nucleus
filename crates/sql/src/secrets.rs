@@ -74,7 +74,11 @@ pub fn set_keyring(k: Option<Arc<dyn Keyring>>) {
     *KEYRING.write().unwrap_or_else(|e| e.into_inner()) = k;
 }
 
-fn keyring() -> Option<Arc<dyn Keyring>> {
+/// The keyring of the database of `instance`: its own, or the process's.
+fn keyring(instance: u64) -> Option<Arc<dyn Keyring>> {
+    if let Some(k) = crate::databases::keys_of(instance) {
+        return k.secrets.clone();
+    }
     KEYRING.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -85,8 +89,8 @@ fn no_key() -> Error {
     )
 }
 
-fn key(create: bool) -> Result<[u8; aead::KEY_LEN]> {
-    let ring = keyring().ok_or_else(no_key)?;
+fn key(instance: u64, create: bool) -> Result<[u8; aead::KEY_LEN]> {
+    let ring = keyring(instance).ok_or_else(no_key)?;
     match ring.key(create) {
         Ok(Some(k)) => Ok(k),
         Ok(None) => Err(no_key()),
@@ -268,10 +272,10 @@ impl std::fmt::Debug for Given {
     }
 }
 
-fn source_of(name: &str, given: &Given) -> Result<Source> {
+fn source_of(instance: u64, name: &str, given: &Given) -> Result<Source> {
     match given {
         Given::Value(v) => {
-            let key = key(true)?;
+            let key = key(instance, true)?;
             let mut nonce = [0u8; aead::NONCE_LEN];
             crate::datetime::random_bytes(&mut nonce)?;
             Ok(Source::Sealed {
@@ -312,7 +316,7 @@ pub fn create(txn: &mut dyn KvTxn, name: &str, given: &Given, if_not_exists: boo
         owner: access::current().user.clone(),
         created: now,
         changed: now,
-        source: source_of(name, given)?,
+        source: source_of(txn.instance(), name, given)?,
     };
     put(txn, &s)
 }
@@ -326,7 +330,7 @@ fn existing(txn: &dyn KvTxn, name: &str) -> Result<Secret> {
 /// one is gone with the record it was sealed in).
 pub fn alter(txn: &mut dyn KvTxn, name: &str, given: &Given) -> Result<()> {
     let mut s = existing(&*txn, name)?;
-    s.source = source_of(name, given)?;
+    s.source = source_of(txn.instance(), name, given)?;
     s.changed = crate::datetime::now()?;
     put(txn, &s)
 }
@@ -365,12 +369,12 @@ pub fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
 
 /// The key whose id is `id`: the keyring's, or the one a rotation is
 /// replacing.
-fn opening_key(name: &str, id: &[u8; 8]) -> Result<[u8; aead::KEY_LEN]> {
-    let key = key(false)?;
+fn opening_key(instance: u64, name: &str, id: &[u8; 8]) -> Result<[u8; aead::KEY_LEN]> {
+    let key = key(instance, false)?;
     if key_id(&key) == *id {
         return Ok(key);
     }
-    let ring = keyring().ok_or_else(no_key)?;
+    let ring = keyring(instance).ok_or_else(no_key)?;
     match ring.previous() {
         Ok(Some(k)) if key_id(&k) == *id => Ok(k),
         Ok(_) => Err(Error::prerequisite(format!(
@@ -386,7 +390,7 @@ fn opening_key(name: &str, id: &[u8; 8]) -> Result<[u8; aead::KEY_LEN]> {
 /// Seals again with the keyring's key every secret sealed with another
 /// it can open — the one a rotation is replacing (§M14.30 K1e): how many.
 pub fn reseal(txn: &mut dyn KvTxn) -> Result<u64> {
-    let key = key(false)?;
+    let key = key(txn.instance(), false)?;
     let mut n = 0;
     for mut s in all(&*txn)? {
         let Source::Sealed {
@@ -400,7 +404,7 @@ pub fn reseal(txn: &mut dyn KvTxn) -> Result<u64> {
         if *id == key_id(&key) {
             continue;
         }
-        let old = opening_key(&s.name, id)?;
+        let old = opening_key(txn.instance(), &s.name, id)?;
         let mut v = aead::open(&old, nonce, &aad(&s.name), sealed).ok_or_else(|| {
             Error::data_exception(format!(
                 "secret \"{}\" does not open: its record is damaged",
@@ -432,7 +436,7 @@ pub fn reveal(txn: &dyn KvTxn, name: &str) -> Result<Revealed> {
             nonce,
             sealed,
         } => {
-            let key = opening_key(name, id)?;
+            let key = opening_key(txn.instance(), name, id)?;
             let v = aead::open(&key, nonce, &aad(name), sealed).ok_or_else(|| {
                 Error::data_exception(format!("secret \"{name}\" does not open: its record is damaged"))
             })?;

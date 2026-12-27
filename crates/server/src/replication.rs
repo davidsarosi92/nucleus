@@ -1912,7 +1912,7 @@ impl Replica {
         // what it writes (§M29 U4).
         let build = wire::Build {
             release: nucleus_storage::compat::this_release(),
-            reads: nucleus_storage::compat::LEVEL,
+            reads: nucleus_storage::compat::READS,
         };
         nucleus_client::Client::connect(self.source().clone())
             .and_then(|c| c.replicate_built(&self.config.slot, start, &build))

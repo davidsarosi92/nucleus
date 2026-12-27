@@ -565,15 +565,17 @@ fn serve(
     out.flush()?;
     drop(deadline);
 
+    // Whether it speaks for another server, asked at its first such message.
+    let mut a_server = None;
     loop {
         let (kind, body) = read_message(&mut input)?;
         if kind == nucleus_wire::kind::VOTE || kind == nucleus_wire::kind::LEASE {
             // Another member of the cluster (PLAN.md §M17.5 R4c).
             let refused = if version < 11 {
                 Some(protocol("a cluster needs protocol version 11"))
-            } else if !session.who().superuser {
+            } else if !speaks_for_a_server(&session, &mut a_server) {
                 Some(nucleus_sql::access::denied(
-                    "a cluster's member needs a superuser",
+                    "a cluster's member needs REPLICATION or a superuser",
                 ))
             } else if config.cluster.is_none() {
                 Some(Error {
@@ -610,9 +612,9 @@ fn serve(
             // frames taken in, one after another, none answered.
             let refused = if version < 16 {
                 Some(protocol("a cluster's ranges need protocol version 16"))
-            } else if !session.who().superuser {
+            } else if !speaks_for_a_server(&session, &mut a_server) {
                 Some(nucleus_sql::access::denied(
-                    "a cluster's node needs a superuser",
+                    "a cluster's node needs REPLICATION or a superuser",
                 ))
             } else if config.kvnode.is_none() {
                 Some(no_ranges())
@@ -639,10 +641,10 @@ fn serve(
                     (None, _) => Err(no_ranges()),
                     (_, Err(_)) => Err(protocol("a malformed key-value call")),
                     (Some(node), Ok((op, hops))) => {
-                        if !session.who().superuser {
+                        if !speaks_for_a_server(&session, &mut a_server) {
                             // (Grants on it: later.)
                             Err(nucleus_sql::access::denied(
-                                "the key-value store needs a superuser",
+                                "the key-value store needs REPLICATION or a superuser",
                             ))
                         } else if !crate::kvnode::client_key(&kv_key(&op)) {
                             Err(Error {
@@ -673,8 +675,10 @@ fn serve(
             // The connection becomes a replica's stream (PLAN.md §M17.5).
             let refused = if version < 11 {
                 Some(protocol("replication needs protocol version 11"))
-            } else if !session.who().superuser {
-                Some(nucleus_sql::access::denied("replication needs a superuser"))
+            } else if !speaks_for_a_server(&session, &mut a_server) {
+                Some(nucleus_sql::access::denied(
+                    "replication needs a role with REPLICATION, or a superuser",
+                ))
             } else {
                 None
             };
@@ -1303,6 +1307,11 @@ fn context(
         auth_method: method.into(),
         tls: tls.is_some(),
     }
+}
+
+/// [`Session::may_replicate`], kept for the connection.
+fn speaks_for_a_server(session: &Session, known: &mut Option<bool>) -> bool {
+    *known.get_or_insert_with(|| session.may_replicate().unwrap_or(false))
 }
 
 /// A login that could not be checked (the catalog could not be read): the

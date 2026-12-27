@@ -601,11 +601,11 @@ fn custody_error(e: String) -> Error {
 /// The key a backup is made with: the one set (`--backup-key`), else —
 /// when the key hierarchy encrypts backups (§M14.30 K1) — its data key
 /// `backup`, made at the first backup.
-fn writing_key() -> Result<Option<BackupKey>> {
+fn writing_key(kv: &Arc<dyn Kv>) -> Result<Option<BackupKey>> {
     if let Some(k) = backup_key() {
         return Ok(Some(k));
     }
-    match crate::keys::custody() {
+    match crate::keys::custody_of(kv.instance()) {
         Some(c) if c.encrypt_backups() => Ok(c
             .dek("backup", true)
             .map_err(custody_error)?
@@ -620,8 +620,8 @@ fn writing_key() -> Result<Option<BackupKey>> {
 /// restored database reads its secrets) and the one sealing the subject
 /// keys' table (the table itself stays apart).  Subject keys never:
 /// `FORGET` must reach every backup.
-fn wrapped_keys(key: Option<&BackupKey>) -> Result<String> {
-    let Some(c) = crate::keys::custody() else {
+fn wrapped_keys(kv: &Arc<dyn Kv>, key: Option<&BackupKey>) -> Result<String> {
+    let Some(c) = crate::keys::custody_of(kv.instance()) else {
         return Ok(String::new());
     };
     let Some(root) = c.root(false).map_err(custody_error)? else {
@@ -1139,7 +1139,7 @@ impl Before<'_> {
         let Some((table, pk, _)) = row_of(k) else {
             return Ok(None);
         };
-        let Some(store) = subject_keys::subject_keys() else {
+        let Some(store) = subject_keys::of(self.txn.instance()) else {
             return Ok(None);
         };
         if self.subjects.is_none() {
@@ -1451,7 +1451,7 @@ fn backup_once(kv: &Arc<dyn Kv>, to: &str, full: bool) -> Result<Backup> {
         }
     }
     // Encrypted with the key set, or neither: a chain is read with one key.
-    let key = writing_key()?;
+    let key = writing_key(kv)?;
     let source = kv.branch_name();
     let branches: HashSet<String> = kv.branches()?.into_iter().map(|b| b.name).collect();
     let mut base = None;
@@ -1481,7 +1481,7 @@ fn backup_once(kv: &Arc<dyn Kv>, to: &str, full: bool) -> Result<Backup> {
     let txn = snap.begin(TxnOptions::read_only())?;
     let commit = snapshot_commit(&*txn)?;
     let tables = catalog::tables(&*txn)?;
-    let store = subject_keys::subject_keys();
+    let store = subject_keys::of(kv.instance());
     let pepper = match &store {
         Some(s) if tables.iter().any(|t| !t.subject.is_empty()) => {
             s.pepper(true).map_err(Error::io)?
@@ -1652,7 +1652,7 @@ fn backup_once(kv: &Arc<dyn Kv>, to: &str, full: bool) -> Result<Backup> {
     if let Some(key) = &key {
         m.push_str(&format!("encryption chacha20-poly1305 {}\n", key.id));
     }
-    m.push_str(&wrapped_keys(key.as_ref())?);
+    m.push_str(&wrapped_keys(kv, key.as_ref())?);
     m.push_str("analyzed");
     for t in &analyzed {
         m.push_str(&format!(" {t}"));
@@ -2061,11 +2061,11 @@ impl<'a> Reader<'a> {
 /// root (§M14.30 K1).  With the hierarchy encrypting backups, a chain not
 /// encrypted is refused, as with a key set (whoever can write to the
 /// repository could otherwise add one).
-fn reading_key(chain: &[(String, Manifest)]) -> Result<Option<BackupKey>> {
+fn reading_key(kv: &Arc<dyn Kv>, chain: &[(String, Manifest)]) -> Result<Option<BackupKey>> {
     if let Some(k) = backup_key() {
         return Ok(Some(k));
     }
-    let custody = crate::keys::custody();
+    let custody = crate::keys::custody_of(kv.instance());
     let Some((dir, m)) = chain.last() else {
         return Ok(None);
     };
@@ -2169,7 +2169,7 @@ pub fn restore_to(kv: &Arc<dyn Kv>, reg: &Registry, from: &str, until: &Until) -
             ));
         }
     }
-    let store = subject_keys::subject_keys();
+    let store = subject_keys::of(kv.instance());
     let mut cache = HashMap::new();
     let (_, m) = chain.last().expect("one");
     let mut out = Restored {
@@ -2182,7 +2182,7 @@ pub fn restore_to(kv: &Arc<dyn Kv>, reg: &Registry, from: &str, until: &Until) -
     let mut lost: HashSet<u32> = HashSet::new();
     let mut txn = kv.begin(TxnOptions::default())?;
     let mut batch = 0usize;
-    let key = reading_key(&chain)?;
+    let key = reading_key(kv, &chain)?;
     for (dir, m) in &chain {
         m.check(dir, key.as_ref())?;
     }

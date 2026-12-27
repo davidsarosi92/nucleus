@@ -766,13 +766,32 @@ fn serve(
     } else {
         nucleus_server::password_method(config, &*kv, &user)
     };
-    // A branch, if the database it names is one (PLAN.md §M14.13); any
-    // other name — a PostgreSQL client's default is the user's, or
-    // `postgres` — the main database, as before branches.
-    let data = params
-        .get("database")
-        .and_then(|name| nucleus_server::branch_of(&kv, name).ok())
-        .unwrap_or_else(|| Arc::clone(&kv));
+    // A database of the server's (PLAN.md §M30 A11) or a branch (§M14.13);
+    // any other name — a PostgreSQL client's default is the user's, or
+    // `postgres` — the main database, as before both.  Where there are
+    // several, only those defaults: another name said there would tell
+    // whether a database it may not enter is there.
+    let named = params.get("database").map(String::as_str).unwrap_or("");
+    let data = match nucleus_server::branch_of(&kv, named) {
+        Ok(data) => Ok(data),
+        Err(e)
+            if e.code == "3D000"
+                && nucleus_sql::ext::databases::several(&kv)
+                && named != user
+                && named != "postgres" =>
+        {
+            Err(e)
+        }
+        Err(_) => Ok(Arc::clone(&kv)),
+    };
+    let data = match data {
+        Ok(data) => data,
+        Err(e) => {
+            send_error(&mut out, &e)?;
+            out.flush()?;
+            return Ok(());
+        }
+    };
     let mut session = Session::with_registry(data, registry(&config.registry));
     let admitted = session
         .login(&user)

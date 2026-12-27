@@ -17,7 +17,7 @@ they claim (CI).
 | The client protocol (ncp; `crates/wire`) | speaks 1–18 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
-| A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29) | opens 1–1, a new one at 1 |
+| A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29) | opens 1–2, a new one at 1 |
 | A cluster's level (the same file; what its nodes alone write) | reads up to 2, a new one at 2 |
 
 A database keeps its level: the newest formats it may be written in.  Each
@@ -25,7 +25,7 @@ new version of a format, a Raft command or a message between nodes is
 behind a gate, written only once the level reaches it — raised by
 finalization, until when the release before still opens the database:
 
-No gate yet: level 1 is the first release's formats.
+No gate yet: level 1 is the first release's formats; level 2 is a server's that made a second database (`CREATE DATABASE`, 0.5.0), which a release before refuses.
 
 A cluster has a level of its own, raised once every node runs a release
 that reads it; its nodes' databases stay at theirs:

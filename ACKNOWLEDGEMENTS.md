@@ -129,6 +129,7 @@ checked against.
 - **ZFS / btrfs `send`; CockroachDB incremental backups** — incremental backups by birth. §M14.18 O3.
 - **Harris's economic order quantity (1913)** — index fold and seal sizes chosen by cost. §M14.12 V4; §M14.21.
 - **CLOCK eviction** — the buffer pool and the LSM block cache. §M2; §M14.28.
+- **Max-min fairness (Bertsekas and Gallager, *Data Networks*), its weighted, "water-filling" form** — one memory shared out among a server's databases by how much each is asked for, none given more than it can use (`buffer::share`). §M30 A11.
 - **TinyLFU's doorkeeper (Einziger, Friedman & Manes, 2017)** — a query kept in the plan cache the second time it is seen. §M14.20 W8.
 
 ## Transactions, time travel and testing

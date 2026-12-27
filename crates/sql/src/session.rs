@@ -880,6 +880,18 @@ impl Session {
         std::ptr::addr_eq(Arc::as_ptr(&self.kv), Arc::as_ptr(kv))
     }
 
+    /// Whether it may speak as another server: a replica following this
+    /// one, a node of its cluster.  Its login is a role's with
+    /// `REPLICATION`, or an administrator's.
+    pub fn may_replicate(&self) -> Result<bool> {
+        if self.login.token.is_some() {
+            return Ok(self.who.superuser);
+        }
+        let txn = self.kv.begin(TxnOptions::read_only())?;
+        Ok(self.who.superuser
+            || crate::roles::get(&*txn, &self.login.session_user)?.is_some_and(|r| r.replication))
+    }
+
     /// Admits the logged-in session as connected in `context`, if an
     /// access rule does ([`crate::rules`], `28000` otherwise), under the
     /// rule's ceiling; the context is the session's from then on.
@@ -936,6 +948,13 @@ impl Session {
         }
         if !self.login.superuser {
             crate::databases::room(&self.kv)?;
+        }
+        if self.login.superuser && !crate::superusers::admitted(&*txn, &context)? {
+            return Err(crate::superusers::refused(
+                "28000",
+                &self.login.session_user,
+                &context,
+            ));
         }
         let rule = crate::rules::admit(&*txn, &self.login.session_user, &context, &suspended)?;
         let mut who = (*self.login).clone();
@@ -1139,7 +1158,7 @@ impl Session {
         crate::subject_keys::Id,
         Arc<dyn crate::subject_keys::SubjectKeys>,
     )> {
-        let store = crate::subject_keys::subject_keys().ok_or_else(|| {
+        let store = crate::subject_keys::of(self.kv.instance()).ok_or_else(|| {
             Error::prerequisite(
                 "no store of subject keys is set (nucleus_sql::subject_keys::set_subject_keys)",
             )

@@ -52,6 +52,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // NUCLEUS_PASSWORD: --password's default (a container's settings come
     // as its environment).
     let mut schedules = true;
+    // Where administrators log in from: the setting `superuser_from`, set
+    // as it starts (a container's, whose host is not local to it).
+    let mut superuser_from = std::env::var("NUCLEUS_SUPERUSER_FROM")
+        .ok()
+        .filter(|v| !v.is_empty());
     let mut password = Some(
         std::env::var("NUCLEUS_PASSWORD")
             .ok()
@@ -153,6 +158,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--password" => password = Some(rest.next().ok_or("--password needs a value")?.clone()),
             "--no-auth" => password = None,
             "--no-schedules" => schedules = false,
+            "--superuser-from" => {
+                superuser_from = Some(rest.next().ok_or("--superuser-from needs a value")?.clone());
+            }
             "--sync" => {
                 sync = match rest.next().map(String::as_str) {
                     Some("ordered") => nucleus_kv::SyncPolicy::Ordered,
@@ -738,6 +746,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // Under its data key when it is encrypted (PLAN.md §M14.30 K2e).
     let opening = std::time::Instant::now();
+    let options = opts.clone();
     let db =
         crate::keys::open_database(dir, &key_options.settings(dir), opts).inspect_err(|e| {
             // Another server has the directory: a configuration error, not
@@ -985,6 +994,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         _ => None,
     };
+    let replicated = primary.is_some() || replica.is_some();
     let config = Config {
         replication: primary,
         cluster: member,
@@ -1018,13 +1028,46 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     // The key hierarchy (PLAN.md §M14.30 K1): the keyring, the secrets'
     // key in it.
-    crate::keys::install(
+    let ring = crate::keys::install(
         dir,
         &kv,
         key_options.settings(dir),
         secrets_key.map(Into::into),
         subject_keys.map(Into::into),
     )?;
+    // The server's other databases (PLAN.md §M30 A11).  Not yet with
+    // replicas: they would follow the main one alone.
+    let files = (!replicated).then(|| {
+        Arc::new(crate::databases::Files::new(
+            dir,
+            to_stop.clone(),
+            key_options.clone(),
+            options,
+            Arc::clone(&config.registry),
+            schedules,
+            ring,
+        ))
+    });
+    if let Some(files) = &files {
+        let host = Arc::clone(files) as Arc<dyn nucleus_sql::databases::Host>;
+        for (name, e) in nucleus_sql::databases::open_all(&kv, host).map_err(|e| e.message)? {
+            nucleus_platform::log!("nucleus: database {name} did not open: {}", e.message);
+        }
+    } else {
+        let txn = kv
+            .begin(nucleus_kv::TxnOptions::read_only())
+            .map_err(|e| e.to_string())?;
+        if !nucleus_sql::databases::all(&*txn)
+            .map_err(|e| e.message)?
+            .is_empty()
+        {
+            return Err(
+                "server: a server with several databases is not replicated yet: drop the others, \
+                 or start it without --replication and --replica-of"
+                    .into(),
+            );
+        }
+    }
     let mcp = mcp_origins
         .iter()
         .fold(nucleus_mcp::http::Mcp::new(mcp_options), |m, o| {
@@ -1066,6 +1109,33 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .filter(|a| !a.ip().is_loopback())
         .map(|a| a.to_string())
         .collect();
+    if let Some(from) = &superuser_from {
+        if kv.is_replica() {
+            nucleus_platform::log!(
+                "nucleus: --superuser-from is the primary's to say: a replica has its setting"
+            );
+        } else {
+            nucleus_sql::Session::new(Arc::clone(&kv))
+                .execute(&format!(
+                    "ALTER DATABASE nucleus SET superuser_from = '{}'",
+                    from.replace('\'', "''")
+                ))
+                .map_err(|e| format!("--superuser-from: {}", e.message))?;
+        }
+    }
+    if !exposed.is_empty() && !no_auth {
+        let txn = kv
+            .begin(nucleus_kv::TxnOptions::read_only())
+            .map_err(|e| e.to_string())?;
+        let from = nucleus_sql::dbsettings::get(&*txn, nucleus_sql::superusers::SETTING)
+            .map_err(|e| e.message)?;
+        if from == "any" {
+            nucleus_platform::log!(
+                "nucleus: administrators may log in from any address (superuser_from = any): \
+                 unless they must, ALTER DATABASE nucleus SET superuser_from = 'local'"
+            );
+        }
+    }
     if !exposed.is_empty() && !insecure {
         let unclaimed = || -> Result<bool, String> {
             let txn = kv
@@ -1135,9 +1205,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         let kv = Arc::clone(&kv);
         // The service manager's stop too (Windows's SCM).
-        let (kv2, to_stop2) = (Arc::clone(&kv), to_stop.clone());
-        crate::supervise::on_stop(move || shut_down(&to_stop2, kv2.as_ref()));
-        nucleus_signals::on_stop(move || shut_down(&to_stop, kv.as_ref()))?;
+        let (kv2, to_stop2, files2) = (Arc::clone(&kv), to_stop.clone(), files.clone());
+        crate::supervise::on_stop(move || shut_down(&to_stop2, files2.as_deref(), kv2.as_ref()));
+        nucleus_signals::on_stop(move || shut_down(&to_stop, files.as_deref(), kv.as_ref()))?;
     }
     nucleus_platform::log!(
         "nucleus {} listening on {} (database {dir}; index cache {} MB; {}{})",
@@ -1290,7 +1360,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 /// Without the checkpoint nothing would be lost either — every
 /// acknowledged commit is in the WAL — only the next start would be
 /// slower.
-fn shut_down(db: &nucleus_kv::Database, kv: &dyn Kv) {
+fn shut_down(db: &nucleus_kv::Database, files: Option<&crate::databases::Files>, kv: &dyn Kv) {
     use std::time::{Duration, Instant};
     // Asked by two (a signal and the SCM's stop at a Windows shutdown):
     // stopped once, by the first.
@@ -1330,7 +1400,8 @@ fn shut_down(db: &nucleus_kv::Database, kv: &dyn Kv) {
             (left, since) = (now, Instant::now());
         }
     }
-    match db.checkpoint() {
+    let others = files.map_or(Ok(()), |f| f.checkpoint());
+    match db.checkpoint().and(others) {
         Ok(()) => {
             nucleus_platform::log!(
                 "nucleus: stopped: checkpoint taken in {} ms",

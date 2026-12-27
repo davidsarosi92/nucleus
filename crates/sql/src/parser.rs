@@ -782,6 +782,8 @@ impl<'a> Parser<'a> {
                 "nocreaterole" => RoleOption::CreateRole(false),
                 "createdb" => RoleOption::CreateDb(true),
                 "nocreatedb" => RoleOption::CreateDb(false),
+                "replication" => RoleOption::Replication(true),
+                "noreplication" => RoleOption::Replication(false),
                 "connection" => {
                     self.expect_kw("limit")?;
                     RoleOption::ConnectionLimit(self.connection_limit()?)

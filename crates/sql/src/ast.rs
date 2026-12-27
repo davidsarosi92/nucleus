@@ -2306,6 +2306,8 @@ pub enum RoleOption {
     CreateRole(bool),
     /// `CREATEDB` / `NOCREATEDB`.
     CreateDb(bool),
+    /// `REPLICATION` / `NOREPLICATION`.
+    Replication(bool),
     /// `CONNECTION LIMIT n` (`-1`: none).
     ConnectionLimit(Option<u32>),
     /// `PASSWORD 'p'` / `PASSWORD NULL`.

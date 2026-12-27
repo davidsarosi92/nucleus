@@ -1782,6 +1782,48 @@ impl Database {
         self.engine.store().versions()
     }
 
+    /// Raises the database's level to `level`, durably, if it is below it:
+    /// what is written from then on an older release does not read.
+    pub fn raise_level(&self, level: u32) -> Result<()> {
+        use nucleus_storage::compat;
+        if self.versions().level >= level {
+            return Ok(());
+        }
+        let store = |e: nucleus_storage::Error| Error::Storage(Box::new(e));
+        let pager = self.engine.store().pool().pager();
+        pager
+            .set_meta(compat::META_LEVEL, u64::from(level))
+            .map_err(store)?;
+        pager
+            .set_meta(compat::META_RAISED_BY, compat::this_release())
+            .map_err(store)?;
+        self.checkpoint()
+    }
+
+    /// The page cache: its pages in memory, and those asked for and read
+    /// from the file since it was opened.
+    pub fn cache_use(&self) -> nucleus_storage::buffer::Use {
+        let pool = self.engine.store().pool();
+        let s = pool.stats();
+        nucleus_storage::buffer::Use {
+            pages: pool.frames_made(),
+            asked: s.hits + s.misses,
+            missed: s.misses,
+        }
+    }
+
+    /// Lets the page cache hold `pages` pages at most, giving back the
+    /// memory past them: a server's databases share one memory (PLAN.md
+    /// §M30 A11).
+    pub fn limit_cache(&self, pages: usize) -> Result<()> {
+        let pool = self.engine.store().pool();
+        pool.set_limit(pages);
+        if pool.frames_made() > pages {
+            pool.trim().map_err(|e| Error::Storage(Box::new(e)))?;
+        }
+        Ok(())
+    }
+
     /// Opens (or creates) the database in directory `path`.
     pub fn open(path: impl AsRef<Path>, opts: Options) -> Result<Self> {
         let platform =

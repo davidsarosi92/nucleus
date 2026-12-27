@@ -13564,6 +13564,52 @@ schedule to its next time and names who runs it: of several servers one
 commits.  On a cluster that one then says every 15 seconds that it is
 there.
 
+### 8.59 Several databases (`databases`, §M30 A11)
+
+(The guide: `docs/databases.md`.)
+
+> **New in 0.5.0.** `CREATE DATABASE`, `ALTER DATABASE … RENAME TO | OWNER
+> TO | CONNECTION LIMIT`, `COMMENT ON DATABASE`, `DROP DATABASE [WITH
+> (FORCE)]`, `CREATEDB`, `nc_catalog.databases`, the setting
+> `new_database_access`.
+
+> ⚠ **A new database is closed**, unlike PostgreSQL's: its owner and the
+> server's administrators enter it, others after `GRANT CONNECT ON
+> DATABASE d TO r`; until then a login is answered as one to a database
+> that is not there (`3D000`).
+
+Each is a store of its own.  The main one, `nucleus`, is the *home* of the
+others: it keeps the list (`00 35 <name>`), the roles, memberships, tokens
+and access rules of all; a database keeps its objects and the rights on
+them.  In a database the readers of what is the server's go to the home
+in a transaction of their own (`databases::at_home`), under a catalog
+cache of the home's; statements that change it (`CREATE ROLE`, `GRANT …
+ON DATABASE`) run there, so not in a transaction block (`25001`).
+
+A database is known by its number (random, 64 bits), the name being only
+the record's.  It is made in three steps, `Making`, the files, `Ready`,
+and removed in two, `Dropping`, the files: what a crash leaves half done
+is cleared away at the next start.  Files, keys and background work
+are the edition's (`databases::Host`; `nucleus server`'s in
+`editions/nucleus/src/databases.rs`); without one, `CREATE DATABASE` is
+`0A000` (embedded, a cluster, a server with replicas).
+
+*Keys.*  Secrets, subjects' keys and the data key are each database's own,
+looked up by its store (`databases::Keys`); nothing falls back to the
+main one's.  Their keyrings' root is a data key of the main keyring,
+`databases`, so rotating the root wraps one key.
+
+*One memory.*  A page cache makes what it needs as it fills — its frames'
+places and its index too: an empty server with `--cache 8GB` took 334 MB
+for them, now 31 — so each database's may be as large as the
+server's; every two seconds they get limits by use (`buffer::share`:
+weighted max-min fairness, the weight being the pages asked for), and
+those above theirs give the memory back (`BufferPool::trim`).
+
+*Older releases.*  With the first database made, the main one goes to
+level 2 (`compat::SEVERAL_DATABASES`), which releases before 0.5.0
+refuse; others stay at 1.
+
 ## 9. Server (`nucleus-server`)
 
 ```
@@ -13648,7 +13694,7 @@ answers on is refused.  A client reaches it by its path as the host —
 "/tmp/nucleus.sock".into(), .. }` — as `libpq` takes a directory.  **Who logs in is the
 database's roles** (`roles.rs`, §M14.25): `CREATE ROLE` / `CREATE USER`
 (a role with `LOGIN`) `[WITH] SUPERUSER | LOGIN | INHERIT | CREATEROLE |
-CONNECTION LIMIT n | PASSWORD 'p' | VALID UNTIL 't' | IN ROLE r, …` (and
+CREATEDB | REPLICATION | CONNECTION LIMIT n | PASSWORD 'p' | VALID UNTIL 't' | IN ROLE r, …` (and
 their `NO…` forms), `ALTER ROLE … options | RENAME TO`, `DROP ROLE [IF
 EXISTS]` (refused while it owns a table, `2BP01`, or is the session's,
 `55006`), `GRANT role TO role [WITH ADMIN OPTION]` (a cycle is
@@ -13669,6 +13715,44 @@ else gets `42501`.  `current_user` is the role a statement runs as,
 `session_user` the one that logged in (`access::with_who`, as `now()`'s
 time); a table's owner is its maker (`nc_catalog.tables.owner`, table
 record version 7).
+
+**Where administrators log in from** (`superusers.rs`, §M30 A11):
+
+> **New in 0.5.0.** The server's setting `superuser_from`, `nucleus
+> admin`, the role attribute `REPLICATION`.
+
+```sql
+ALTER DATABASE nucleus SET superuser_from = 'local, 10.0.5.0/24';
+```
+
+`local` — this machine: loopback addresses and the Unix socket —, networks
+besides, or `any`.  Asked of every administrator's login once the password
+is right, at every front end (`28000`), and of `SET ROLE` to one
+(`42501`); other roles are not asked.  A database claimed by `nucleus
+init`, an installer or `nucleus service install` has `local`, unless
+`--superuser-from` said otherwise; one that was there before 0.5.0 keeps
+`any`, and the server says so in its log when it listens beyond loopback.
+`nucleus server --superuser-from` (or `NUCLEUS_SUPERUSER_FROM`) sets it as
+the server starts.  A value that would shut out the session setting it is
+refused (`55000`).
+
+> ⚠ **Behind a proxy on the same machine every client is local.**  Tell the
+> server of the proxy (`--trusted-proxy`), so that it sees the clients'
+> own addresses, or keep administrators off that door by an access rule.
+> **In a container** the host is not local: set `NUCLEUS_SUPERUSER_FROM`
+> to the network administrators come from.
+
+From afar, work as a database's owner; when it must be an administrator,
+through an SSH tunnel to the machine.  *Replicas and a cluster's nodes*
+log in to each other from other machines: give them a role with
+`REPLICATION`, which need not be an administrator's (only an
+administrator gives it: it reads everything, past every grant).
+
+**Access lost**: `nucleus admin add <dir> <name>` makes another
+administrator and `nucleus admin password <dir> <name>` gives one another
+password — on the server's machine, on its directory, with the server
+stopped; there is no such way over a connection.  Both are in the audit
+log.
 
 **Privileges** (`privileges.rs`): `GRANT privilege [(columns)], … | ALL
 ON [TABLE] t, … | ALL TABLES | SEQUENCES IN SCHEMA s | SCHEMA s | FUNCTION f

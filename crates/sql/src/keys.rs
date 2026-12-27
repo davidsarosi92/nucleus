@@ -90,7 +90,7 @@ pub fn rotate(kv: &Arc<dyn nucleus_kv::Kv>, purpose: &str) -> Result<(), crate::
              `nucleus keys <dir> rotate {purpose}` rotates it"
         )));
     }
-    let c = custody().ok_or_else(|| {
+    let c = custody_of(kv.instance()).ok_or_else(|| {
         crate::Error::feature("ROTATE KEY: this database has no key custody installed")
     })?;
     let running = |m: &str| crate::Error::object_in_use(format!("ROTATE KEY data: {m}"));
@@ -118,6 +118,15 @@ static CUSTODY: RwLock<Option<Arc<dyn Custody>>> = RwLock::new(None);
 /// Installs the custody of this process's database (`None` removes it).
 pub fn set_custody(c: Option<Arc<dyn Custody>>) {
     *CUSTODY.write().unwrap_or_else(|e| e.into_inner()) = c;
+}
+
+/// The custody of the database of `instance`
+/// ([`nucleus_kv::Kv::instance`]): its own, or the process's.
+pub fn custody_of(instance: u64) -> Option<Arc<dyn Custody>> {
+    match crate::databases::keys_of(instance) {
+        Some(k) => k.custody.clone(),
+        None => custody(),
+    }
 }
 
 /// The custody installed, if any.

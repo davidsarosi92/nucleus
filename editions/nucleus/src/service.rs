@@ -28,7 +28,7 @@ usage:
                           [--address <addr>] [--port <port>] [--dir <dir>]
                           [--start auto|manual|disabled] [--no-start]
                           [--user <name>] [--password-file <file>]
-                          [--password <text>]
+                          [--password <text>] [--superuser-from <where>]
                                     nucleus as this machine's service (systemd,
                                     launchd, Windows's Service Control Manager),
                                     run as its own account, started now and at
@@ -38,7 +38,10 @@ usage:
                                     the process list), NUCLEUS_PASSWORD, the
                                     file's first line, or a random password
                                     written where only administrators read
-                                    it; --address and --port change one half
+                                    it, who logs in from this machine only
+                                    unless --superuser-from says any or
+                                    networks (local, 10.0.5.0/24);
+                                    --address and --port change one half
                                     of the address; the default port taken:
                                     the next free one; installed
                                     already: an upgrade in place, its settings
@@ -125,6 +128,7 @@ struct Options {
     user: Option<String>,
     password_file: Option<String>,
     password: Option<String>,
+    superuser_from: Option<String>,
     remove_data: bool,
 }
 
@@ -194,6 +198,7 @@ impl Options {
                 "--user" => o.user = Some(value()?),
                 "--password-file" => o.password_file = Some(value()?),
                 "--password" => o.password = Some(value()?),
+                "--superuser-from" => o.superuser_from = Some(value()?),
                 "--remove-data" => o.remove_data = true,
                 other => return Err(format!("service: unknown option {other}")),
             }
@@ -424,7 +429,8 @@ fn install(o: &Options, l: &Layout) -> Result<(), String> {
     };
     let user = o.user.clone().unwrap_or_else(|| "admin".to_string());
     let data = l.data.to_string_lossy().into_owned();
-    let claimed = crate::init::claim(&data, &user, password)?;
+    let from = o.superuser_from.as_deref().unwrap_or(crate::init::LOCAL);
+    let claimed = crate::init::claim(&data, &user, password, from)?;
     sys::register(l, &bin, start)?;
     if let Some((pw, true)) = &claimed {
         let text = format!(
@@ -469,6 +475,16 @@ fn install(o: &Options, l: &Layout) -> Result<(), String> {
         ),
         Some((_, false)) => println!("  first login  {user}, with the password given"),
         None => println!("  logins       the database's own (it was claimed before)"),
+    }
+    if claimed.is_some() {
+        println!(
+            "  administrators log in from: {from} (superuser_from){}",
+            if from == crate::init::LOCAL {
+                " — this machine"
+            } else {
+                ""
+            }
+        );
     }
     println!("  settings     {}", l.config.display());
     println!("  logs         {}", sys::logs(l));

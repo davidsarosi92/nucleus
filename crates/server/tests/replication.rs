@@ -1699,15 +1699,15 @@ fn replicas_say_their_build_and_one_that_reads_less_is_refused() {
     std::fs::create_dir_all(&rd).unwrap();
     let r = Replica::start(open(&rd, false), config).unwrap();
     until("the slot saved", &|| {
-        Primary::replicas_below(&d.join("p"), compat::LEVEL + 1).len() == 1
+        Primary::replicas_below(&d.join("p"), compat::READS + 1).len() == 1
     });
     let s = &p.slots()[0];
     assert_eq!(
         (s.reads, s.release),
-        (compat::LEVEL, compat::this_release())
+        (compat::READS, compat::this_release())
     );
-    assert!(Primary::replicas_below(&d.join("p"), compat::LEVEL).is_empty());
-    let below = Primary::replicas_below(&d.join("p"), compat::LEVEL + 1);
+    assert!(Primary::replicas_below(&d.join("p"), compat::READS).is_empty());
+    let below = Primary::replicas_below(&d.join("p"), compat::READS + 1);
     assert_eq!(below[0].0, "r1");
     r.stop();
 
@@ -1718,14 +1718,14 @@ fn replicas_say_their_build_and_one_that_reads_less_is_refused() {
         Options {
             replication: true,
             upgrade: nucleus_kv::UpgradeOptions {
-                target_level: Some(compat::LEVEL + 1),
+                target_level: Some(compat::READS + 1),
                 ..Default::default()
             },
             ..Options::default()
         },
     )
     .unwrap();
-    assert_eq!(db.versions().level, compat::LEVEL + 1);
+    assert_eq!(db.versions().level, compat::READS + 1);
     let p2 = Primary::open(db.clone(), &d2.join("p")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr2 = listener.local_addr().unwrap();
@@ -1748,8 +1748,56 @@ fn replicas_say_their_build_and_one_that_reads_less_is_refused() {
     .map(|_| ())
     .unwrap_err();
     assert!(
-        e.contains(&format!("up to level {}", compat::LEVEL))
-            && e.contains(&format!("level {}", compat::LEVEL + 1)),
+        e.contains(&format!("up to level {}", compat::READS))
+            && e.contains(&format!("level {}", compat::READS + 1)),
         "{e}"
     );
+}
+
+/// A replica logs in as a role with `REPLICATION`, no administrator's
+/// (PLAN.md §M30 A11); one with neither is refused.
+#[test]
+fn a_replicas_login_is_no_administrators() {
+    let d = dir("login");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    for text in [
+        "CREATE ROLE root SUPERUSER LOGIN PASSWORD 'p'",
+        "CREATE ROLE follower LOGIN REPLICATION PASSWORD 'p'",
+        "CREATE ROLE ann LOGIN PASSWORD 'p'",
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        s.execute(text).unwrap();
+    }
+    let config = |user: &str| ReplicaConfig {
+        primary: Config {
+            user: user.into(),
+            password: Some("p".into()),
+            ..client(addr)
+        },
+        slot: user.into(),
+        alternates: Vec::new(),
+    };
+    let at = |user: &str| {
+        let d = d.join(user);
+        std::fs::create_dir_all(&d).unwrap();
+        open(&d, false)
+    };
+    let e = Replica::start(at("ann"), config("ann"))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(e.contains("REPLICATION"), "{e}");
+    let rdb = at("follower");
+    let r = Replica::start(rdb.clone(), config("follower")).unwrap();
+    let f = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    s.execute("INSERT INTO t VALUES (2)").unwrap();
+    caught_up(&pdb, &r);
+    assert_eq!(rows_on(&rdb, "main"), Some(2));
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }

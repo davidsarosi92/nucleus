@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use nucleus_platform::Platform;
 use nucleus_platform::sim::SimPlatform;
-use nucleus_storage::compat::{self, LEVEL, META_LEVEL, META_OPENED_BY, META_RAISED_BY};
+use nucleus_storage::compat::{self, LEVEL, META_LEVEL, META_OPENED_BY, META_RAISED_BY, READS};
 use nucleus_storage::{Batch, Error, Pager, Store, StoreOptions};
 
 const DIR: &str = "/db";
@@ -87,18 +87,18 @@ fn a_level_a_newer_release_raised_is_refused_naming_it() {
     let newer = compat::pack(7, 3, 1);
     set(
         &p,
-        &[(META_LEVEL, u64::from(LEVEL) + 1), (META_RAISED_BY, newer)],
+        &[(META_LEVEL, u64::from(READS) + 1), (META_RAISED_BY, newer)],
     );
     let e = open(&p).unwrap_err();
     assert!(matches!(e, Error::Newer(_)), "{e:?}");
     let msg = e.to_string();
     assert!(
-        msg.contains("7.3.1") && msg.contains(&format!("level {}", LEVEL + 1)),
+        msg.contains("7.3.1") && msg.contains(&format!("level {}", READS + 1)),
         "{msg}"
     );
     // Refused before anything was written: the header as the newer
     // release left it.
     let raw = Pager::open(p.fs(), &Path::new(DIR).join("data")).unwrap();
-    assert_eq!(raw.meta(META_LEVEL), u64::from(LEVEL) + 1);
+    assert_eq!(raw.meta(META_LEVEL), u64::from(READS) + 1);
     assert_eq!(raw.meta(META_RAISED_BY), newer);
 }

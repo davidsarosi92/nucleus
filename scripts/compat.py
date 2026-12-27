@@ -238,6 +238,7 @@ def levels(ref):
     listed = listed[1].split("];", 1)[0] if len(listed) == 2 else ""
     cluster = [g for g in gates if re.search(rf"\b{names.get(g['name'], '-')}\b", listed)]
     return {"oldest": c.get("OLDEST_LEVEL"), "writes": c.get("LEVEL"),
+            "reads": c.get("SEVERAL_DATABASES", c.get("LEVEL")),
             "gates": [g for g in gates if g not in cluster],
             "cluster": c.get("CLUSTER_LEVEL", 1), "cluster_gates": cluster}
 
@@ -459,7 +460,7 @@ def docs_text():
              f"reads formats {st['oldest']}–{st['writes']}, writes {st['writes']}"],
             ["The extension API (modules; `nucleus_sql::ext`)", srv["extension_api"]],
             ["A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29)",
-             f"opens {srv['level']['oldest']}–{srv['level']['writes']}, a new one at {srv['level']['writes']}"],
+             f"opens {srv['level']['oldest']}–{srv['level'].get('reads', srv['level']['writes'])}, a new one at {srv['level']['writes']}"],
             ["A cluster's level (the same file; what its nodes alone write)",
              f"reads up to {srv['level']['cluster']}, a new one at {srv['level']['cluster']}"],
         ]),
@@ -472,7 +473,7 @@ def docs_text():
         (table(["gate", "level", "kind", "formats"],
                [[f"`{g['name']}`", g["level"], g["kind"], ", ".join(g["formats"])]
                 for g in srv["level"]["gates"]])
-         if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats."),
+         if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats; level 2 is a server's that made a second database (`CREATE DATABASE`, 0.5.0), which a release before refuses."),
         "",
         "A cluster has a level of its own, raised once every node runs a release",
         "that reads it; its nodes' databases stay at theirs:",

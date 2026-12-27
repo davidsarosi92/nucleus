@@ -38,6 +38,15 @@ docker exec -it nucleus nucleus sql -h localhost -U nucleus
 terminal, give it in `NCPASSWORD`: `docker exec -i -e NCPASSWORD=… nucleus
 nucleus sql -h localhost -U nucleus < script.sql`.
 
+Administrators may log in from anywhere, for the host is not local to a
+container.  Say from where instead (0.5.0 and later):
+
+```sh
+docker run -d --name nucleus -e NUCLEUS_PASSWORD=… \
+  -e NUCLEUS_SUPERUSER_FROM='local, 172.17.0.0/16' \
+  -p 20035:20035 -v nucleus:/data nucleusdb/nucleus
+```
+
 PostgreSQL's protocol too, for psql and existing drivers:
 
 ```sh

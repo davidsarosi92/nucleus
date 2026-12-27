@@ -278,6 +278,9 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
                 },
             },
             Kind::Server => crate::foreign::server(txn, name)?.map(|s| s.owner),
+            // Whose the database is, its `public` is too, as PostgreSQL's
+            // `pg_database_owner`: an owner makes tables in it at once.
+            Kind::Schema if name == schemas::PUBLIC => crate::databases::owner_of(txn.instance())?,
             Kind::Schema => schemas::get(txn, name)?.map(|s| s.owner),
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),

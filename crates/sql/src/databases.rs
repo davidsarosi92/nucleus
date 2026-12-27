@@ -132,10 +132,37 @@ fn put(txn: &mut dyn KvTxn, d: &Database) -> Result<()> {
     Ok(())
 }
 
+/// The keys of a database that is not the server's main one: it seals by
+/// its own, so what is left of one dropped opens with nothing.
+#[derive(Default)]
+pub struct Keys {
+    /// Its secrets' ([`crate::secrets`]).
+    pub secrets: Option<Arc<dyn crate::secrets::Keyring>>,
+    /// Its subjects' ([`crate::subject_keys`]).
+    pub subjects: Option<Arc<dyn crate::subject_keys::SubjectKeys>>,
+    /// Its data keys and the root over them ([`crate::keys`]).
+    pub custody: Option<Arc<dyn crate::keys::Custody>>,
+}
+
+/// A database opened by its [`Host`].
+pub struct Opened {
+    /// Its store.
+    pub kv: Arc<dyn Kv>,
+    /// Its keys.
+    pub keys: Keys,
+}
+
 /// Who keeps the databases' files: the server's edition.
 pub trait Host: Send + Sync {
     /// Opens database `id`, made first if it is `new`.
-    fn open(&self, id: u64, new: bool) -> Result<Arc<dyn Kv>>;
+    fn open(&self, id: u64, new: bool) -> Result<Opened>;
+
+    /// Database `id`, opened, is in its place: what runs on it in the
+    /// background may begin.  (Not before: a store that does not know its
+    /// home has no roles, and one without roles is anybody's.)
+    fn begin(&self, id: u64) {
+        let _ = id;
+    }
 
     /// Ends what runs on database `id` in the background and removes its
     /// files, if it has any.
@@ -176,9 +203,9 @@ pub fn open_all(home: &Arc<dyn Kv>, host: Arc<dyn Host>) -> Result<Vec<(String, 
             continue;
         }
         match host.open(d.id, false) {
-            Ok(kv) => {
-                attach(&kv, home, d.id);
-                stores.insert(d.id, kv);
+            Ok(o) => {
+                stores.insert(d.id, attach(o, home, d.id));
+                host.begin(d.id);
             }
             Err(e) => failed.push((d.name, e)),
         }
@@ -218,6 +245,7 @@ struct Place {
     home: Arc<dyn Kv>,
     /// Its number in the list there.
     id: u64,
+    keys: Arc<Keys>,
 }
 
 /// The place of each such database that is open, by its [`Kv::instance`]
@@ -245,18 +273,23 @@ fn forget(instance: u64) {
 }
 
 /// `kv` is `home`'s database `id`, its server-wide catalog there.
-fn attach(kv: &Arc<dyn Kv>, home: &Arc<dyn Kv>, id: u64) {
+fn attach(opened: Opened, home: &Arc<dyn Kv>, id: u64) -> Arc<dyn Kv> {
+    let kv = opened.kv;
     nucleus_kv::on_close(forget);
     crate::catalog_cache::watch(&**home);
     homes().write().unwrap_or_else(|e| e.into_inner()).insert(
         kv.database_instance(),
         Place {
             home: Arc::clone(home),
+            keys: Arc::new(opened.keys),
             id,
         },
     );
     ANY.store(true, Ordering::Release);
-    enter(kv);
+    enter(&kv);
+    // (What was kept of another's keys is not used for this one's.)
+    crate::subject_keys::changed();
+    kv
 }
 
 /// Notes `kv`, a database or a branch of one, for its transactions to be
@@ -533,8 +566,9 @@ fn create(
     if !made {
         return Ok(());
     }
-    let done = host.open(id, true).and_then(|kv| {
-        attach(&kv, home, id);
+    let done = host.open(id, true).and_then(|o| {
+        let kv = attach(o, home, id);
+        host.begin(id);
         change(home, |txn| {
             let mut d = get(&*txn, name)?.ok_or_else(|| missing(name))?;
             d.state = State::Ready;
@@ -624,6 +658,17 @@ fn drop_database(
     })
 }
 
+/// The keys of the database of `instance`, if it is not a home: the main
+/// one's are the process's.
+pub(crate) fn keys_of(instance: u64) -> Option<Arc<Keys>> {
+    place_of(instance).map(|p| p.keys)
+}
+
+/// The number of the database of `instance`; 0: a home.
+pub(crate) fn number(instance: u64) -> u64 {
+    place_of(instance).map_or(0, |p| p.id)
+}
+
 /// The name of the database of `instance`.
 fn name_of(instance: u64) -> Result<String> {
     let Some(place) = place_of(instance) else {
@@ -642,6 +687,17 @@ pub fn here(txn: &dyn KvTxn) -> Result<String> {
     name_of(txn.instance())
 }
 
+/// The owner of the database of `instance`; `None`: it is a home, the
+/// administrators'.
+pub(crate) fn owner_of(instance: u64) -> Result<Option<String>> {
+    let Some(place) = place_of(instance) else {
+        return Ok(None);
+    };
+    let txn = place.home.begin(TxnOptions::read_only())?;
+    let found = all(&*txn)?.into_iter().find(|d| d.id == place.id);
+    Ok(found.map(|d| d.owner))
+}
+
 /// `current_database()`.
 pub(crate) fn current_name() -> Result<String> {
     name_of(crate::datetime::current_kv().map_or(0, |kv| kv.instance()))
@@ -658,10 +714,7 @@ pub fn unknown(name: &str) -> Error {
 
 /// The open database `name` of `home`'s server, if it is there to enter.
 pub fn named(home: &Arc<dyn Kv>, name: &str) -> Result<Option<Arc<dyn Kv>>> {
-    if servers()
-        .get(&home.database_instance())
-        .is_none_or(|s| s.stores.is_empty())
-    {
+    if !several(home) {
         return Ok(None);
     }
     let found = get(&*home.begin(TxnOptions::read_only())?, name)?;
@@ -740,41 +793,59 @@ pub(crate) fn other(kv: &Arc<dyn Kv>, name: &str) -> Result<Option<Arc<dyn Kv>>>
     }
 }
 
-/// `nc_catalog.databases`: those the current role may enter.
-pub(crate) fn rows(txn: &dyn KvTxn) -> Result<Vec<crate::types::Row>> {
+/// The databases the current role may enter, by name: the main one, the
+/// administrators', as `None`.
+pub fn visible(txn: &dyn KvTxn) -> Result<Vec<(String, Option<Database>)>> {
     use crate::privileges::{CONNECT, Checker, DATABASE, Kind};
-    use crate::types::Value;
-    let current = here(txn)?;
     let checker = Checker::new();
-    let text = |t: String| Value::Text(t);
+    let enters = |name: &str| checker.has(txn, Kind::Database, name, CONNECT, None);
     let mut out = Vec::new();
-    if checker.has(txn, Kind::Database, DATABASE, CONNECT, None)? {
-        out.push(vec![
-            text(DATABASE.into()),
-            Value::Null,
-            Value::Bool(current == DATABASE),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ]);
+    if enters(DATABASE)? {
+        out.push((DATABASE.to_string(), None));
     }
     for d in all(txn)? {
-        if d.state != State::Ready || !checker.has(txn, Kind::Database, &d.name, CONNECT, None)? {
-            continue;
+        if d.state == State::Ready && enters(&d.name)? {
+            out.push((d.name.clone(), Some(d)));
         }
-        out.push(vec![
-            Value::Bool(d.name == current),
-            text(d.owner),
-            text(d.name),
-            d.connection_limit
-                .map_or(Value::Null, |n| Value::Int(i64::from(n))),
-            Value::TimestampTz(d.created),
-            d.comment.map_or(Value::Null, text),
-        ]);
-        // (Name first, as every row above.)
-        out.last_mut().expect("pushed").swap(0, 2);
     }
     Ok(out)
+}
+
+/// Whether `home`'s server has a database beside its main one.
+pub fn several(home: &Arc<dyn Kv>) -> bool {
+    servers()
+        .get(&home.database_instance())
+        .is_some_and(|s| !s.stores.is_empty())
+}
+
+/// `nc_catalog.databases`: those the current role may enter.
+pub(crate) fn rows(txn: &dyn KvTxn) -> Result<Vec<crate::types::Row>> {
+    use crate::types::Value;
+    let current = here(txn)?;
+    let text = |t: Option<String>| t.map_or(Value::Null, Value::Text);
+    Ok(visible(txn)?
+        .into_iter()
+        .map(|(name, d)| {
+            let current = Value::Bool(name == current);
+            let (owner, limit, created, comment) = match d {
+                Some(d) => (
+                    Some(d.owner),
+                    d.connection_limit,
+                    Value::TimestampTz(d.created),
+                    d.comment,
+                ),
+                None => (None, None, Value::Null, None),
+            };
+            vec![
+                Value::Text(name),
+                text(owner),
+                current,
+                limit.map_or(Value::Null, |n| Value::Int(i64::from(n))),
+                created,
+                text(comment),
+            ]
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -800,7 +871,14 @@ mod tests {
     #[test]
     fn roles_are_read_at_home() {
         let (home, other, apart) = (memory(), memory(), memory());
-        attach(&other, &home, 7);
+        let other = attach(
+            Opened {
+                kv: other,
+                keys: Keys::default(),
+            },
+            &home,
+            7,
+        );
         write(&home, |t| {
             roles::put(t, &Role::new("ann")).unwrap();
             roles::put(t, &Role::new("team")).unwrap();
@@ -819,7 +897,14 @@ mod tests {
     #[test]
     fn a_branch_has_its_databases_home() {
         let (home, other) = (memory(), memory());
-        attach(&other, &home, 7);
+        let other = attach(
+            Opened {
+                kv: other,
+                keys: Keys::default(),
+            },
+            &home,
+            7,
+        );
         write(&home, |t| roles::put(t, &Role::new("ann")).unwrap());
         let branch = other.create_branch("trial").unwrap();
         enter(&branch);
@@ -829,7 +914,14 @@ mod tests {
     #[test]
     fn a_closed_database_is_forgotten() {
         let (home, other) = (memory(), memory());
-        attach(&other, &home, 7);
+        let other = attach(
+            Opened {
+                kv: other,
+                keys: Keys::default(),
+            },
+            &home,
+            7,
+        );
         let instance = other.instance();
         assert!(home_of(instance).is_some());
         drop(other);

@@ -192,6 +192,32 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `nc_catalog.schedules`, `nc_catalog.schedule_runs`, the database's
   setting `schedule_history`, `nucleus server --no-schedules`, the
   embedded option `schedules=on`, `nucleus_schedule_runs_total`.
+- Several databases in one server (§M30 A11): `CREATE DATABASE [OWNER]`,
+  `ALTER DATABASE … RENAME TO | OWNER TO | CONNECTION LIMIT`, `COMMENT ON
+  DATABASE`, `DROP DATABASE [WITH (FORCE)]`, `CREATEDB`,
+  `nc_catalog.databases`, `pg_database`; each with its files, log and
+  keys, roles and passwords the server's, rights a database's.  **A new
+  database is closed**, unlike PostgreSQL's: `GRANT CONNECT` lets a role
+  in (`new_database_access`).  Not on a cluster or with replicas yet.  A
+  release before 0.5.0 refuses a server that has had a second database.
+  `docs/databases.md`.
+- **Changed:** once a server has several databases, a PostgreSQL client
+  that names one that is not there is refused (`3D000`); the user's name
+  and `postgres`, clients' defaults, still mean the main one, as every
+  name does on a server with one database.
+- Where administrators log in from: the server's setting `superuser_from`
+  (`local`, networks, `any`), `--superuser-from`,
+  `NUCLEUS_SUPERUSER_FROM`.  **Changed:** a database claimed by `nucleus
+  init`, `nucleus service install` or an installer has `local`: its
+  administrators log in on that machine only (or through an SSH tunnel);
+  one that is there keeps `any`.
+- `nucleus admin add | password <dir> <name>`: the way back in when no
+  administrator can log in, on a stopped server's directory.
+- `REPLICATION` for roles: a replica or a cluster's node no longer needs an
+  administrator's login.
+- **Fixed:** `pg_roles.rolcreatedb` said no for a role that may.
+- The page cache takes memory for its bookkeeping as it fills: an empty
+  server with `--cache 8GB` used 334 MB, now 31 MB.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

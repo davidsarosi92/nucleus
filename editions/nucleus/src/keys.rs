@@ -43,8 +43,14 @@ impl keyring::ProviderHandle for Opened {
     }
 }
 
+/// `key`, held in this process, as a root.
+pub fn held(key: nucleus_crypto::keys::Key, describe: &str) -> Root {
+    let root = nucleus_crypto::keys::LocalRoot::new(key, "database", describe);
+    Root::Provider(Arc::new(Opened(Arc::new(root))))
+}
+
 /// The key options given.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct KeyOptions {
     root: Option<Root>,
     old_files: Option<OldFiles>,
@@ -161,11 +167,22 @@ impl KeyOptions {
 pub fn open_database(
     dir: &str,
     settings: &Settings,
+    opts: nucleus_kv::Options,
+) -> Result<nucleus_kv::Database, String> {
+    open_database_with(dir, dir, settings, opts)
+}
+
+/// [`open_database`], its keys kept as `keys_at`'s: a server's other
+/// databases (PLAN.md §M30 A11) are inside its directory, their keys are not.
+pub fn open_database_with(
+    dir: &str,
+    keys_at: &str,
+    settings: &Settings,
     mut opts: nucleus_kv::Options,
 ) -> Result<nucleus_kv::Database, String> {
     let platform: Arc<dyn nucleus_platform::Platform> =
         Arc::new(nucleus_platform::real::RealPlatform::new().map_err(|e| format!("{dir}: {e}"))?);
-    let ring = Keyring::before_open(dir, settings.clone(), platform);
+    let ring = Keyring::before_open(keys_at, settings.clone(), platform);
     let encrypted = nucleus_kv::is_encrypted(dir).map_err(|e| format!("{dir}: {e}"))?;
     let key = if ring.has("data")? {
         ring.dek("data", false)?
@@ -245,6 +262,23 @@ pub fn install(
     finish_rotations(&ring, kv, &subjects)?;
     nucleus_sql::keys::set_custody(Some(ring.clone() as Arc<dyn nucleus_sql::keys::Custody>));
     Ok(ring)
+}
+
+/// The keys of a database of a server's beside its main one, kept as
+/// `keys_at`'s ([`install`] is the main one's).
+pub fn of_database(
+    keys_at: &str,
+    kv: &Arc<dyn Kv>,
+    settings: Settings,
+) -> Result<nucleus_sql::databases::Keys, String> {
+    let ring = Arc::new(Keyring::new(keys_at, settings, Arc::clone(kv)));
+    let subjects = subject_keys(&ring, kv, keyring::beside(keys_at, "subject-keys"))?;
+    let keys = nucleus_sql::databases::Keys {
+        secrets: Some(Arc::new(SecretsKey(Arc::clone(&ring)))),
+        subjects: Some(subjects),
+        custody: Some(ring),
+    };
+    Ok(keys)
 }
 
 /// Finishes the rotations of data keys begun before (§M14.30 K1e): what

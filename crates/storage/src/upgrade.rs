@@ -507,11 +507,16 @@ impl Status {
         opts: &UpgradeOptions,
     ) -> Result<String, String> {
         let (have, build) = (self.versions.level, opts.level());
-        self.versions
-            .check_up_to(build)
-            .map_err(|e| e.to_string())?;
-        if have == build {
-            return Ok(format!("at level {have}, this build's: nothing to upgrade"));
+        match opts.target_level {
+            Some(to) => self.versions.check_up_to(to),
+            None => self.versions.check(),
+        }
+        .map_err(|e| e.to_string())?;
+        // (Above it: a server's with several databases.)
+        if have >= build {
+            return Ok(format!(
+                "at level {have}, which this build reads and writes: nothing to upgrade"
+            ));
         }
         if let Some(why) = &opts.held_by {
             return Err(format!(

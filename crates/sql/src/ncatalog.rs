@@ -134,6 +134,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("inherit", B),
             ("createrole", B),
             ("createdb", B),
+            ("replication", B),
             ("connection_limit", I),
             ("has_password", B),
             ("valid_until", DataType::TimestampTz),
@@ -1256,6 +1257,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     Value::Bool(r.inherit),
                     Value::Bool(r.createrole),
                     Value::Bool(r.createdb),
+                    Value::Bool(r.replication),
                     r.connection_limit
                         .map_or(Value::Null, |n| Value::Int(i64::from(n))),
                     Value::Bool(r.password.is_some()),
@@ -1873,7 +1875,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         "keys" if crate::access::current().superuser => {
             // The key hierarchy (PLAN.md §M14.30 K1): ids, custody, where,
             // when made — never a key.  Empty without a custody installed.
-            if let Some(c) = crate::keys::custody() {
+            if let Some(c) = crate::keys::custody_of(txn.instance()) {
                 for k in c
                     .list()
                     .map_err(|e| Error::prerequisite(format!("keys: {e}")))?

@@ -1267,7 +1267,10 @@ impl Store {
         // level given explicitly to a file from before levels (1).
         {
             let v = crate::compat::Versions::read(|i| pager.meta(i));
-            v.check_up_to(opts.upgrade.level())?;
+            match opts.upgrade.target_level {
+                Some(to) => v.check_up_to(to)?,
+                None => v.check()?,
+            }
             pager.set_meta(crate::compat::META_LEVEL, u64::from(v.level))?;
             pager.set_meta(crate::compat::META_OPENED_BY, crate::compat::this_release())?;
         }

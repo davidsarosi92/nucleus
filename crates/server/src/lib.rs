@@ -670,7 +670,7 @@ pub fn reseal(kv: &Arc<dyn Kv>, go_on: &mut dyn FnMut() -> bool) -> Result<bool,
     if st != nucleus_kv::Rekey::Idle {
         return Ok(false);
     }
-    if let Some(c) = nucleus_sql::keys::custody()
+    if let Some(c) = nucleus_sql::keys::custody_of(kv.instance())
         && c.rotating("data")?
     {
         c.retire("data")?;

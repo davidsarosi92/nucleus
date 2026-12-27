@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use nucleus_kv::{Database, Kv, Options, TxnOptions};
 use nucleus_sql::access::Context;
-use nucleus_sql::databases::{Host, named, open_all};
+use nucleus_sql::databases::{Host, Keys, Opened, named, open_all};
+use nucleus_sql::secrets::{StaticKey, set_keyring};
 use nucleus_sql::{Error, Output, Result, Session, Value};
 
 /// Databases in memory, kept through a "restart" of the server.
@@ -25,7 +26,7 @@ fn memory() -> Arc<dyn Kv> {
 }
 
 impl Host for Memory {
-    fn open(&self, id: u64, new: bool) -> Result<Arc<dyn Kv>> {
+    fn open(&self, id: u64, new: bool) -> Result<Opened> {
         if *self.fails.lock().unwrap() {
             return Err(Error::internal("the disk is full"));
         }
@@ -35,6 +36,13 @@ impl Host for Memory {
         }
         all.get(&id)
             .cloned()
+            .map(|kv| Opened {
+                kv,
+                keys: Keys {
+                    secrets: Some(Arc::new(StaticKey([id as u8; 32]))),
+                    ..Keys::default()
+                },
+            })
             .ok_or_else(|| Error::internal("no such files"))
     }
 
@@ -348,4 +356,37 @@ fn what_was_cut_short_is_cleared_away() {
     run(&mut root, "CREATE DATABASE shop");
     let mut hall = s.enter("root", "hall");
     assert!(rows(&mut hall, "SELECT * FROM kept").is_empty());
+}
+
+/// A secret is sealed by its database's own key: the record moved into
+/// another does not open there.
+#[test]
+fn secrets_are_sealed_by_their_databases_key() {
+    set_keyring(Some(Arc::new(StaticKey([0xAA; 32]))));
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(&mut root, "CREATE DATABASE a; CREATE DATABASE b");
+    let stores = ["a", "b"].map(|d| named(&s.home, d).unwrap().unwrap());
+    let reveal = |kv: &Arc<dyn Kv>| {
+        let txn = kv.begin(TxnOptions::read_only()).unwrap();
+        nucleus_sql::secrets::reveal(&*txn, "api").map(|r| r.expose().to_string())
+    };
+    run(
+        &mut s.enter("root", "a"),
+        "CREATE SECRET api VALUE 'Badacsony'",
+    );
+    assert_eq!(reveal(&stores[0]).unwrap(), "Badacsony");
+    let key = b"\x00\x14api";
+    let record = stores[0]
+        .begin(TxnOptions::read_only())
+        .unwrap()
+        .get(key)
+        .unwrap()
+        .unwrap();
+    for other in [&stores[1], &s.home] {
+        let mut txn = other.begin(TxnOptions::default()).unwrap();
+        txn.put(key, &record).unwrap();
+        txn.commit().unwrap();
+        assert!(reveal(other).is_err());
+    }
 }

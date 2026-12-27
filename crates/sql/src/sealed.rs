@@ -92,8 +92,8 @@ fn subject_columns(txn: &dyn KvTxn, t: &Table) -> Result<Vec<usize>> {
     )))
 }
 
-fn store() -> Result<Arc<dyn subject_keys::SubjectKeys>> {
-    subject_keys::subject_keys().ok_or_else(|| {
+fn store(txn: &dyn KvTxn) -> Result<Arc<dyn subject_keys::SubjectKeys>> {
+    subject_keys::of(txn.instance()).ok_or_else(|| {
         Error::prerequisite(
             "a sealed table's rows are sealed under their subjects' keys, and no store of \
              subject keys is set (nucleus_sql::subject_keys::set_subject_keys)",
@@ -223,16 +223,16 @@ fn chunks_prefix(t: &Table, pk: &[u8]) -> Vec<u8> {
 /// subject, or one forgotten after the writer's snapshot (`40001`: it
 /// runs again and finds the rows gone).
 fn keys_for(txn: &dyn KvTxn, t: &Table, row: &Row) -> Result<(Vec<KeyId>, Rc<aes::Key>)> {
-    let store = store()?;
+    let store = store(txn)?;
     let cols = subject_columns(txn, t)?;
-    let pepper = match kept(|k| k.pepper) {
+    let pepper = match kept(txn, |k| k.pepper) {
         Some(p) => p,
         None => {
             let p = store
                 .pepper(true)
                 .map_err(Error::io)?
                 .ok_or_else(|| Error::internal("no pepper made"))?;
-            kept(|k| k.pepper = Some(p));
+            kept(txn, |k| k.pepper = Some(p));
             p
         }
     };
@@ -242,11 +242,11 @@ fn keys_for(txn: &dyn KvTxn, t: &Table, row: &Row) -> Result<(Vec<KeyId>, Rc<aes
             continue;
         }
         let text = subject_text(v);
-        let id = match kept(|k| k.ids.get(&text).copied()) {
+        let id = match kept(txn, |k| k.ids.get(&text).copied()) {
             Some(id) => id,
             None => {
                 let id = subject_keys::id(&pepper, &text);
-                kept(|k| {
+                kept(txn, |k| {
                     if k.ids.len() >= KEPT_SETS {
                         k.ids.clear();
                     }
@@ -273,7 +273,7 @@ fn keys_for(txn: &dyn KvTxn, t: &Table, row: &Row) -> Result<(Vec<KeyId>, Rc<aes
     // Which subjects' users hold their keys (known not to, kept).
     let mut held: Vec<Option<(KeyId, Vec<u8>)>> = vec![None; ids.len()];
     let unknown: Vec<usize> = (0..ids.len())
-        .filter(|&i| !kept(|k| k.plain.contains(&ids[i])))
+        .filter(|&i| !kept(txn, |k| k.plain.contains(&ids[i])))
         .collect();
     if !unknown.is_empty() {
         let asked: Vec<Id> = unknown.iter().map(|&i| ids[i]).collect();
@@ -282,7 +282,7 @@ fn keys_for(txn: &dyn KvTxn, t: &Table, row: &Row) -> Result<(Vec<KeyId>, Rc<aes
             match h {
                 Some(h) => held[i] = Some(h),
                 None => {
-                    kept(|k| k.plain.insert(ids[i]));
+                    kept(txn, |k| k.plain.insert(ids[i]));
                 }
             }
         }
@@ -327,11 +327,11 @@ fn keys_for(txn: &dyn KvTxn, t: &Table, row: &Row) -> Result<(Vec<KeyId>, Rc<aes
         )));
     }
     let kid_bytes = kids.concat();
-    let aes = match kept(|k| k.by_kids.get(&kid_bytes).cloned().flatten()) {
+    let aes = match kept(txn, |k| k.by_kids.get(&kid_bytes).cloned().flatten()) {
         Some(a) => a,
         None => {
             let a = Rc::new(row_key(&data_key(&keys)));
-            kept(|k| k.keep(kid_bytes, Some(Rc::clone(&a))));
+            kept(txn, |k| k.keep(kid_bytes, Some(Rc::clone(&a))));
             a
         }
     };
@@ -444,6 +444,8 @@ fn presented(id: &Id) -> Option<[u8; 32]> {
 #[derive(Default)]
 struct Kept {
     epoch: u64,
+    /// Whose keys they are ([`crate::databases::number`]).
+    database: u64,
     pepper: Option<Key>,
     /// Subjects' ids by their text.
     ids: HashMap<String, Id>,
@@ -470,13 +472,15 @@ thread_local! {
     static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
 }
 
-fn kept<T>(f: impl FnOnce(&mut Kept) -> T) -> T {
+fn kept<T>(txn: &dyn KvTxn, f: impl FnOnce(&mut Kept) -> T) -> T {
     let now = subject_keys::epoch();
+    let database = crate::databases::number(txn.instance());
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
-        if k.epoch != now {
+        if k.epoch != now || k.database != database {
             *k = Kept {
                 epoch: now,
+                database,
                 ..Kept::default()
             };
         }
@@ -497,7 +501,7 @@ fn seal(txn: &dyn KvTxn, t: &Table, key: &[u8], row: &Row) -> Result<(Vec<u8>, V
     let cols = subject_columns(txn, t)?;
     let subjects: Row = cols.iter().map(|&c| row[c].clone()).collect();
     let mut who = crate::encoding::encode_row(&subjects);
-    let who_tag = aes::seal_in_place(&*who_key()?, &nonce, key, &mut who);
+    let who_tag = aes::seal_in_place(&*who_key(txn)?, &nonce, key, &mut who);
     who.extend_from_slice(&who_tag);
     let who_len = u16::try_from(who.len()).map_err(|_| too_long(t))?;
     let mut out = Vec::with_capacity(3 + 16 * kids.len() + aes::NONCE_LEN + 6 + who.len() + len);
@@ -539,15 +543,15 @@ enum Opened {
 fn open(txn: &dyn KvTxn, t: &Table, key: &[u8], stored: &[u8]) -> Result<Opened> {
     let h = header(stored)?;
     let kid_bytes = &h.raw[3..3 + 16 * h.kids.len()];
-    let aes_key = match kept(|k| k.by_kids.get(kid_bytes).cloned()) {
+    let aes_key = match kept(txn, |k| k.by_kids.get(kid_bytes).cloned()) {
         Some(a) => a,
         None => {
-            let store = store()?;
+            let store = store(txn)?;
             let got = store.open(&h.kids).map_err(Error::io)?;
             if got.iter().all(Option::is_some) {
                 let keys: Vec<Key> = got.into_iter().flatten().collect();
                 let a = Some(Rc::new(row_key(&data_key(&keys))));
-                kept(|k| k.keep(kid_bytes.to_vec(), a.clone()));
+                kept(txn, |k| k.keep(kid_bytes.to_vec(), a.clone()));
                 a
             } else {
                 let held = store.held(&h.kids).map_err(Error::io)?;
@@ -572,7 +576,7 @@ fn open(txn: &dyn KvTxn, t: &Table, key: &[u8], stored: &[u8]) -> Result<Opened>
                 }
                 if gone {
                     if !any_held {
-                        kept(|k| k.keep(kid_bytes.to_vec(), None));
+                        kept(txn, |k| k.keep(kid_bytes.to_vec(), None));
                     }
                     return Ok(Opened::Gone);
                 }
@@ -581,7 +585,7 @@ fn open(txn: &dyn KvTxn, t: &Table, key: &[u8], stored: &[u8]) -> Result<Opened>
                 }
                 let a = Some(Rc::new(row_key(&data_key(&keys))));
                 if !any_held {
-                    kept(|k| k.keep(kid_bytes.to_vec(), a.clone()));
+                    kept(txn, |k| k.keep(kid_bytes.to_vec(), a.clone()));
                 }
                 a
             }
@@ -665,11 +669,11 @@ fn read(
 /// with the subjects' keys, outside the data and its backups, so a backup
 /// alone does not say whose rows it holds, while the database can always
 /// tell (as its subject index does) without the subjects' keys.
-fn who_key() -> Result<Rc<aes::Key>> {
-    if let Some(k) = kept(|k| k.who.clone()) {
+fn who_key(txn: &dyn KvTxn) -> Result<Rc<aes::Key>> {
+    if let Some(k) = kept(txn, |k| k.who.clone()) {
         return Ok(k);
     }
-    let pepper = store()?
+    let pepper = store(txn)?
         .pepper(true)
         .map_err(Error::io)?
         .ok_or_else(|| Error::internal("no pepper made"))?;
@@ -677,7 +681,7 @@ fn who_key() -> Result<Rc<aes::Key>> {
         &pepper,
         b"nucleus sealed row subjects 1",
     )));
-    kept(|kept| kept.who = Some(Rc::clone(&k)));
+    kept(txn, |kept| kept.who = Some(Rc::clone(&k)));
     Ok(k)
 }
 
@@ -692,7 +696,7 @@ fn who_of(
     cols: &[usize],
 ) -> Result<Option<Row>> {
     let h = header(stored)?;
-    let store = store()?;
+    let store = store(txn)?;
     let open = store.open(&h.kids).map_err(Error::io)?;
     if open.iter().any(Option::is_none) {
         let held = store.held(&h.kids).map_err(Error::io)?;
@@ -704,10 +708,9 @@ fn who_of(
             return Ok(None);
         }
     }
-    let _ = txn;
     let mut who = h.who[..h.who.len() - aes::TAG_LEN].to_vec();
     let tag: [u8; aes::TAG_LEN] = h.who[h.who.len() - aes::TAG_LEN..].try_into().expect("16");
-    if !aes::open_in_place(&*who_key()?, &h.nonce, key, &mut who, &tag) {
+    if !aes::open_in_place(&*who_key(txn)?, &h.nonce, key, &mut who, &tag) {
         return Err(Error::internal(format!(
             "{}: a sealed row's subjects do not open (altered, or moved)",
             t.name

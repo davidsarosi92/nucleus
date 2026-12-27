@@ -83,6 +83,12 @@ pub const TSQUERY: i64 = 3615;
 const ROLE: &str = "nucleus";
 const DATABASE_OID: i64 = 16_383;
 
+/// The oid of a database beside the main one: of its number, past those of
+/// tables.
+fn database_oid(d: &nucleus_sql::ext::databases::Database) -> i64 {
+    3_000_000_000 + (d.id % 1_000_000_000) as i64
+}
+
 const B: DataType = DataType::Bool;
 const I: DataType = DataType::BigInt;
 const F: DataType = DataType::Float;
@@ -2054,6 +2060,7 @@ fn data_type_name(c: &Column) -> String {
 fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
     let short = DEFS[k].name;
     let def = def_table(k);
+    let here = nucleus_sql::ext::databases::here(txn)?;
     let tables = catalog::tables(txn)?;
     let r = |vals: &[(&str, Value)]| row(&def, vals);
     let mut out = Vec::new();
@@ -2104,7 +2111,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 let updatable = views::updatable(txn, registry, &v)?;
                 let written = || text(if updatable { "YES" } else { "NO" });
                 out.push(r(&[
-                    ("table_catalog", text("nucleus")),
+                    ("table_catalog", text(&here)),
                     ("table_schema", text(schemas::schema_of(&v.name))),
                     ("table_name", text(schemas::plain(&v.name))),
                     ("view_definition", text(view_def(txn, &v)?)),
@@ -2200,11 +2207,11 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     let opt = |s: &Option<String>| s.clone().map_or(Value::Null, text);
                     let schema = || text(schemas::schema_of(&g.table));
                     out.push(r(&[
-                        ("trigger_catalog", text("nucleus")),
+                        ("trigger_catalog", text(&here)),
                         ("trigger_schema", schema()),
                         ("trigger_name", text(g.name.clone())),
                         ("event_manipulation", text(e.word())),
-                        ("event_object_catalog", text("nucleus")),
+                        ("event_object_catalog", text(&here)),
                         ("event_object_schema", schema()),
                         ("event_object_table", text(schemas::plain(&g.table))),
                         ("action_order", int(beside.count() as i64)),
@@ -2651,14 +2658,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 let main = s.info.branch == nucleus_kv::MAIN_BRANCH;
                 out.push(r(&[
                     ("datid", int(DATABASE_OID)),
-                    (
-                        "datname",
-                        text(if main {
-                            nucleus_server::DATABASE_NAME
-                        } else {
-                            &s.info.branch
-                        }),
-                    ),
+                    ("datname", text(if main { &here } else { &s.info.branch })),
                     ("pid", int(i64::from(pid(s.info.id)))),
                     ("usesysid", int(role_oid(&s.info.session_user))),
                     ("usename", text(&s.info.session_user)),
@@ -2712,9 +2712,9 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("rolsuper", Value::Bool(role.superuser)),
                     ("rolinherit", Value::Bool(role.inherit)),
                     ("rolcreaterole", Value::Bool(role.createrole)),
-                    ("rolcreatedb", Value::Bool(role.superuser)),
+                    ("rolcreatedb", Value::Bool(role.superuser || role.createdb)),
                     ("rolcanlogin", Value::Bool(role.login)),
-                    ("rolreplication", Value::Bool(false)),
+                    ("rolreplication", Value::Bool(role.replication)),
                     (
                         "rolconnlimit",
                         int(role.connection_limit.map_or(-1, i64::from)),
@@ -2740,21 +2740,27 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "pg_database" => {
-            out.push(r(&[
-                ("oid", int(DATABASE_OID)),
-                ("datname", text("nucleus")),
-                ("datdba", int(OWNER)),
-                ("encoding", int(6)),
-                ("datlocprovider", text("c")),
-                ("datistemplate", Value::Bool(false)),
-                ("datallowconn", Value::Bool(true)),
-                ("datconnlimit", int(-1)),
-                ("datfrozenxid", int(0)),
-                ("datminmxid", int(1)),
-                ("dattablespace", int(1663)),
-                ("datcollate", text("C")),
-                ("datctype", text("C")),
-            ]));
+            for (name, d) in nucleus_sql::ext::databases::visible(txn)? {
+                let limit = d.as_ref().and_then(|d| d.connection_limit);
+                out.push(r(&[
+                    ("oid", int(d.as_ref().map_or(DATABASE_OID, database_oid))),
+                    ("datname", text(&name)),
+                    (
+                        "datdba",
+                        int(d.as_ref().map_or(OWNER, |d| role_oid(&d.owner))),
+                    ),
+                    ("encoding", int(6)),
+                    ("datlocprovider", text("c")),
+                    ("datistemplate", Value::Bool(false)),
+                    ("datallowconn", Value::Bool(true)),
+                    ("datconnlimit", int(limit.map_or(-1, i64::from))),
+                    ("datfrozenxid", int(0)),
+                    ("datminmxid", int(1)),
+                    ("dattablespace", int(1663)),
+                    ("datcollate", text("C")),
+                    ("datctype", text("C")),
+                ]));
+            }
         }
         "pg_tablespace" => {
             for (oid, name) in [(1663, "pg_default"), (1664, "pg_global")] {
@@ -2833,7 +2839,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     _ => 64,
                 };
                 out.push(r(&[
-                    ("sequence_catalog", text("nucleus")),
+                    ("sequence_catalog", text(&here)),
                     ("sequence_schema", text(schemas::schema_of(&s.name))),
                     ("sequence_name", text(schemas::plain(&s.name))),
                     ("data_type", text(sequences::type_word(s.ty))),
@@ -2888,7 +2894,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         "schemata" => {
             for ns in namespaces(txn)? {
                 out.push(r(&[
-                    ("catalog_name", text("nucleus")),
+                    ("catalog_name", text(&here)),
                     ("schema_name", text(ns.name)),
                     ("schema_owner", text(ns.owner)),
                 ]));
@@ -2897,7 +2903,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         "tables" => {
             for t in &tables {
                 out.push(r(&[
-                    ("table_catalog", text("nucleus")),
+                    ("table_catalog", text(&here)),
                     ("table_schema", text(schemas::schema_of(&t.name))),
                     ("table_name", text(schemas::plain(&t.name))),
                     ("table_type", text("BASE TABLE")),
@@ -2907,7 +2913,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
             for v in views::all(txn)? {
                 out.push(r(&[
-                    ("table_catalog", text("nucleus")),
+                    ("table_catalog", text(&here)),
                     ("table_schema", text(schemas::schema_of(&v.name))),
                     ("table_name", text(schemas::plain(&v.name))),
                     ("table_type", text("VIEW")),
@@ -2924,7 +2930,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
             for d in DEFS {
                 out.push(r(&[
-                    ("table_catalog", text("nucleus")),
+                    ("table_catalog", text(&here)),
                     ("table_schema", text(ns_name(d.ns).expect("known"))),
                     ("table_name", text(d.name)),
                     (
@@ -3074,15 +3080,15 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 let udt = info_type(result_oid(&f), f.domain.as_deref());
                 let returned = |v: Value| if function { v } else { Value::Null };
                 out.push(r(&[
-                    ("specific_catalog", text("nucleus")),
+                    ("specific_catalog", text(&here)),
                     ("specific_schema", text(schemas::schema_of(&f.name))),
                     ("specific_name", text(specific(&f))),
-                    ("routine_catalog", text("nucleus")),
+                    ("routine_catalog", text(&here)),
                     ("routine_schema", text(schemas::schema_of(&f.name))),
                     ("routine_name", text(schemas::plain(&f.name))),
                     ("routine_type", text(f.kind.word().to_uppercase())),
                     ("data_type", returned(text(udt.0))),
-                    ("type_udt_catalog", returned(text("nucleus"))),
+                    ("type_udt_catalog", returned(text(&here))),
                     ("type_udt_schema", returned(text(udt.1))),
                     ("type_udt_name", returned(text(udt.2))),
                     ("dtd_identifier", returned(text("0"))),
@@ -3117,7 +3123,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 for (i, a) in f.args.iter().enumerate() {
                     let udt = info_type(type_oid(a.ty), a.domain.as_deref());
                     out.push(r(&[
-                        ("specific_catalog", text("nucleus")),
+                        ("specific_catalog", text(&here)),
                         ("specific_schema", text(schemas::schema_of(&f.name))),
                         ("specific_name", text(specific(&f))),
                         ("ordinal_position", int(i as i64 + 1)),
@@ -3133,7 +3139,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         ("as_locator", text("NO")),
                         ("parameter_name", a.name.clone().map_or(Value::Null, text)),
                         ("data_type", text(udt.0)),
-                        ("udt_catalog", text("nucleus")),
+                        ("udt_catalog", text(&here)),
                         ("udt_schema", text(udt.1)),
                         ("udt_name", text(udt.2)),
                         ("dtd_identifier", text((i + 1).to_string())),
@@ -3158,7 +3164,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 };
                 let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
                 out.push(r(&[
-                    ("domain_catalog", text("nucleus")),
+                    ("domain_catalog", text(&here)),
                     ("domain_schema", text(schemas::schema_of(&name))),
                     ("domain_name", text(schemas::plain(&name))),
                     (
@@ -3186,7 +3192,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     let oid = type_oid(*ty);
                     let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
                     out.push(r(&[
-                        ("table_catalog", text("nucleus")),
+                        ("table_catalog", text(&here)),
                         ("table_schema", text(schemas::schema_of(&v.name))),
                         ("table_name", text(schemas::plain(&v.name))),
                         ("column_name", text(name.clone())),
@@ -3214,7 +3220,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     let (oid, _) = type_of(col);
                     let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
                     out.push(r(&[
-                        ("table_catalog", text("nucleus")),
+                        ("table_catalog", text(&here)),
                         ("table_schema", text(schemas::schema_of(&t.name))),
                         ("table_name", text(schemas::plain(&t.name))),
                         ("column_name", text(col.name.clone())),
@@ -3241,7 +3247,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         ),
                         (
                             "domain_catalog",
-                            col.domain.as_ref().map_or(Value::Null, |_| text("nucleus")),
+                            col.domain.as_ref().map_or(Value::Null, |_| text(&here)),
                         ),
                         (
                             "domain_schema",
@@ -3285,10 +3291,10 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     _ => "FOREIGN KEY",
                 };
                 let common = [
-                    ("constraint_catalog", text("nucleus")),
+                    ("constraint_catalog", text(&here)),
                     ("constraint_schema", text(schemas::schema_of(&c.table.name))),
                     ("constraint_name", text(c.name.clone())),
-                    ("table_catalog", text("nucleus")),
+                    ("table_catalog", text(&here)),
                     ("table_schema", text(schemas::schema_of(&c.table.name))),
                     ("table_name", text(schemas::plain(&c.table.name))),
                 ];

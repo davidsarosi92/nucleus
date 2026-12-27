@@ -45,6 +45,8 @@ pub struct Role {
     pub createrole: bool,
     /// May make databases ([`crate::databases`]).
     pub createdb: bool,
+    /// May log in as a replica or a cluster's node.
+    pub replication: bool,
     /// The most sessions it may have at once (`None`: no limit).
     pub connection_limit: Option<u32>,
     /// Its password's SCRAM-SHA-256 verifier (`None`: no password).
@@ -63,6 +65,7 @@ impl Role {
             inherit: true,
             createrole: false,
             createdb: false,
+            replication: false,
             connection_limit: None,
             password: None,
             valid_until: None,
@@ -75,7 +78,8 @@ impl Role {
             | u8::from(self.login) << 1
             | u8::from(self.inherit) << 2
             | u8::from(self.createrole) << 3
-            | u8::from(self.createdb) << 4;
+            | u8::from(self.createdb) << 4
+            | u8::from(self.replication) << 5;
         w.u8(VERSION)
             .str(&self.name)
             .u8(flags)
@@ -111,6 +115,7 @@ impl Role {
             inherit: flags & 4 != 0,
             createrole: flags & 8 != 0,
             createdb: flags & 16 != 0,
+            replication: flags & 32 != 0,
             connection_limit,
             password,
             valid_until,
@@ -431,6 +436,13 @@ fn apply(txn: &mut dyn KvTxn, role: &mut Role, options: &[RoleOption]) -> Result
                     }
                 }
                 role.createdb = *b;
+            }
+            RoleOption::Replication(b) => {
+                // It reads everything, past every grant.
+                if *b && !role.replication && !access::current().superuser {
+                    return Err(denied("giving REPLICATION needs a superuser"));
+                }
+                role.replication = *b;
             }
             RoleOption::ConnectionLimit(n) => role.connection_limit = *n,
             RoleOption::Password(None) => role.password = None,
@@ -859,6 +871,9 @@ pub fn set_role(txn: &dyn KvTxn, login: &access::Who, role: Option<&str>) -> Res
             "role \"{}\" is not a member of role \"{role}\"",
             login.session_user
         )));
+    }
+    if r.superuser && !crate::superusers::admitted(txn, &login.context)? {
+        return Err(crate::superusers::refused("42501", role, &login.context));
     }
     Ok(access::Who {
         reach: Default::default(),

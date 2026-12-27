@@ -135,7 +135,7 @@ fn upgrade_status_and_check() {
                 .unwrap();
         p.set_meta(
             nucleus_storage::compat::META_LEVEL,
-            u64::from(nucleus_storage::compat::LEVEL) + 1,
+            u64::from(nucleus_storage::compat::READS) + 1,
         )
         .unwrap();
         p.set_meta(
@@ -3208,4 +3208,223 @@ fn a_server_from_its_settings_file_and_its_conflicts() {
     assert!(second.contains("in use by another process"), "{second}");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Several databases in one server (PLAN.md §M30 A11): each with its files
+/// and its keys, there after a hard stop and after the root key was
+/// changed, encrypted as the main one is, and gone with all it had.
+#[test]
+fn several_databases_in_a_server() {
+    let root = temp_dir("databases");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.join("db");
+    let d = dir.to_str().unwrap();
+    let init = [("NUCLEUS_PASSWORD".to_string(), "pw".to_string())];
+    let (ok, out) = nucleus_with(&["init", d, "--user", "root"], "", &init);
+    assert!(ok, "{out}");
+    let (ok, out) = nucleus(&["keys", d, "encrypt"], "");
+    assert!(ok, "{out}");
+    let start = || {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["server", d, "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let line = listening_line(server.stderr.take().unwrap());
+        let addr = line
+            .split_whitespace()
+            .find(|w| w.starts_with("127.0.0.1:"))
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+            .to_string();
+        (server, addr)
+    };
+    let sql = |addr: &str, user: &str, database: &str, text: &str| {
+        nucleus(
+            &[
+                "sql",
+                "-h",
+                addr,
+                "-U",
+                user,
+                "--password",
+                "pw",
+                "-d",
+                database,
+                "-c",
+                text,
+            ],
+            "",
+        )
+    };
+    let beside = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("db.db-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let stop = |mut server: std::process::Child| {
+        server.kill().unwrap();
+        server.wait().unwrap();
+    };
+
+    let (server, addr) = start();
+    let (ok, out) = sql(
+        &addr,
+        "root",
+        "nucleus",
+        "CREATE ROLE ann LOGIN PASSWORD 'pw'; CREATE ROLE bob LOGIN PASSWORD 'pw'",
+    );
+    assert!(ok, "{out}");
+    for name in ["shop", "other"] {
+        let (ok, out) = sql(
+            &addr,
+            "root",
+            "nucleus",
+            &format!("CREATE DATABASE {name} OWNER ann"),
+        );
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = sql(
+        &addr,
+        "ann",
+        "shop",
+        "CREATE TABLE t (x text); INSERT INTO t VALUES ('Tihanyi'); \
+         CREATE SECRET k VALUE 'v'",
+    );
+    assert!(ok, "{out}");
+    // Closed by default: as one that is not there.
+    let (ok, closed) = sql(&addr, "bob", "shop", "SELECT 1");
+    let (_, missing) = sql(&addr, "bob", "nope", "SELECT 1");
+    assert!(!ok && closed.contains("3D000"), "{closed}");
+    let shape = |s: &str, addr: &str, name: &str| s.replace(addr, "").replace(name, "");
+    assert_eq!(
+        shape(&closed, &addr, "\"shop\""),
+        shape(&missing, &addr, "\"nope\"")
+    );
+    let (ok, out) = sql(&addr, "ann", "other", "SELECT * FROM t");
+    assert!(!ok && out.contains("42P01"), "{out}");
+    stop(server);
+    assert!(files_holding(&root, b"Tihanyi").is_empty());
+
+    let (ok, out) = nucleus(&["upgrade", d, "check"], "");
+    assert!(ok && out.contains("nothing to upgrade"), "{out}");
+
+    // Another root key: the databases' keyrings still open.
+    let (ok, out) = nucleus(&["keys", d, "rotate-root", "--to-managed-root"], "");
+    assert!(ok, "{out}");
+    let (server, addr) = start();
+    let (ok, out) = sql(
+        &addr,
+        "ann",
+        "shop",
+        "SELECT x, current_database() FROM t; CREATE SECRET k2 VALUE 'w'",
+    );
+    assert!(
+        ok && out.contains("Tihanyi") && out.contains("shop"),
+        "{out}"
+    );
+    let keyrings = beside();
+    assert_eq!(keyrings.len(), 2, "{keyrings:?}");
+    let (ok, out) = sql(&addr, "root", "nucleus", "DROP DATABASE shop");
+    assert!(ok, "{out}");
+    assert_eq!(beside().len(), 1);
+    assert_eq!(std::fs::read_dir(dir.join("databases")).unwrap().count(), 1);
+    let (ok, out) = sql(&addr, "ann", "shop", "SELECT 1");
+    assert!(!ok && out.contains("3D000"), "{out}");
+    stop(server);
+
+    // One whose files are gone does not keep the server from starting.
+    std::fs::remove_dir_all(dir.join("databases")).unwrap();
+    let (server, addr) = start();
+    let (ok, out) = sql(&addr, "root", "nucleus", "SELECT 1");
+    assert!(ok, "{out}");
+    let (ok, out) = sql(&addr, "ann", "other", "SELECT 1");
+    assert!(!ok, "{out}");
+    stop(server);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `nucleus admin`: another administrator, another password, on the
+/// directory of a stopped server alone; recorded.
+#[test]
+fn access_lost_and_regained() {
+    let dir = temp_dir("admin");
+    let d = dir.to_str().unwrap();
+    let pw = |p: &str| [("NUCLEUS_PASSWORD".to_string(), p.to_string())];
+    let (ok, out) = nucleus_with(&["init", d, "--user", "root"], "", &pw("lost"));
+    assert!(ok && out.contains("superuser_from"), "{out}");
+    let (ok, out) = nucleus(
+        &[
+            "sql",
+            d,
+            "-c",
+            "SELECT value FROM nc_catalog.database_settings WHERE name = 'superuser_from'; \
+             CREATE ROLE bob LOGIN PASSWORD 'pw'",
+        ],
+        "",
+    );
+    assert!(ok && out.contains("local"), "{out}");
+    for (args, why) in [
+        (["add", d, "root"], "already"),
+        (["password", d, "nobody"], "no role"),
+        (["password", d, "bob"], "not an administrator"),
+        (["add", "/nowhere/at/all", "x"], "no database"),
+    ] {
+        let (ok, out) = nucleus_with(&["admin", args[0], args[1], args[2]], "", &pw("new"));
+        assert!(!ok && out.contains(why), "{out}");
+    }
+    let (ok, out) = nucleus_with(&["admin", "password", d, "root"], "", &pw("found"));
+    assert!(ok, "{out}");
+    let (ok, out) = nucleus(&["admin", "add", d, "second"], "\n");
+    assert!(ok && out.contains("shown this once"), "{out}");
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+        .args(["server", d, "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = listening_line(server.stderr.take().unwrap());
+    let addr = line
+        .split_whitespace()
+        .find(|w| w.starts_with("127.0.0.1:"))
+        .unwrap()
+        .to_string();
+    let login = |password: &str| {
+        nucleus(
+            &[
+                "sql",
+                "-h",
+                &addr,
+                "-U",
+                "root",
+                "--password",
+                password,
+                "-c",
+                "SELECT count(*) AS changed FROM nc_catalog.audit WHERE detail LIKE '%ROLE%root%'",
+            ],
+            "",
+        )
+    };
+    assert!(!login("lost").0);
+    let (ok, out) = login("found");
+    assert!(ok, "{out}");
+    // Not while a server runs on it.
+    let (ok, out) = nucleus_with(&["admin", "password", d, "root"], "", &pw("x"));
+    assert!(!ok && out.contains("stopped"), "{out}");
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let (ok, out) = nucleus(
+        &[
+            "sql",
+            d,
+            "-c",
+            "SELECT kind, detail FROM nc_catalog.audit ORDER BY seq",
+        ],
+        "",
+    );
+    assert!(ok && out.contains("ALTER ROLE"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

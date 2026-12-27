@@ -100,6 +100,14 @@ impl Page {
         page
     }
 
+    /// No page: what a frame of the cache holds whose memory was given
+    /// back.  Nothing reads it.
+    pub(crate) fn hollow() -> Self {
+        Self {
+            mem: Mem::Own(Box::default()),
+        }
+    }
+
     /// A page holding `bytes` (a whole page, as read from the file).
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         assert_eq!(bytes.len(), PAGE_SIZE, "a page is {PAGE_SIZE} bytes");

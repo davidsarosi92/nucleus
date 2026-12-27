@@ -319,6 +319,12 @@ pub const KNOWN: &[Known] = &[
         check: closed_or_open,
     },
     Known {
+        name: crate::superusers::SETTING,
+        default: "any",
+        description: "where administrators log in from: local (this machine), networks besides (local, 10.0.5.0/24), or any",
+        check: crate::superusers::check,
+    },
+    Known {
         name: "login_lock_failures",
         default: "10",
         description: "failed logins in a row after which a role is locked for login_lock_time",
@@ -332,9 +338,26 @@ pub const KNOWN: &[Known] = &[
     },
 ];
 
+/// The settings that say what a database reaches outside it, and what is
+/// recorded of it: not its owner's to change.
+const AN_ADMINISTRATORS: [&str; 11] = [
+    "audit_statements",
+    "audit_retention",
+    "audit_roles",
+    "audit_tables",
+    "audit_sources",
+    "monitor_roles",
+    "foreign_secrets",
+    "model_urls",
+    "external_roots",
+    "external_urls",
+    ROUTINE_REACH,
+];
+
 /// The settings about roles and logins, which the main database keeps for
 /// the server.
-const OF_THE_SERVER: [&str; 5] = [
+const OF_THE_SERVER: [&str; 6] = [
+    crate::superusers::SETTING,
     "password_min_length",
     "password_lifetime",
     "login_lock_failures",
@@ -394,12 +417,23 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<(&'static Known, String, bool)>> {
 
 /// `ALTER DATABASE … SET name = value` (`None`: `RESET`).
 pub fn set(txn: &mut dyn KvTxn, database: &str, name: &str, value: Option<&str>) -> Result<()> {
-    crate::access::require_superuser("ALTER DATABASE … SET")?;
     let here = crate::databases::here(&*txn)?;
+    let owns = here == database
+        && crate::privileges::Checker::new().owns(
+            &*txn,
+            crate::privileges::Kind::Database,
+            database,
+        )?;
+    if !owns {
+        crate::access::require_superuser("ALTER DATABASE … SET")?;
+    }
     if database != here {
         return Err(crate::databases::missing(database));
     }
     let k = known(name)?;
+    if AN_ADMINISTRATORS.contains(&name) {
+        crate::access::require_superuser(&format!("setting \"{name}\""))?;
+    }
     if here != crate::privileges::DATABASE && OF_THE_SERVER.contains(&name) {
         return Err(Error::invalid_parameter(format!(
             "\"{name}\" is the server's, not a database's: set it on \"{}\"",
@@ -411,6 +445,9 @@ pub fn set(txn: &mut dyn KvTxn, database: &str, name: &str, value: Option<&str>)
             let v = (k.check)(v).map_err(|e| {
                 Error::invalid_parameter(format!("invalid value for \"{name}\": {}", e.message))
             })?;
+            if name == crate::superusers::SETTING {
+                crate::superusers::may_set(&v)?;
+            }
             txn.put(&key(name), v.as_bytes())?;
         }
         None => txn.delete(&key(name))?,

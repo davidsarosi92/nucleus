@@ -76,6 +76,9 @@ struct Frame {
     /// Moved by every write latch taken and every page put in it: a
     /// thread's copy of its page is good while it is the same.
     version: AtomicU64,
+    /// Its page's memory was given back ([`BufferPool::trim`]): it takes
+    /// memory again with the next page put in it.
+    hollow: AtomicBool,
 }
 
 /// [`Frame::owner`] of a frame that holds no page.
@@ -91,6 +94,7 @@ impl Frame {
             unshare: AtomicBool::new(false),
             owner: AtomicU64::new(NONE),
             version: AtomicU64::new(0),
+            hollow: AtomicBool::new(false),
         }
     }
 }
@@ -131,7 +135,18 @@ struct Shard {
     /// while it changes, or one gone stale, is caught by the frame's
     /// owner, and a page not found is looked for under the lock.  A page
     /// id or a frame too large to encode is not entered.
-    index: Box<[AtomicU64]>,
+    ///
+    /// Made as the shard fills, each twice the one before, the last of
+    /// two entries a frame: `now` is the one in use.
+    indexes: Box<[std::sync::OnceLock<Box<[AtomicU64]>>]>,
+    now: AtomicUsize,
+}
+
+/// Entries of a shard's first index.
+const FIRST_INDEX: usize = 256;
+
+fn index_of(entries: usize) -> Box<[AtomicU64]> {
+    (0..entries).map(|_| AtomicU64::new(EMPTY)).collect()
 }
 
 const EMPTY: u64 = 0;
@@ -139,9 +154,41 @@ const GONE: u64 = u64::MAX;
 const FRAME_BITS: u32 = 24;
 
 impl Shard {
-    /// Where `id`'s probe starts.
-    fn home(&self, id: PageId) -> usize {
-        (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) as usize) & (self.index.len() - 1)
+    /// One of the frames `start..end`.
+    fn new(start: usize, end: usize) -> Self {
+        let most = (2 * (end - start)).next_power_of_two();
+        let first = most.min(FIRST_INDEX);
+        let indexes = (0..=(most / first).ilog2())
+            .map(|_| std::sync::OnceLock::new())
+            .collect::<Box<[_]>>();
+        let _ = indexes[0].set(index_of(first));
+        Shard {
+            inner: RwLock::new(Inner {
+                start,
+                end,
+                table: HashMap::default(),
+                ids: Vec::new(),
+                free_frames: Vec::new(),
+                hand: start,
+                gone: 0,
+                limit: end - start,
+            }),
+            start,
+            indexes,
+            now: AtomicUsize::new(0),
+        }
+    }
+
+    /// The index in use.
+    fn index(&self) -> &[AtomicU64] {
+        self.indexes[self.now.load(Ordering::Acquire)]
+            .get()
+            .map_or(&[], |i| i)
+    }
+
+    /// Where `id`'s probe starts in an index of `len`.
+    fn home(id: PageId, len: usize) -> usize {
+        (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) as usize) & (len - 1)
     }
 
     /// The entry of `id`, `None` if it cannot have one.
@@ -153,11 +200,12 @@ impl Shard {
 
     /// The frame the index says holds `id`, without the lock.
     fn find(&self, id: PageId) -> Option<usize> {
+        let index = self.index();
         let key = id.0.wrapping_add(1);
-        let mask = self.index.len() - 1;
-        let mut at = self.home(id);
-        for _ in 0..self.index.len() {
-            let e = self.index[at].load(Ordering::Acquire);
+        let mask = index.len() - 1;
+        let mut at = Self::home(id, index.len());
+        for _ in 0..index.len() {
+            let e = index[at].load(Ordering::Acquire);
             if e == EMPTY {
                 return None;
             }
@@ -169,21 +217,39 @@ impl Shard {
         None
     }
 
-    /// Enters `id` in `frame`; the lock held for writing.
+    /// Enters `id`, in the table already, in `frame`; the lock held for
+    /// writing.
     fn enter(&self, inner: &mut Inner, id: PageId, frame: usize) {
-        let Some(e) = self.entry(id, frame) else {
+        let now = self.now.load(Ordering::Relaxed);
+        // A quarter full: the next one, twice as large, made from the table (a
+        // hit in the old one meanwhile is caught by the frame's owner).
+        if 4 * (inner.table.len() + inner.gone) > self.index().len() && now + 1 < self.indexes.len()
+        {
+            let next = self.indexes[now + 1].get_or_init(|| index_of(2 * self.index().len()));
+            inner.gone = 0;
+            for (&i, &f) in &inner.table {
+                self.enter_in(next, i, f);
+            }
+            self.now.store(now + 1, Ordering::Release);
             return;
+        }
+        if self.enter_in(self.index(), id, frame) {
+            inner.gone -= 1;
+        }
+    }
+
+    /// Enters `id` in `index`; whether in a [`GONE`] mark's place.
+    fn enter_in(&self, index: &[AtomicU64], id: PageId, frame: usize) -> bool {
+        let Some(e) = self.entry(id, frame) else {
+            return false;
         };
-        let mask = self.index.len() - 1;
-        let mut at = self.home(id);
+        let mask = index.len() - 1;
+        let mut at = Self::home(id, index.len());
         loop {
-            let old = self.index[at].load(Ordering::Relaxed);
+            let old = index[at].load(Ordering::Relaxed);
             if old == EMPTY || old == GONE {
-                if old == GONE {
-                    inner.gone -= 1;
-                }
-                self.index[at].store(e, Ordering::Release);
-                return;
+                index[at].store(e, Ordering::Release);
+                return old == GONE;
             }
             at = (at + 1) & mask;
         }
@@ -191,16 +257,17 @@ impl Shard {
 
     /// Takes `id` out; the lock held for writing.
     fn leave(&self, inner: &mut Inner, id: PageId) {
+        let index = self.index();
         let key = id.0.wrapping_add(1);
-        let mask = self.index.len() - 1;
-        let mut at = self.home(id);
-        for _ in 0..self.index.len() {
-            let e = self.index[at].load(Ordering::Relaxed);
+        let mask = index.len() - 1;
+        let mut at = Self::home(id, index.len());
+        for _ in 0..index.len() {
+            let e = index[at].load(Ordering::Relaxed);
             if e == EMPTY {
                 break;
             }
             if e != GONE && e >> FRAME_BITS == key {
-                self.index[at].store(GONE, Ordering::Release);
+                index[at].store(GONE, Ordering::Release);
                 inner.gone += 1;
                 break;
             }
@@ -208,14 +275,13 @@ impl Shard {
         }
         // Too many marks lengthen the probes: entered again from the table
         // (a hit meanwhile may miss, and is looked for under the lock).
-        if inner.gone > self.index.len() / 4 {
-            for e in &*self.index {
+        if inner.gone > index.len() / 4 {
+            for e in index {
                 e.store(EMPTY, Ordering::Release);
             }
             inner.gone = 0;
-            let pages: Vec<(PageId, usize)> = inner.table.iter().map(|(&i, &f)| (i, f)).collect();
-            for (i, f) in pages {
-                self.enter(inner, i, f);
+            for (&i, &f) in &inner.table {
+                self.enter_in(index, i, f);
             }
         }
     }
@@ -265,17 +331,36 @@ struct Inner {
     start: usize,
     end: usize,
     table: HashMap<PageId, usize, PageHash>,
-    /// By frame, less `start`.
+    /// By frame, less `start`: of those used so far.
     ids: Vec<Option<PageId>>,
+    /// Those used before that hold no page now.
     free_frames: Vec<usize>,
     hand: usize,
     /// [`GONE`] marks in the shard's index.
     gone: usize,
+    /// Frames it may hold pages in ([`BufferPool::set_limit`]).
+    limit: usize,
 }
 
 impl Inner {
     fn id(&mut self, frame: usize) -> &mut Option<PageId> {
         &mut self.ids[frame - self.start]
+    }
+
+    /// Frames holding a page.
+    fn used(&self) -> usize {
+        self.ids.len() - self.free_frames.len()
+    }
+
+    /// A frame holding none, if there is one: one used before first.
+    fn free(&mut self) -> Option<usize> {
+        self.free_frames.pop().or_else(|| {
+            let frame = self.start + self.ids.len();
+            (frame < self.end).then(|| {
+                self.ids.push(None);
+                frame
+            })
+        })
     }
 }
 
@@ -317,6 +402,12 @@ const MAX_SHARDS: usize = 16;
 /// 1 MiB.
 const RUN_PAGES: usize = 128;
 
+/// Frames a shard keeps however low the pool's limit.
+const MIN_SHARD_LIMIT: usize = 16;
+
+/// Pages [`BufferPool::trim`] evicts under one hold of a shard's lock.
+const TRIM_AT_ONCE: usize = 64;
+
 /// Pages read at once ahead of a scan ([`BufferPool::read_ahead`]): 128 KiB.
 pub const READ_AHEAD: usize = 16;
 
@@ -339,12 +430,78 @@ pub struct PoolStats {
 /// takes what is left (issue #11/#13, [`crate::lsm`]'s `BlockCache`).
 pub(crate) static FRAME_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// What a pool sharing its memory with others used of it, for [`share`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Use {
+    /// Pages in memory.
+    pub pages: usize,
+    /// Pages asked for since the last time.
+    pub asked: u64,
+    /// Those of them read from the file.
+    pub missed: u64,
+}
+
+/// Shares `total` frames out among pools by what they use: each may grow
+/// while there is room; where there is not, the memory goes by how much
+/// each is asked for, none getting more than it can use (weighted max-min
+/// fairness, "water-filling").  One not asked for keeps what it holds
+/// until another needs it.  The limits together are `total` at most,
+/// unless `total` is less than `least` for each.
+pub fn share(total: usize, least: usize, pools: &[Use]) -> Vec<usize> {
+    // What each could use now: past what it holds only if it reads.
+    let wants: Vec<usize> = pools
+        .iter()
+        .map(|p| {
+            let more = if p.missed == 0 {
+                0
+            } else {
+                p.pages / 2 + least
+            };
+            (p.pages + more).max(least)
+        })
+        .collect();
+    let mut out = vec![least; pools.len()];
+    let mut left = total.saturating_sub(least * pools.len());
+    let mut open: Vec<usize> = (0..pools.len()).filter(|&i| wants[i] > least).collect();
+    let weigh = |i: usize| u128::from(pools[i].asked) + 1;
+    while left > 0 && !open.is_empty() {
+        let weights: u128 = open.iter().map(|&i| weigh(i)).sum();
+        let part = |i: usize| (left as u128 * weigh(i) / weights) as usize;
+        // Those whose part is all they want get that; the others share
+        // what is left again, or, none being satisfied, take their parts.
+        let (full, rest): (Vec<usize>, Vec<usize>) =
+            open.iter().partition(|&&i| part(i) >= wants[i] - out[i]);
+        if full.is_empty() {
+            let parts: Vec<usize> = rest.iter().map(|&i| part(i)).collect();
+            for (&i, p) in rest.iter().zip(parts) {
+                out[i] += p;
+            }
+            return out;
+        }
+        for i in full {
+            left -= wants[i] - out[i];
+            out[i] = wants[i];
+        }
+        open = rest;
+    }
+    // Room for all: the rest to each alike.
+    let each = left / pools.len().max(1);
+    out.iter().map(|o| o + each).collect()
+}
+
+/// Frames whose places are made at once.
+const CHUNK: usize = 256;
+
+/// The places of [`CHUNK`] frames.
+type Chunk = std::sync::OnceLock<Box<[std::sync::OnceLock<Frame>]>>;
+
 /// A page cache over a [`Pager`].
 pub struct BufferPool {
     pager: Arc<Pager>,
-    /// Each made when first used, so a large pool costs nothing until it
-    /// fills.
-    frames: Box<[std::sync::OnceLock<Frame>]>,
+    /// Each made when first used, and their places [`CHUNK`] at a time, so
+    /// a large pool costs nothing until it fills.
+    frames: Box<[Chunk]>,
+    capacity: usize,
     /// Locked for reading to find a page and pin it (a hit), for writing
     /// to change what the shard holds.
     shards: Box<[Shard]>,
@@ -373,7 +530,7 @@ pub struct BufferPool {
 impl std::fmt::Debug for BufferPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BufferPool")
-            .field("frames", &self.frames.len())
+            .field("frames", &self.capacity)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
@@ -382,6 +539,7 @@ impl std::fmt::Debug for BufferPool {
 /// A pinned page.  Unpins on drop.
 pub struct PageRef<'a> {
     pool: &'a BufferPool,
+    at: &'a Frame,
     frame: usize,
     id: PageId,
 }
@@ -420,7 +578,7 @@ impl<'a> PageRef<'a> {
     }
 
     fn frame(&self) -> &'a Frame {
-        self.pool.frame(self.frame)
+        self.at
     }
 }
 
@@ -440,31 +598,17 @@ impl BufferPool {
     /// A pool of `capacity` frames (at least 1) over `pager`.
     pub fn new(pager: Arc<Pager>, capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        let frames = (0..capacity).map(|_| std::sync::OnceLock::new()).collect();
+        let frames = (0..capacity.div_ceil(CHUNK))
+            .map(|_| Chunk::new())
+            .collect();
         let n = (capacity / SHARD_FRAMES).clamp(1, MAX_SHARDS);
         let shards = (0..n)
-            .map(|i| {
-                let (start, end) = (capacity * i / n, capacity * (i + 1) / n);
-                Shard {
-                    inner: RwLock::new(Inner {
-                        start,
-                        end,
-                        table: HashMap::default(),
-                        ids: vec![None; end - start],
-                        free_frames: (start..end).rev().collect(),
-                        hand: start,
-                        gone: 0,
-                    }),
-                    start,
-                    index: (0..(2 * (end - start)).next_power_of_two())
-                        .map(|_| AtomicU64::new(EMPTY))
-                        .collect(),
-                }
-            })
+            .map(|i| Shard::new(capacity * i / n, capacity * (i + 1) / n))
             .collect();
         Self {
             pager,
             frames,
+            capacity,
             shards,
             uid: POOLS.fetch_add(1, Ordering::Relaxed),
             hits: Stripes::new(),
@@ -481,9 +625,23 @@ impl BufferPool {
         &self.pager
     }
 
+    /// The place of frame `i`.
+    fn place(&self, i: usize) -> &std::sync::OnceLock<Frame> {
+        let chunk = self.frames[i / CHUNK].get_or_init(|| {
+            let n = (self.capacity - i / CHUNK * CHUNK).min(CHUNK);
+            (0..n).map(|_| std::sync::OnceLock::new()).collect()
+        });
+        &chunk[i % CHUNK]
+    }
+
+    /// Frame `i`, if it was made.
+    fn made(&self, i: usize) -> Option<&Frame> {
+        self.frames.get(i / CHUNK)?.get()?[i % CHUNK].get()
+    }
+
     /// Frame `i`, made on first use.
     fn frame(&self, i: usize) -> &Frame {
-        self.frames[i].get_or_init(|| {
+        self.place(i).get_or_init(|| {
             FRAME_BYTES.fetch_add(PAGE_SIZE, Ordering::Relaxed);
             Frame::new(Page::new(PageType::UNUSED))
         })
@@ -494,12 +652,15 @@ impl BufferPool {
     /// a start every frame a cold scan fills is a first use.
     fn put(&self, i: usize, page: Page) -> &Frame {
         let mut page = Some(page);
-        let f = self.frames[i].get_or_init(|| {
+        let f = self.place(i).get_or_init(|| {
             FRAME_BYTES.fetch_add(PAGE_SIZE, Ordering::Relaxed);
             Frame::new(page.take().expect("not taken yet"))
         });
         if let Some(page) = page {
             *f.page.write().unwrap_or_else(|e| e.into_inner()) = page;
+            if f.hollow.swap(false, Ordering::Relaxed) {
+                FRAME_BYTES.fetch_add(PAGE_SIZE, Ordering::Relaxed);
+            }
         }
         f.unshare.store(false, Ordering::Relaxed);
         f
@@ -507,12 +668,63 @@ impl BufferPool {
 
     /// Number of frames.
     pub fn capacity(&self) -> usize {
-        self.frames.len()
+        self.capacity
     }
 
-    /// The frames made so far: each is made when a page first takes it.
+    /// The frames that take memory: each from when a page first takes it.
     pub fn frames_made(&self) -> usize {
-        self.frames.iter().filter(|f| f.get().is_some()).count()
+        self.frames
+            .iter()
+            .filter_map(|c| c.get())
+            .flat_map(|c| c.iter())
+            .filter_map(|f| f.get())
+            .filter(|f| !f.hollow.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// Lets it hold pages in `frames` frames at most, from its capacity
+    /// down: what several databases' pools share out among them (PLAN.md
+    /// §M30 A11).  Those past the limit go with [`trim`](Self::trim); until
+    /// then a page read takes another's place.
+    pub fn set_limit(&self, frames: usize) {
+        for shard in &*self.shards {
+            let mut inner = shard.write().unwrap_or_else(|e| e.into_inner());
+            let n = inner.end - inner.start;
+            // (Rounded up; a few at least, for the pages an operation pins.)
+            let part = (frames as u128 * n as u128).div_ceil(self.capacity as u128) as usize;
+            inner.limit = part.max(MIN_SHARD_LIMIT).min(n);
+        }
+    }
+
+    /// Gives back the memory of pages past the limit, the least used
+    /// first, and of the frames that hold none.
+    pub fn trim(&self) -> Result<()> {
+        for shard in &*self.shards {
+            loop {
+                // A few at a time: others wait for the shard meanwhile.
+                let mut inner = shard.write().unwrap_or_else(|e| e.into_inner());
+                let over = inner.used().saturating_sub(inner.limit);
+                for _ in 0..over.min(TRIM_AT_ONCE) {
+                    match self.evict(&mut inner)? {
+                        Some(frame) => inner.free_frames.push(frame),
+                        // The rest are pinned: another time.
+                        None => break,
+                    }
+                }
+                for &frame in &inner.free_frames {
+                    if let Some(f) = self.made(frame)
+                        && !f.hollow.swap(true, Ordering::Relaxed)
+                    {
+                        *f.page.write().unwrap_or_else(|e| e.into_inner()) = Page::hollow();
+                        FRAME_BYTES.fetch_sub(PAGE_SIZE, Ordering::Relaxed);
+                    }
+                }
+                if over <= TRIM_AT_ONCE {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The counters so far.
@@ -548,7 +760,7 @@ impl BufferPool {
         self.pinned(f, frame, id)
     }
 
-    fn pinned(&self, f: &Frame, frame: usize, id: PageId) -> PageRef<'_> {
+    fn pinned<'a>(&'a self, f: &'a Frame, frame: usize, id: PageId) -> PageRef<'a> {
         // Written only when it changes: a hot page's frame is not written
         // by every thread that pins it.
         if !f.referenced.load(Ordering::Relaxed) {
@@ -562,6 +774,7 @@ impl BufferPool {
         }
         PageRef {
             pool: self,
+            at: f,
             frame,
             id,
         }
@@ -570,7 +783,7 @@ impl BufferPool {
     /// Page `id` pinned if the shard's index finds it — no lock taken.
     fn hit(&self, shard: &Shard, id: PageId) -> Option<PageRef<'_>> {
         let frame = shard.find(id)?;
-        let f = self.frames.get(frame)?.get()?;
+        let f = self.made(frame)?;
         f.pins.fetch_add(1, Ordering::SeqCst);
         if f.owner.load(Ordering::SeqCst) != id.0 {
             // Emptied, or another page's now.
@@ -628,7 +841,7 @@ impl BufferPool {
                 return None;
             }
             let page = e.page.as_deref()?;
-            let f = self.frames.get(e.frame)?.get()?;
+            let f = self.made(e.frame)?;
             if f.owner.load(Ordering::Acquire) != id.0
                 || f.version.load(Ordering::Acquire) != e.version
             {
@@ -871,14 +1084,29 @@ impl BufferPool {
 
     /// A frame for a new page: a free one, else a clock victim.
     fn victim(&self, inner: &mut Inner) -> Result<usize> {
-        if let Some(frame) = inner.free_frames.pop() {
+        if inner.used() < inner.limit
+            && let Some(frame) = inner.free()
+        {
             return Ok(frame);
         }
-        let (start, end) = (inner.start, inner.end);
+        if let Some(frame) = self.evict(inner)? {
+            return Ok(frame);
+        }
+        // All pinned: past the limit rather than fail.
+        inner.free().ok_or(Error::PoolExhausted)
+    }
+
+    /// Takes the page out of a frame the clock chooses; `None`: all are
+    /// pinned.
+    fn evict(&self, inner: &mut Inner) -> Result<Option<usize>> {
+        let (start, end) = (inner.start, inner.start + inner.ids.len());
         // Two sweeps: the first may only clear reference bits.
         for _ in 0..2 * (end - start) {
-            let frame = inner.hand;
-            inner.hand = if frame + 1 == end { start } else { frame + 1 };
+            let frame = if inner.hand < end { inner.hand } else { start };
+            inner.hand = frame + 1;
+            let Some(id) = *inner.id(frame) else {
+                continue;
+            };
             let f = self.frame(frame);
             if f.pins.load(Ordering::Acquire) != 0 {
                 continue;
@@ -886,9 +1114,6 @@ impl BufferPool {
             if f.referenced.swap(false, Ordering::Relaxed) {
                 continue;
             }
-            let id = inner
-                .id(frame)
-                .expect("a frame outside the free list holds a page");
             // A hit pins without the lock: once emptied, none can.
             if !self.empty(frame, id) {
                 continue;
@@ -907,9 +1132,9 @@ impl BufferPool {
             self.shard(id).leave(inner, id);
             *inner.id(frame) = None;
             self.evictions.fetch_add(1, Ordering::Relaxed);
-            return Ok(frame);
+            return Ok(Some(frame));
         }
-        Err(Error::PoolExhausted)
+        Ok(None)
     }
 
     /// Writes every dirty page to the pager.  Pages stay cached.

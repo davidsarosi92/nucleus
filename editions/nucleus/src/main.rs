@@ -3,9 +3,11 @@
 
 //! The `nucleus` command-line tool.
 
+mod admin;
 mod branch;
 mod cluster;
 mod codegen;
+mod databases;
 mod dump;
 mod init;
 mod keys;
@@ -26,9 +28,15 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   nucleus --version
-  nucleus init <dir> [--user <name>] the database's first administrator (default
+  nucleus init <dir> [--user <name>] [--superuser-from local|<networks>|any]
+                                    the database's first administrator (default
                                     admin), the password from NUCLEUS_PASSWORD
-                                    or standard input
+                                    or standard input; administrators log in from
+                                    this machine only, unless told
+  nucleus admin add <dir> <name>    another administrator, for access lost: the
+                                    server stopped, on its own machine
+  nucleus admin password <dir> <name>
+                                    another password for an administrator, so too
   nucleus kv <dir> get <key>
   nucleus kv <dir> put <key> <value>
   nucleus kv <dir> delete <key>
@@ -104,7 +112,7 @@ usage:
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--mcp-allow-writes] [--mcp-memory] [--mcp-allow-erasure] [--mcp-origin <origin> …]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
-                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--no-schedules] [--log-queries]
+                     [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--superuser-from local|<networks>|any (or NUCLEUS_SUPERUSER_FROM)] [--no-schedules] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
                      [--oidc-issuer <url> --oidc-audience <name> [--oidc-jwks <file>]
                       [--oidc-user-claim <claim>] [--oidc-role-claim <claim>]]
@@ -390,7 +398,7 @@ fn main() -> ExitCode {
     // (not a database named `--help`).
     if matches!(
         args.first().map(String::as_str),
-        Some("init" | "kv" | "server" | "restore" | "keys" | "branch" | "upgrade")
+        Some("init" | "admin" | "kv" | "server" | "restore" | "keys" | "branch" | "upgrade")
     ) && matches!(args.get(1).map(String::as_str), Some("--help" | "-h"))
     {
         print!("{USAGE}");
@@ -422,6 +430,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("init") => init::run(&args[1..]),
+        Some("admin") => admin::run(&args[1..]),
         Some("kv") => kv::run(&args[1..]),
         Some("sql") => sql::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
