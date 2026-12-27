@@ -87,6 +87,7 @@ refused, naming both, and older ones still read:
 | cluster node records | disk | 2 | `crates/raft/src/driver.rs` |
 | PKCS #11 key blobs | disk | 1 | `modules/pkcs11/src/lib.rs` |
 | query fragments | wire | 2 | `crates/sql/src/fragment.rs` |
+| the bridge to ODBC drivers | wire | 1 | `modules/odbc-fdw/src/wire.rs` |
 
 ## Modules
 

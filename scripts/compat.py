@@ -169,6 +169,7 @@ FORMATS = [
     ("cluster node records", "disk", "crates/raft/src/driver.rs", r"NODE_RECORD_VERSION"),
     ("PKCS #11 key blobs", "disk", "modules/pkcs11/src/lib.rs", r"BLOB_VERSION"),
     ("query fragments", "wire", "crates/sql/src/fragment.rs", r"VERSION|AGGREGATING"),
+    ("the bridge to ODBC drivers", "wire", "modules/odbc-fdw/src/wire.rs", r"VERSION"),
 ]
 # Version constants that are no format's (`check` fails on one in neither
 # list, so a new format is not left out).

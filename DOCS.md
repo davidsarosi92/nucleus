@@ -5005,7 +5005,7 @@ of unknown tables or indexes).
 ### 8.3 Parser (`lexer`, `parser`, `ast`)
 
 How deep a statement may nest is bounded (`parser::MAX_NESTING`, 1000;
-500 in WebAssembly, where the host's stack bounds it too): every stage
+450 in WebAssembly, where the host's stack bounds it too): every stage
 after the parser walks the statement by recursion, so its tree's height
 bounds the stack they take.  A level of an expression counts 1 —
 parentheses, operators chained (`a OR b OR …`), casts, subscripts,
@@ -5014,6 +5014,9 @@ stack; past it the statement fails with `54001`.  Threads that run
 statements (sessions, parallel workers) have
 `nucleus_platform::SESSION_STACK`, 16 MB (8 MB on 32-bit, 128 MB in a debug build), which the
 deepest statement allowed fits in (about 6 MB measured).
+
+> **Changed in 0.5.0.** In WebAssembly a statement nests 450 levels deep at
+> most; before, 500.
 
 Statements: `CREATE TABLE [IF NOT EXISTS]` (column constraints `PRIMARY
 KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `REFERENCES`; table

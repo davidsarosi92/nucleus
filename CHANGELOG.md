@@ -94,6 +94,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - A server given an empty `NUCLEUS_PASSWORD` and `--insecure` beyond
   loopback does not start on an unclaimed database; its password was the
   default one.
+- In WebAssembly a statement nests 450 levels deep at most, 500 before: the
+  deepest came within 6 % of the stack a browser gives.
 - A Helm chart (`packaging/helm/nucleus`, §M30 B4): a single server or a
   cluster of three nodes or more, with TLS, health checks, and the
   Prometheus Operator's scrape job and alerts, and one key for the

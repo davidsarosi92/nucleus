@@ -279,9 +279,9 @@ const RESERVED: &[&str] = &[
 /// [`nucleus_platform::SESSION_STACK`] of stack for it.  In WebAssembly
 /// the host's own stack bounds it too (a browser's is about 1 MB, which
 /// the deepest statements of 850 levels exhausted once its code was
-/// optimized): there it is 500.
+/// optimized; the deepest of 490 took 922 KB of 984 KB): there it is 450.
 pub const MAX_NESTING: usize = if cfg!(target_family = "wasm") {
-    500
+    450
 } else {
     1000
 };

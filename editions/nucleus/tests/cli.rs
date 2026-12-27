@@ -3264,6 +3264,21 @@ fn two_databases_joined_in_a_server_as_it_comes() {
          FROM t JOIN shop.public.t USING (id)",
     );
     assert!(ok && out.contains("here+Tihanyi"), "{out}");
+    // An attached server of the database's name: its tables have two parts,
+    // the database's three.
+    let port = addr.rsplit_once(':').unwrap().1;
+    let (ok, out) = sql(
+        "nucleus",
+        &format!(
+            "CREATE SECRET pw VALUE 'pw'; \
+             CREATE SERVER far FOREIGN DATA WRAPPER nucleus \
+                 OPTIONS (host '127.0.0.1', port '{port}', dbname 'nucleus', tls 'off'); \
+             CREATE USER MAPPING FOR CURRENT_USER SERVER far OPTIONS (user 'root', secret 'pw'); \
+             ATTACH SERVER far AS shop; \
+             SELECT a.x || '+' || b.x FROM shop.t a, shop.public.t b"
+        ),
+    );
+    assert!(ok && out.contains("here+Tihanyi"), "{out}");
     let (ok, out) = sql("nucleus", "SELECT t.x FROM t, shop.public.t");
     assert!(!ok && out.contains("42P09"), "{out}");
     // From one to the other in the shell; a script stops where it cannot.
