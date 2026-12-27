@@ -105,6 +105,7 @@ step() {
 }
 
 step "format" cargo fmt --all --check
+step "format (fuzz)" cargo fmt --manifest-path fuzz/Cargo.toml --check
 step "lints (this machine)" cargo clippy --locked --workspace --all-targets -- -D warnings
 step "module boundaries" python3 scripts/check-boundaries.py
 step "provenance" python3 scripts/provenance.py check
