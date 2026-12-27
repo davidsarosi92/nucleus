@@ -377,6 +377,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
   (docs/databases.md).
 - `nucleus server --announce`: found on the local network by DNS-SD, saying
   no more than the protocol's answer to who it is.  Off unless asked for.
+- A cluster's node that is stopped closes its free connections to the others.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

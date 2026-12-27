@@ -475,6 +475,11 @@ impl KvNode {
         self.stop.stop();
         self.host.stop_shared();
         self.stop_collector();
+        // Its free connections to the others closed: each is a thread there.
+        for peer in lock(&self.pool).values_mut() {
+            peer.live = peer.live.saturating_sub(peer.idle.len());
+            peer.idle.clear();
+        }
     }
 
     /// Its collector's end waited for: it holds the node's store open.
@@ -780,12 +785,16 @@ impl KvNode {
         };
         match answer {
             Ok(r) => {
-                // Kept for the next forward.
-                lock(&self.pool)
-                    .entry(address.to_string())
-                    .or_default()
-                    .idle
-                    .push(client);
+                // Kept for the next forward (looked at with the pool held,
+                // so that `stop` leaves none).
+                let mut pool = lock(&self.pool);
+                let peer = pool.entry(address.to_string()).or_default();
+                if self.stop.stopped() {
+                    peer.live = peer.live.saturating_sub(1);
+                } else {
+                    peer.idle.push(client);
+                }
+                drop(pool);
                 self.freed.notify_one();
                 Ok(r)
             }
