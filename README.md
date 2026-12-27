@@ -13,7 +13,7 @@ databases glued together.  A row, its embedding, its text index and the
 change feed that follows it all commit in the same transaction and obey
 the same roles and row-level security.  It speaks its own protocol, with
 drivers for Rust, Python, JavaScript/TypeScript, Java (JDBC too), C, C++,
-Swift and Dart/Flutter, and Hibernate (Spring Boot, JPA) and Django
+Go, .NET, Swift and Dart/Flutter, and Hibernate (Spring Boot, JPA) and Django
 on top.
 PostgreSQL's and MongoDB's wire protocols are optional modules, so `psql`,
 pgvector's clients and `mongosh` work too.  The same engine also runs
@@ -46,14 +46,21 @@ inside a program, a browser page or a phone app.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL, as in
   PostgreSQL, and **schedules** that run them at their times.  See
   [`docs/procedures.md`](docs/procedures.md).
+- **Several databases in one server**, each closed until its owner lets
+  a role in, and read together in one query (`shop.public.orders`).  See
+  [`docs/databases.md`](docs/databases.md).
+- **Other systems' tables**: another nucleus, PostgreSQL, Parquet, CSV and
+  JSON files or addresses, queried as one's own.
 - **Time and branches**: reading the whole database as of a past time,
   and copy-on-write branches made in constant time.
 - **Operations**: online schema changes, migrations, incremental and
   encrypted backups with point-in-time restore, and encryption at rest
   with KMS or HSM keys.  Upgrades in place, backed up first and node by
   node for replicas and clusters ([`docs/upgrading.md`](docs/upgrading.md)).
-  Also Prometheus metrics, SCRAM, TLS, OIDC and LDAP logins, and a
+  Also Prometheus metrics, SCRAM, OIDC and LDAP logins, and a
   hash-chained audit log.
+- **Encrypted links**: TLS 1.3 between servers, or nothing is sent, and
+  keys safe from a quantum computer too with every client that has them.
 - **Replicas and failover**: read replicas, synchronous or not, that
   follow every branch; automatic failover by election (a witness may
   vote) without losing a confirmed commit; drivers that find the new
@@ -135,8 +142,8 @@ WebAssembly in the page, with a guided tour.
   [sync](examples/sync).
 - [PLAN.md](PLAN.md): the roadmap and its principles.
 
-**Status:** 0.1.0 is a preview, not yet meant for production: its
-formats and protocol can still change.  The single-node database is
+**Status:** a preview, not yet meant for production: its formats
+and protocol can still change.  The single-node database is
 built and tested, its transaction histories checked by Jepsen's Elle; it
 builds for Linux, macOS, Windows, WASI, iOS and Android, keeps devices in
 sync with a server, and runs as a primary with read replicas and
@@ -148,6 +155,8 @@ distributed transactions and queries.
 ```sh
 cargo test --workspace
 ```
+
+It needs Rust and a C compiler (for the TLS library's cryptography).
 
 The toolchain is pinned in `rust-toolchain.toml`.  `crates/` is the
 core, `modules/` the optional modules, `editions/` the builds that choose
