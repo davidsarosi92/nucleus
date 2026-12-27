@@ -3801,6 +3801,15 @@ fn servers_speak_to_each_other_encrypted() {
         let (read, out) = sql(&near, &format!("SELECT x FROM {name}_t"));
         assert_eq!(read, reaches, "{name}: {out}");
         assert_eq!(out.contains("from-there"), reaches, "{name}: {out}");
+        let tried = ok(
+            &near,
+            &format!(
+                "SELECT 'at ' || coalesce(failed_at, 'none') || ', ' || tls \
+                 FROM nc_try_server('{name}')"
+            ),
+        );
+        let at = if reaches { "at none, t" } else { "at tls, t" };
+        assert!(tried.contains(at), "{name}: {tried}");
     }
     for (host, more, why) in [
         ("192.0.2.1", ", tls 'off'", "this machine's loopback"),

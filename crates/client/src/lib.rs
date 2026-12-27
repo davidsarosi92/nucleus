@@ -35,11 +35,13 @@ mod cancel;
 pub mod columns;
 mod identify;
 mod pool;
+mod progress;
 pub mod sync;
 
 pub use cancel::CancelToken;
 pub use identify::{Found, identify};
 pub use pool::{Pool, PoolOptions, PoolStats, Pooled};
+pub use progress::{Progress, Step};
 
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
@@ -132,6 +134,9 @@ pub struct Config {
     /// is, the login bound to that session; the password itself never
     /// sent.  What cannot be had so is an error before anything is said.
     pub strict: bool,
+    /// Told each step as it begins, for who wants to say where a
+    /// connection failed ([`Progress`]).
+    pub progress: Option<std::sync::Arc<Progress>>,
 }
 
 /// Which server a connection settles on (libpq's `target_session_attrs`).
@@ -279,6 +284,7 @@ impl Default for Config {
             hello_timeout: None,
             strict: false,
             addresses: Vec::new(),
+            progress: None,
         }
     }
 }
@@ -1419,6 +1425,8 @@ impl Client {
                 config.host
             )));
         }
+        let progress = config.progress.clone();
+        progress::note(progress.as_ref(), Step::Name);
         let addresses = if config.addresses.is_empty() {
             (config.host.as_str(), config.port)
                 .to_socket_addrs()?
@@ -1426,6 +1434,7 @@ impl Client {
         } else {
             config.addresses.clone()
         };
+        progress::note(progress.as_ref(), Step::Network);
         for addr in addresses {
             if config.strict && config.tls.is_none() && !addr.ip().to_canonical().is_loopback() {
                 return Err(Error::Insecure(format!(
@@ -1483,6 +1492,7 @@ impl Client {
                 let socket = stream.try_clone().ok().map(std::sync::Arc::new);
                 let shared_options = !cfg!(windows) && socket.is_some();
                 stream.set_read_timeout(if shared_options { hello.or(long) } else { long })?;
+                progress::note(progress.as_ref(), Step::Tls);
                 let s = tls.connect(stream, &config.host)?;
                 if config.strict && s.exporter.is_none() {
                     return Err(Error::Insecure(format!(
@@ -1546,6 +1556,7 @@ impl Client {
             lost: false,
             socket: None,
         };
+        progress::note(c.config.progress.as_ref(), Step::Protocol);
         // Version 4: no password in Hello; the server asks for a proof.
         let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
         for s in [
@@ -1563,6 +1574,9 @@ impl Client {
         loop {
             let (kind, body) = c.read()?;
             let mut b = Input::new(&body);
+            if matches!(kind, b'A' | b'W') {
+                progress::note(c.config.progress.as_ref(), Step::Login);
+            }
             match kind {
                 b'A' => {
                     let msg = b.str()?;

@@ -55,6 +55,7 @@ use crate::access;
 use crate::encoding::{Reader, Writer};
 use crate::error::{Error, Result};
 use crate::ext::CallContext;
+pub use crate::foreign_try::Attempt;
 use crate::privileges::{self, Kind};
 use crate::secrets::Revealed;
 use crate::types::{DataType, Row, Value};
@@ -930,6 +931,25 @@ pub trait Connector: Send + Sync {
     ) -> Result<Option<Vec<Part>>> {
         let _ = (cx, options, columns, request);
         Ok(None)
+    }
+
+    /// Connects to the server of `options` and logs in, to say whether it
+    /// answers, in how long, or where it failed; no longer than a
+    /// connection may take.  `None`: no server is spoken to that could be
+    /// tried so.  Default: `None`.
+    fn attempt(&self, cx: &Context, options: &Options) -> Result<Option<Attempt>> {
+        let _ = (cx, options);
+        Ok(None)
+    }
+
+    /// Asks the server at `options`' address what it is, without a login.
+    /// Default: refused (`0A000`).
+    fn ask(&self, cx: &Context, options: &Options) -> Result<Attempt> {
+        let _ = (cx, options);
+        Err(Error::feature(format!(
+            "foreign data wrapper \"{}\" asks nothing without a login",
+            self.name()
+        )))
     }
 
     /// The tables of a remote schema (`IMPORT FOREIGN SCHEMA`).
@@ -2292,6 +2312,49 @@ pub(crate) fn under(what: &str, prefix: &str) -> bool {
 /// the database's `external_roots` (paths) or `external_urls` (URLs).
 pub fn allowed(txn: &dyn KvTxn, l: &Location, admin: bool) -> Result<()> {
     Policy::of(txn, admin).check(l)
+}
+
+/// Server `name`'s connector, and its options with the current role's
+/// mapping — or why this server does not connect with those.  An error:
+/// there is no such server, or the role may not use it.
+#[allow(clippy::type_complexity)]
+pub(crate) fn as_current(
+    txn: &dyn KvTxn,
+    name: &str,
+) -> Result<(Arc<dyn Connector>, Result<Options>)> {
+    let s = existing_server(txn, name)?;
+    privileges::Checker::new().require(txn, Kind::Server, name, privileges::USAGE, None)?;
+    let c = connector(&s.wrapper)?;
+    let mapping = mapping_for(txn, name, &access::current().user)?;
+    let login = mapping.as_ref().map_or(&[][..], |m| &m.options[..]);
+    let o = layered(txn, &*c, &s, login, &[], None).and_then(|o| c.check(&o).map(|()| o));
+    Ok((c, o))
+}
+
+/// Where `options` lead, as the audit log and an answer name it.
+pub(crate) fn shown_address(c: &dyn Connector, options: &Options) -> Option<String> {
+    c.locations(options).into_iter().next().map(|l| match l {
+        Location::Url(u) => crate::audit::shown_place(&u),
+        Location::Path(p) => p,
+    })
+}
+
+/// `f` with a context to connect as `options` say, the places they lead to
+/// allowed to the current role and noted for the audit log.
+pub(crate) fn with_context<T>(
+    call: &CallContext,
+    c: &dyn Connector,
+    options: &Options,
+    f: &mut dyn FnMut(&Context) -> Result<T>,
+) -> Result<T> {
+    let admin = access::current().superuser;
+    let cx = context(call, c, options, admin)?;
+    for l in c.locations(options) {
+        allowed(call.txn(), &l, admin)?;
+        let (Location::Path(p) | Location::Url(p)) = &l;
+        crate::audit::read_from(p);
+    }
+    f(&cx)
 }
 
 fn context<'a>(

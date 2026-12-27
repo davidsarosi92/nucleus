@@ -192,6 +192,7 @@ impl Module for Builtin {
         crate::statements::register(r)?;
         crate::sessions::register_functions(r)?;
         crate::time_travel::register(r)?;
+        crate::foreign_try::register(r)?;
         r.add_table_function(Arc::new(Unnest))?;
         r.add_table_function(Arc::new(crate::chunks::Chunks))?;
         r.add_schema("public", "user tables", false)?;

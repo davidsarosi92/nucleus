@@ -309,6 +309,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   whether it speaks TLS; its release only with the setting `show_release`.
 - A branch of any of a server's databases is entered by both names:
   `shop@dev` (`nucleus sql -d`, `\c`, every driver's `database`).
+- `nc_try_server('name')` tries a foreign server from the server that uses
+  it, with the asking role's mapping: whether it answers, in how long, or
+  where it failed (name, network, TLS, protocol, login).
+  `nc_try_address('host:port')`, an administrator's, asks any address what
+  it is.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

@@ -62,6 +62,7 @@ pub mod ext;
 pub mod fasthash;
 pub mod fk;
 pub mod foreign;
+mod foreign_try;
 mod foreign_write;
 pub mod forget;
 pub mod fragment;

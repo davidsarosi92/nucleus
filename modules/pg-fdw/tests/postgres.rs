@@ -1139,6 +1139,33 @@ fn connector(pg: &Pg) {
         "CREATE USER MAPPING FOR PUBLIC SERVER shop OPTIONS (user 'u_scram', secret 'shop_pw')",
     )
     .unwrap();
+    // The link tried: as it is, with a wrong password, with nobody there.
+    s.execute(
+        "CREATE SECRET no_pw VALUE 'wrong';
+         CREATE SERVER nobody FOREIGN DATA WRAPPER postgres OPTIONS (host '127.0.0.1', port '1', sslmode 'disable');
+         CREATE SERVER bad FOREIGN DATA WRAPPER postgres OPTIONS (host 'no-such-host.invalid', sslmode 'disable')",
+    )
+    .unwrap();
+    s.execute("ALTER USER MAPPING FOR PUBLIC SERVER shop OPTIONS (SET secret 'no_pw')")
+        .unwrap();
+    let tried = |s: &mut Session, name: &str| {
+        rows(
+            s,
+            &format!(
+                "SELECT reached, failed_at, code, tls, release LIKE 'PostgreSQL %' FROM nc_try_server('{name}')"
+            ),
+        )
+        .remove(0)
+    };
+    assert_eq!(
+        tried(&mut s, "shop"),
+        ["f", "login", "28P01", "NULL", "NULL"]
+    );
+    s.execute("ALTER USER MAPPING FOR PUBLIC SERVER shop OPTIONS (SET secret 'shop_pw')")
+        .unwrap();
+    assert_eq!(tried(&mut s, "shop"), ["t", "NULL", "NULL", "f", "t"]);
+    assert_eq!(tried(&mut s, "nobody")[..3], ["f", "network", "08006"]);
+    assert_eq!(tried(&mut s, "bad")[..2], ["f", "name"]);
     s.execute("IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public")
         .unwrap();
 

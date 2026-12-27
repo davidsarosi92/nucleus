@@ -485,3 +485,118 @@ fn a_login_is_not_sent_elsewhere() {
     assert_eq!(e.code, "42501", "{e}");
     assert!(elsewhere.accept().is_err(), "somebody called");
 }
+
+/// A link tried from here (PLAN.md §M30 A12): whether the other answers,
+/// or where it failed; as the role that asks.
+#[test]
+fn a_link_tried() {
+    let addr = server();
+    let port = addr.port();
+    // One that takes connections and says nothing, one that is not there,
+    // one that speaks something else.
+    let mute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = other.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in other.incoming() {
+            let _ = std::io::Write::write_all(&mut c.unwrap(), b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        }
+    });
+    let mut s = session();
+    let silent = mute.local_addr().unwrap().port();
+    let new = |name: &str, host: &str, port: u16| {
+        format!(
+            "CREATE SERVER {name} FOREIGN DATA WRAPPER nucleus OPTIONS (host '{host}', \
+             port '{port}', tls 'off', connect_timeout '1');
+             CREATE USER MAPPING FOR PUBLIC SERVER {name} OPTIONS (user 'nucleus', secret 'pw')"
+        )
+    };
+    for sql in [
+        "CREATE SECRET pw VALUE 'nucleus'; CREATE SECRET bad VALUE 'wrong'; CREATE ROLE bob LOGIN",
+        &new("hq", "127.0.0.1", port),
+        &new("gone", "127.0.0.1", gone),
+        &new("silent", "127.0.0.1", silent),
+        &new("web", "127.0.0.1", web),
+        "CREATE USER MAPPING FOR bob SERVER hq OPTIONS (user 'nucleus', secret 'bad')",
+        "GRANT USAGE ON FOREIGN SERVER hq, gone TO bob",
+        // (Checked where it is encrypted: this session has no TLS.)
+        "CREATE SERVER sealed FOREIGN DATA WRAPPER nucleus OPTIONS (host '127.0.0.1')",
+    ] {
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let started = std::time::Instant::now();
+    let all = "SELECT f.name, t.reached, t.failed_at, t.time_ms IS NOT NULL, t.tls \
+               FROM nc_catalog.foreign_servers f, nc_try_server(f.name) t ORDER BY f.name";
+    assert_eq!(
+        rows(&mut s, all),
+        [
+            ["gone", "f", "network", "t", "f"],
+            ["hq", "t", "NULL", "t", "f"],
+            ["sealed", "f", "refused", "f", "t"],
+            ["silent", "f", "protocol", "t", "f"],
+            ["web", "f", "protocol", "t", "f"],
+        ]
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let one = rows(&mut s, "SELECT address, release FROM nc_try_server('hq')");
+    assert_eq!(one[0][0], format!("nucleus://127.0.0.1:{port}/nucleus"));
+    assert!(one[0][1].contains('.'), "{one:?}");
+    assert_eq!(
+        fails(&mut s, "SELECT * FROM nc_try_server('nope')").code,
+        "42704"
+    );
+
+    // An address: what it is, without a login.
+    let mut ask = |what: String| {
+        rows(
+            &mut s,
+            &format!("SELECT reached, failed_at, tls FROM nc_try_address('{what}')"),
+        )
+        .remove(0)
+    };
+    assert_eq!(ask(format!("127.0.0.1:{port}")), ["t", "NULL", "f"]);
+    assert_eq!(ask(format!("127.0.0.1:{gone}")), ["f", "network", "NULL"]);
+    assert_eq!(ask(format!("127.0.0.1:{web}")), ["f", "protocol", "NULL"]);
+    assert_eq!(
+        fails(&mut s, "SELECT * FROM nc_try_address('a b')").code,
+        "22023"
+    );
+
+    // Another role: with its own mapping, where the administrator lets it
+    // go, and nowhere else.
+    s.execute("SET ROLE bob").unwrap();
+    let of = |s: &mut Session, name: &str| {
+        rows(
+            s,
+            &format!("SELECT failed_at, code FROM nc_try_server('{name}')"),
+        )
+        .remove(0)
+    };
+    assert_eq!(of(&mut s, "hq"), ["refused", "42501"]);
+    assert_eq!(
+        fails(&mut s, "SELECT * FROM nc_try_server('web')").code,
+        "42501"
+    );
+    let e = fails(
+        &mut s,
+        &format!("SELECT * FROM nc_try_address('127.0.0.1:{port}')"),
+    );
+    assert_eq!(e.code, "42501");
+    s.execute(&format!(
+        "RESET ROLE; ALTER DATABASE nucleus SET external_urls = 'nucleus://127.0.0.1:{port}'; SET ROLE bob"
+    ))
+    .unwrap();
+    assert_eq!(of(&mut s, "hq"), ["login", "28P01"]);
+    // A routine that may not reach so far.
+    s.execute(
+        "RESET ROLE; CREATE FUNCTION near() RETURNS boolean LANGUAGE sql REACH server \
+         AS 'SELECT reached FROM nc_try_server(''hq'')'",
+    )
+    .unwrap();
+    assert_eq!(fails(&mut s, "SELECT near()").code, "2F004");
+    drop(mute);
+}

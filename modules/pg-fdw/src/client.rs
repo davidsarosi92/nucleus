@@ -36,6 +36,7 @@
 mod copy;
 mod proto;
 
+use nucleus_client::{Progress, Step};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
@@ -133,6 +134,8 @@ pub struct Config {
     /// The addresses `host` was found to have, to connect to those and no
     /// others (empty: looked up when connecting).
     pub addresses: Vec<SocketAddr>,
+    /// Told each step as it begins ([`nucleus_client::Progress`]).
+    pub progress: Option<Arc<Progress>>,
 }
 
 impl Default for Config {
@@ -151,6 +154,7 @@ impl Default for Config {
             write_timeout: Duration::from_secs(60),
             settings: Vec::new(),
             addresses: Vec::new(),
+            progress: None,
         }
     }
 }
@@ -488,6 +492,7 @@ pub struct Client {
     /// While connecting: when it must be done by.
     deadline: Option<Instant>,
     broken: bool,
+    encrypted: bool,
     notices: Option<NoticeHandler>,
 }
 
@@ -616,10 +621,17 @@ impl Client {
                 "sslmode require and verify-full need a TLS implementation (Config::tls)".into(),
             ));
         }
+        let at = |s| {
+            if let Some(p) = &config.progress {
+                p.at(s);
+            }
+        };
+        at(Step::Name);
         let addrs = match config.addresses.is_empty() {
             true => resolve(&config.host, config.port, left()?)?,
             false => config.addresses.clone(),
         };
+        at(Step::Network);
         let mut last = None;
         let mut connected = None;
         for addr in addrs {
@@ -640,6 +652,11 @@ impl Client {
         let socket = tcp.try_clone().map_err(Error::Io)?;
         let mut tls_used = None;
         let mut channel_binding = None;
+        at(if config.tls.is_some() && wants_tls {
+            Step::Tls
+        } else {
+            Step::Protocol
+        });
         let stream: Box<dyn Stream> = match (&config.tls, wants_tls) {
             (Some(tls), true) => match negotiate_tls(&tcp, tls.as_ref(), &config.host)? {
                 Some(s) => {
@@ -664,8 +681,10 @@ impl Client {
             read_timeout: config.read_timeout,
             deadline: Some(deadline),
             broken: false,
+            encrypted: tls_used.is_some(),
             notices: None,
         };
+        at(Step::Protocol);
         let key = c.startup(config, channel_binding)?;
         if let Some((pid, key)) = key {
             c.cancel = Some(CancelToken {
@@ -716,7 +735,11 @@ impl Client {
         let mut scram: Option<nucleus_crypto::ScramClient> = None;
         let mut proved = false;
         loop {
-            match self.read()? {
+            let said = self.read()?;
+            if let (Backend::Auth(_), Some(p)) = (&said, &config.progress) {
+                p.at(Step::Login);
+            }
+            match said {
                 Backend::Auth(Auth::Ok) => {
                     if scram.is_some() && !proved {
                         // Without SASLFinal the server never showed it
@@ -1413,6 +1436,11 @@ impl Client {
     /// `integer_datetimes`, …).
     pub fn parameter(&self, name: &str) -> Option<&str> {
         self.params.get(name).map(String::as_str)
+    }
+
+    /// Whether the connection is over TLS.
+    pub fn encrypted(&self) -> bool {
+        self.encrypted
     }
 
     /// The server's version (`server_version`).

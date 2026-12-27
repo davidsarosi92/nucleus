@@ -47,13 +47,16 @@
 //! link-local address only when that URL is listed.
 
 use std::net::ToSocketAddrs;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nucleus_client::{Batch, Check, Client, Config, MakeTls, Type, Value as Remote};
+use nucleus_client::{
+    Batch, Check, Client, Config, Found, MakeTls, Progress, Step, Type, Value as Remote,
+};
 use nucleus_sql::ext::foreign::{
-    Conjunct, Connector, Context, Location, Options, Order, OrderKey, RemoteTable, Request, Rows,
-    SourceColumn, Support,
+    Attempt, Conjunct, Connector, Context, Location, Options, Order, OrderKey, RemoteTable,
+    Request, Rows, SourceColumn, Support,
 };
 use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
@@ -204,8 +207,34 @@ fn wait_bound(cx: &Context) -> Duration {
         .clamp(Duration::from_millis(100), Duration::from_secs(3600))
 }
 
+/// The word for where a connection failed.
+pub fn failed_at(step: Step, e: &Error) -> &'static str {
+    match step {
+        // (What this server refuses, it refuses before it connects.)
+        Step::Name | Step::Network if matches!(e.code, "42501" | "22023" | "0A000" | "08001") => {
+            "refused"
+        }
+        Step::Name => "name",
+        Step::Network => "network",
+        Step::Tls => "tls",
+        Step::Protocol => "protocol",
+        Step::Login => "login",
+    }
+}
+
 /// A connection for this read.
 fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
+    connect_noting(n, cx, o, None)
+}
+
+/// [`connect`], its steps told to `progress`; one only tried then waits no
+/// longer for an answer than for the connection.
+fn connect_noting(
+    n: &Nucleus,
+    cx: &Context,
+    o: &Options,
+    progress: Option<Arc<Progress>>,
+) -> Result<Client> {
     let host = o
         .get("host")
         .ok_or_else(|| Error::invalid_parameter("option host is required"))?
@@ -219,7 +248,7 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
         addresses = (bare, port)
             .to_socket_addrs()
             .map_err(|e| Error {
-                code: "08001",
+                code: "08006",
                 message: format!("{host}: {e}"),
                 hint: None,
                 more: None,
@@ -244,6 +273,8 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
         }
     };
     let wait = wait_bound(cx);
+    let connect_timeout =
+        Duration::from_secs(o.number("connect_timeout", 1..=3600)?.unwrap_or(10)).min(wait);
     let config = Config {
         host: host
             .trim_start_matches('[')
@@ -254,10 +285,14 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
         database: dbname(o).to_string(),
         password: cx.secret().map(|s| s.expose().to_string()),
         client_name: "nucleus foreign data wrapper".into(),
-        connect_timeout: Duration::from_secs(o.number("connect_timeout", 1..=3600)?.unwrap_or(10))
-            .min(wait),
+        connect_timeout,
         tls,
-        read_timeout: Some(wait),
+        read_timeout: Some(if progress.is_some() {
+            connect_timeout
+        } else {
+            wait
+        }),
+        progress,
         strict: true,
         addresses,
         ..Config::default()
@@ -593,6 +628,60 @@ impl Connector for Nucleus {
         }
         let _ = client.close();
         Ok(cols)
+    }
+
+    fn attempt(&self, cx: &Context, o: &Options) -> Result<Option<Attempt>> {
+        let progress = Arc::new(Progress::default());
+        let started = Instant::now();
+        let mut out = Attempt {
+            tls: Some(check(o)?.is_some()),
+            ..Attempt::default()
+        };
+        match connect_noting(self, cx, o, Some(progress.clone())) {
+            Ok(c) => {
+                out.took = started.elapsed();
+                out.release = Some(c.server_version().to_string());
+                let _ = c.close();
+            }
+            Err(e) => {
+                out.took = started.elapsed();
+                out.failed = Some((failed_at(progress.step(), &e), e));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn ask(&self, cx: &Context, o: &Options) -> Result<Attempt> {
+        let host = o.get("host").unwrap_or_default();
+        let started = Instant::now();
+        let found =
+            nucleus_client::identify(host, port(o)?, wait_bound(cx).min(Duration::from_secs(10)));
+        let took = started.elapsed();
+        Ok(match found {
+            Ok(Found::Nucleus(i)) => Attempt {
+                took,
+                release: i.release,
+                tls: Some(i.tls),
+                failed: None,
+            },
+            // (One from before 0.5.0 says no more without a login.)
+            Ok(_) => Attempt {
+                took,
+                ..Attempt::default()
+            },
+            Err(e) => {
+                let at = match &e {
+                    nucleus_client::Error::Protocol(_) => "protocol",
+                    _ if (host, 0).to_socket_addrs().is_err() => "name",
+                    _ => "network",
+                };
+                Attempt {
+                    took,
+                    failed: Some((at, remote(e))),
+                    ..Attempt::default()
+                }
+            }
+        })
     }
 
     fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {

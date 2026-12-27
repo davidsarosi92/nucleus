@@ -798,7 +798,17 @@ pub fn begin_statement() {
 /// and any user and password before its host left out, which may hold
 /// a key —, a server's address).
 pub fn read_from(location: &str) {
-    let shown = match location.split_once("://") {
+    let shown = shown_place(location);
+    SOURCES.with(|s| {
+        if let Some(set) = s.borrow_mut().as_mut() {
+            set.insert(shown);
+        }
+    });
+}
+
+/// A place as it is shown: what of a URL may hold a key left out.
+pub(crate) fn shown_place(location: &str) -> String {
+    match location.split_once("://") {
         Some((scheme, rest)) => {
             let rest = rest.split(['?', '#']).next().unwrap_or(rest);
             let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -806,12 +816,7 @@ pub fn read_from(location: &str) {
             format!("{scheme}://{host}{path}")
         }
         None => location.to_string(),
-    };
-    SOURCES.with(|s| {
-        if let Some(set) = s.borrow_mut().as_mut() {
-            set.insert(shown);
-        }
-    });
+    }
 }
 
 /// The places the last ended statement read.

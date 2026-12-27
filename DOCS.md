@@ -12984,6 +12984,36 @@ encrypted, or not sent:
 
 > **New in 0.5.0.** `tls_ca`, `tls_pin`; `nc_catalog.foreign_servers.secured`.
 
+**A link tried.**  `nc_try_server('hq')` connects to foreign server `hq`
+and logs in, as the role that asks would by its mapping, and says how it
+went; reading nothing there:
+
+```sql
+SELECT f.name, t.* FROM nc_catalog.foreign_servers f, nc_try_server(f.name) t;
+```
+
+| Column | |
+|---|---|
+| `address` | where (`nucleus://host:port/dbname`) |
+| `reached` | whether it answered and let the login in; NULL for a wrapper with no server to try so (files, HTTP) |
+| `failed_at` | else where it failed: `refused` (here, before anything was sent: the options, a missing secret, `external_urls`), `name` (the host's is not known), `network` (nobody there), `tls` (the certificate, the version), `protocol` (another program, a release too far from this one, or no answer), `login` (the user, the password, the database) |
+| `code`, `message`, `hint` | the error, as a read would give it |
+| `time_ms` | how long it took: name, connection, TLS and login together |
+| `release` | the other's |
+| `tls` | whether the connection is encrypted |
+
+It needs `USAGE` on the server (`42501`), waits no longer than
+`connect_timeout`, counts as reading another system (`REACH remote`), and
+the audit log names the address as a read's.
+
+`nc_try_address('host:port')` asks any address what it is, without a login
+(§10, "What a server is"): `failed_at` is `name`, `network` or `protocol`
+(what answers is not nucleus), `tls` whether it speaks TLS, `release` only
+where that server says it.  For an administrator alone: another could
+search the server's network by it.
+
+> **New in 0.5.0.** `nc_try_server`, `nc_try_address`.
+
 **A login goes where its server says.**  Where a server is and how the
 connection is secured (`host`, `port`, `tls`, `sslmode`, `tls_ca`,
 `tls_pin`) is `CREATE SERVER`'s alone to say: not a mapping's, a foreign

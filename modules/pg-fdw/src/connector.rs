@@ -45,15 +45,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use nucleus_sql::ext::foreign::{
-    AggFunc, Aggregation, Change, Conjunct, Connector, Context, Join, JoinKind, Location, Op,
-    Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support, matches,
+    AggFunc, Aggregation, Attempt, Change, Conjunct, Connector, Context, Join, JoinKind, Location,
+    Op, Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support,
+    matches,
 };
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
 use crate::client::{Client, Config, Isolation, SslMode, Tls};
 use crate::convert::{RowConverter, data_type};
 use crate::quote::{quote_ident, quote_literal};
-use nucleus_client::{Check, MakeTls};
+use nucleus_client::{Check, MakeTls, Progress, Step};
 
 /// The `postgres` connector.  To another machine it asks for TLS and
 /// checks the certificate unless an administrator's server says less
@@ -182,6 +183,16 @@ fn live_id(o: &Options, live: &crate::live::Live) -> Result<String> {
 
 /// A connection for this read, its session pinned.
 fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
+    connect_noting(p, cx, o, None)
+}
+
+/// [`connect`], its steps told to `progress`.
+fn connect_noting(
+    p: &Postgres,
+    cx: &Context,
+    o: &Options,
+    progress: Option<Arc<Progress>>,
+) -> Result<Client> {
     let sslmode = sslmode(o)?;
     let tls = p.tls_for(sslmode, o)?;
     let host = need(o, "host")?.to_string();
@@ -223,6 +234,7 @@ fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
         connect_timeout,
         read_timeout,
         addresses,
+        progress,
         ..Config::default()
     };
     Ok(Client::connect(&config)?)
@@ -692,6 +704,34 @@ impl Connector for Postgres {
             ));
         }
         Ok(())
+    }
+
+    fn attempt(&self, cx: &Context, o: &Options) -> Result<Option<Attempt>> {
+        let progress = Arc::new(Progress::default());
+        let started = std::time::Instant::now();
+        let mut out = Attempt::default();
+        match connect_noting(self, cx, o, Some(progress.clone())) {
+            Ok(c) => {
+                out.took = started.elapsed();
+                out.release = c.server_version().map(|v| format!("PostgreSQL {v}"));
+                out.tls = Some(c.encrypted());
+                c.close();
+            }
+            Err(e) => {
+                out.took = started.elapsed();
+                let at = match progress.step() {
+                    // (What this server refuses, it refuses before it connects.)
+                    Step::Name if matches!(e.code, "42501" | "22023" | "0A000") => "refused",
+                    Step::Name => "name",
+                    Step::Network => "network",
+                    Step::Tls => "tls",
+                    Step::Protocol => "protocol",
+                    Step::Login => "login",
+                };
+                out.failed = Some((at, e));
+            }
+        }
+        Ok(Some(out))
     }
 
     fn locations(&self, o: &Options) -> Vec<Location> {
