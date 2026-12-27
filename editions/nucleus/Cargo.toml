@@ -49,6 +49,7 @@ nucleus-ncp-fdw.workspace = true
 nucleus-clickhouse-fdw.workspace = true
 nucleus-trino-fdw.workspace = true
 nucleus-mysql-fdw.workspace = true
+nucleus-sqlserver-fdw.workspace = true
 nucleus-aws-kms.workspace = true
 nucleus-vault-transit.workspace = true
 nucleus-gcp-kms.workspace = true

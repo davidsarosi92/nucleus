@@ -945,6 +945,7 @@ dependencies = [
  "nucleus-service",
  "nucleus-signals",
  "nucleus-sql",
+ "nucleus-sqlserver-fdw",
  "nucleus-storage",
  "nucleus-tls",
  "nucleus-trino-fdw",
@@ -1418,6 +1419,19 @@ dependencies = [
  "nucleus-client",
  "nucleus-http",
  "nucleus-sql",
+]
+
+[[package]]
+name = "nucleus-sqlserver-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls-client",
 ]
 
 [[package]]

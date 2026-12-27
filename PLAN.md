@@ -23638,8 +23638,22 @@ has the feature), DOCS, changelog.
     keeps the session from running such a statement twice.  Not done:
     ClickHouse's `ALTER … UPDATE` and lightweight `DELETE`; Trino's tokens
     (OAuth, JWT), its spooled results;
-  - *SQL Server:* TDS, as Microsoft publishes it ([MS-TDS]); TLS from the
-    first byte (TDS 8.0) where the server has it;
+  - *SQL Server:* ✅ 2026-12-27.  `modules/sqlserver-fdw`: TDS, as Microsoft
+    publishes it ([MS-TDS]); TLS from the first byte (TDS 8.0) where the
+    server has it, else in the protocol's packets (`Tls::over`, on any
+    stream).  Tried on 2022 and 2025 in Docker, on this machine only (the
+    owner: Microsoft's terms are accepted here, not for CI):
+    `ACCEPT_EULA=Y scripts/foreign-test.sh sqlserver`.  Six runs of 800
+    random questions under each of two collations on 2022, no answer
+    different.  What the real server taught, which no description said
+    plainly: its own certificate is of X.509's version 1, which rustls does
+    not read (its key is taken from it, where the certificate is not gone
+    by anyway); over TLS a record may hold one packet alone; `0x61 =
+    0x6100`, so a text is compared with no zero in it; a `COLLATE` within
+    another keeps the inner's code page; a constant that does not convert
+    ends the whole transaction, so the column's type is asked for as the
+    statement is compiled; one column twice in `ORDER BY` is refused.  Not
+    done: Windows's and Entra's logins, `LIKE` sent, bulk loads;
   - *Oracle, DB2 and whatever else has an ODBC driver:* a program of its
     own, the bridge, which loads the vendor's driver, installed by whoever
     uses it.  A driver that fails takes the bridge with it, not the

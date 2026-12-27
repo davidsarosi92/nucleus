@@ -181,6 +181,14 @@ pub trait Tls: Send + Sync + fmt::Debug {
     /// `host` as the implementation requires.
     fn connect(&self, tcp: TcpStream, host: &str) -> io::Result<Secured>;
 
+    /// [`connect`](Self::connect) on any stream, saying which protocols
+    /// are to be spoken over it (ALPN, RFC 7301; none: nothing said) — for
+    /// a protocol that begins TLS in its own way.  Default: refused.
+    fn over(&self, io: Box<dyn Stream>, host: &str, alpn: &[&[u8]]) -> io::Result<Secured> {
+        let _ = (io, host, alpn);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Whether it checks that the server is the one meant, and refuses any
     /// other ([`Config::strict`] asks for one that does).
     fn checks_server(&self) -> bool {

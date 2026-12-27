@@ -197,7 +197,12 @@ impl Target {
     pub fn encrypted(&self, tcp: TcpStream, tls: &dyn Tls) -> Result<Secured> {
         self.progress.at(Step::Tls);
         tls.connect(tcp, self.host.trim_matches(['[', ']']))
-            .map_err(|e| unreachable(format!("{}:{}: TLS: {e}", self.host, self.port)))
+            .map_err(|e| self.not_encrypted(&e))
+    }
+
+    /// `e`, which met the link's encryption, as an error.
+    pub fn not_encrypted(&self, e: &io::Error) -> Error {
+        unreachable(format!("{}:{}: TLS: {e}", self.host, self.port))
     }
 }
 

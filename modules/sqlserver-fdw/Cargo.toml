@@ -1,0 +1,32 @@
+[package]
+name = "nucleus-sqlserver-fdw"
+description = "Federation with SQL Server for nucleus: a client of its protocol (TDS), and its SQL where it means what nucleus's does"
+version = "0.1.0"
+edition.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
+[dependencies]
+nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
+nucleus-sql-fdw = { version = "0.1.0", path = "../sql-fdw" }
+nucleus-client = { version = "0.4.0", path = "../../crates/client" }
+
+[dev-dependencies]
+nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
+nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
+nucleus-testkit = { version = "0.4.0", path = "../../crates/testkit" }
+nucleus-tls-client = { version = "0.1.1", path = "../tls-client" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

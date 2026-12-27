@@ -59,6 +59,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   data wrappers `clickhouse` (read, `INSERT`) and `trino` (read, and written
   as its catalog's connector allows).  They have no transactions: a write to
   one inside a block is refused.
+- SQL Server's tables as foreign tables (§M30 A15): the foreign data wrapper
+  `sqlserver` (2019 or later), read and written in one transaction with the
+  local one's, encrypted from the first byte where the server can.
 - How links to other systems are secured is one option, `tls` = `verify`
   (the default), `unverified` or `off`, the last two an administrator's;
   `foreign_tls` = `any`, `encrypted` or `verified` is the least the server

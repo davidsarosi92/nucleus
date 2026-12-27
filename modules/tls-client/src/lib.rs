@@ -31,7 +31,6 @@ use support::{certificates, exporter, handshake, invalid, private_key, provider,
 #[doc(hidden)]
 pub mod support {
     use std::io;
-    use std::net::TcpStream;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -92,8 +91,9 @@ pub mod support {
 
     /// Runs a handshake to its end, so a failure shows here and not at the
     /// first message.
-    pub fn handshake<C, D>(s: &mut rustls::StreamOwned<C, TcpStream>) -> io::Result<()>
+    pub fn handshake<C, D, S>(s: &mut rustls::StreamOwned<C, S>) -> io::Result<()>
     where
+        S: io::Read + io::Write,
         C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
         D: rustls::SideData,
     {
@@ -265,11 +265,23 @@ impl Default for ClientTls {
 
 impl nucleus_client::Tls for ClientTls {
     fn connect(&self, tcp: TcpStream, host: &str) -> io::Result<nucleus_client::Secured> {
+        self.over(Box::new(tcp), host, &[])
+    }
+
+    fn over(
+        &self,
+        io: Box<dyn nucleus_client::Stream>,
+        host: &str,
+        alpn: &[&[u8]],
+    ) -> io::Result<nucleus_client::Secured> {
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| invalid(format!("not a host name: {host}")))?;
-        let conn =
-            rustls::ClientConnection::new(Arc::clone(&self.config), name).map_err(invalid)?;
-        let mut s = rustls::StreamOwned::new(conn, tcp);
+        let mut config = Arc::clone(&self.config);
+        if !alpn.is_empty() {
+            Arc::make_mut(&mut config).alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        }
+        let conn = rustls::ClientConnection::new(config, name).map_err(invalid)?;
+        let mut s = rustls::StreamOwned::new(conn, io);
         handshake(&mut s)?;
         let channel_binding = s
             .conn
@@ -321,12 +333,13 @@ impl rustls::client::danger::ServerCertVerifier for ByHash {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        let known = &self.provider.signature_verification_algorithms;
+        match rustls::crypto::verify_tls12_signature(message, cert, dss, known) {
+            Err(e) if of_an_old_version(&e, cert) => {
+                by_its_key(known, message, cert, dss.scheme, dss.signature(), false)
+            }
+            r => r,
+        }
     }
 
     fn verify_tls13_signature(
@@ -335,12 +348,13 @@ impl rustls::client::danger::ServerCertVerifier for ByHash {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        let known = &self.provider.signature_verification_algorithms;
+        match rustls::crypto::verify_tls13_signature(message, cert, dss, known) {
+            Err(e) if of_an_old_version(&e, cert) => {
+                by_its_key(known, message, cert, dss.scheme, dss.signature(), true)
+            }
+            r => r,
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -348,6 +362,37 @@ impl rustls::client::danger::ServerCertVerifier for ByHash {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+/// Whether what failed with `e` is reading the certificate, of a version
+/// of X.509 before 3, as the one SQL Server makes for itself is: rustls
+/// reads none such.
+fn of_an_old_version(e: &rustls::Error, cert: &[u8]) -> bool {
+    matches!(e, rustls::Error::InvalidCertificate(_)) && der::version(cert).is_some_and(|v| v < 3)
+}
+
+/// Checks a handshake's signature by the key in `cert`, whatever else the
+/// certificate says — for who does not go by that anyway ([`ByHash`]).
+/// `latest`: TLS 1.3's, where a scheme names its curve.
+fn by_its_key(
+    known: &rustls::crypto::WebPkiSupportedAlgorithms,
+    message: &[u8],
+    cert: &[u8],
+    scheme: rustls::SignatureScheme,
+    signature: &[u8],
+    latest: bool,
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    use rustls::CertificateError as E;
+    let (algorithm, key) = der::public_key(cert).ok_or(E::BadEncoding)?;
+    let all = (known.mapping.iter())
+        .find(|(s, _)| *s == scheme)
+        .map_or(&[][..], |(_, a)| *a);
+    all.iter()
+        .take(if latest { 1 } else { all.len() })
+        .find(|a| a.public_key_alg_id().as_ref() == algorithm)
+        .filter(|a| a.verify_signature(key, message, signature).is_ok())
+        .map(|_| rustls::client::danger::HandshakeSignatureValid::assertion())
+        .ok_or_else(|| E::BadSignature.into())
 }
 
 /// Just enough DER to read a certificate's subject common name (and
@@ -374,6 +419,53 @@ pub mod der {
         }
         let (contents, after) = rest.split_at(len);
         Some((tag, contents, after))
+    }
+
+    /// The version of X.509 it is of.
+    pub(crate) fn version(cert: &[u8]) -> Option<u8> {
+        let (SEQUENCE, body, _) = element(cert)? else {
+            return None;
+        };
+        let (SEQUENCE, b, _) = element(body)? else {
+            return None;
+        };
+        let (0xa0, v, _) = element(b)? else {
+            return Some(1);
+        };
+        match element(v)? {
+            (0x02, [v], _) => v.checked_add(1),
+            _ => None,
+        }
+    }
+
+    /// The public key: its algorithm (within its `SEQUENCE`) and its bits.
+    pub(crate) fn public_key(cert: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (SEQUENCE, body, _) = element(cert)? else {
+            return None;
+        };
+        let (SEQUENCE, mut b, _) = element(body)? else {
+            return None;
+        };
+        if let (0xa0, _, after) = element(b)? {
+            b = after;
+        }
+        // The serial number, the signature's algorithm, the issuer, the
+        // time, the subject.
+        for tag in [0x02, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE] {
+            let (t, _, after) = element(b)?;
+            b = (t == tag).then_some(after)?;
+        }
+        let (SEQUENCE, key, _) = element(b)? else {
+            return None;
+        };
+        let (SEQUENCE, algorithm, after) = element(key)? else {
+            return None;
+        };
+        let (0x03, bits, _) = element(after)? else {
+            return None;
+        };
+        // (Whole bytes: none of the last one's bits unused.)
+        Some((algorithm, bits.strip_prefix(&[0])?))
     }
 
     /// RFC 5929's `tls-server-end-point`: the certificate hashed with its
@@ -492,5 +584,61 @@ mod tests {
         // Ed25519 names no hash: no channel binding.
         let c = certificate(&rcgen::PKCS_ED25519, "x");
         assert_eq!(der::server_end_point(&c), None);
+    }
+
+    /// `parts` within a SEQUENCE.
+    fn sequence(parts: &[u8]) -> Vec<u8> {
+        let mut s = vec![0x30, 0x82];
+        s.extend((parts.len() as u16).to_be_bytes());
+        s.extend(parts);
+        s
+    }
+
+    /// A certificate of version 1: a handshake signed by its key is taken,
+    /// one signed by another, or of another message, is not.
+    #[test]
+    fn an_old_certificate_s_key() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        use rustls::SignatureScheme as S;
+        let p = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let new = p.self_signed(&key).unwrap().der().to_vec();
+        assert_eq!(der::version(&new), Some(3));
+        // (SEQUENCE { SEQUENCE { [0] { INTEGER 2 }, …: the five bytes of the
+        // version left out.)
+        let tbs = new
+            .windows(5)
+            .position(|w| w == [0xa0, 3, 2, 1, 2])
+            .unwrap();
+        let old = sequence(&sequence(&new[tbs + 5..]));
+        assert_eq!(der::version(&old), Some(1));
+        assert_eq!(der::public_key(&old), der::public_key(&new));
+        assert!(der::public_key(&old[..60]).is_none());
+
+        let sign = |k: &rcgen::KeyPair, m: &[u8]| {
+            let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &k.serialize_der());
+            let s = k.unwrap().sign(&aws_lc_rs::rand::SystemRandom::new(), m);
+            s.unwrap().as_ref().to_vec()
+        };
+        let known = super::provider().signature_verification_algorithms;
+        let good = sign(&key, b"said");
+        let check = |m: &[u8], scheme, signature: &[u8], latest| {
+            super::by_its_key(&known, m, &old, scheme, signature, latest).is_ok()
+        };
+        for latest in [false, true] {
+            assert!(check(b"said", S::ECDSA_NISTP256_SHA256, &good, latest));
+            assert!(!check(b"other", S::ECDSA_NISTP256_SHA256, &good, latest));
+            assert!(!check(b"said", S::RSA_PSS_SHA256, &good, latest));
+            assert!(!check(b"said", S::ECDSA_NISTP256_SHA256, &[], latest));
+            let another = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let bad = sign(&another, b"said");
+            assert!(!check(b"said", S::ECDSA_NISTP256_SHA256, &bad, latest));
+        }
+        // Only a certificate that could not be read, of an old version.
+        let unread = rustls::CertificateError::BadEncoding.into();
+        assert!(super::of_an_old_version(&unread, &old));
+        assert!(!super::of_an_old_version(&unread, &new));
+        let misbehaved = rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into();
+        assert!(!super::of_an_old_version(&misbehaved, &old));
     }
 }

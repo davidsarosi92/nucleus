@@ -127,6 +127,7 @@ extension API it is written for.
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.1 | 1 | yes |
 | `sql-fdw` | 0.1.0 | 1 | yes |
+| `sqlserver-fdw` | 0.1.0 | 1 | yes |
 | `tls` | 0.1.6 | 1 | yes |
 | `tls-client` | 0.1.1 | 1 | yes |
 | `trino-fdw` | 0.1.0 | 1 | yes |

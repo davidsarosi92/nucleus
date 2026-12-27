@@ -13089,6 +13089,47 @@ as is a table's `schema_name` (or `table 'schema.name'`).
 
 > **New in 0.5.0.** The foreign data wrappers `clickhouse` and `trino`.
 
+**SQL Server** (`modules/sqlserver-fdw`), 2019 or later, by its documented
+protocol (TDS).
+
+```sql
+CREATE SERVER erp FOREIGN DATA WRAPPER sqlserver OPTIONS (host 'sql.internal', dbname 'erp');
+CREATE SECRET erp_pw VALUE '…';
+CREATE USER MAPPING FOR reporting SERVER erp OPTIONS (user 'reader', secret 'erp_pw');
+IMPORT FOREIGN SCHEMA dbo FROM SERVER erp INTO public;
+```
+
+Options as `mysql`'s; `port` is 1433 by default, `dbname` the database (the
+login's own unless given), `schema_name` a schema in it.
+
+- *Types.*  As themselves; `bit` as `boolean`, `tinyint` as `smallint`,
+  `money` as `numeric`, `datetime`, `datetime2` and `smalldatetime` as
+  `timestamp`, `datetimeoffset` as `timestamptz` (what is written has the
+  offset 0), both to the microsecond, `uniqueidentifier` as `uuid`,
+  `binary`, `varbinary`, `image`, `rowversion` as `bytea`; `xml` and the
+  rest as `text`.  `char(n)` comes with its blanks.
+- *Text is compared as here*, by its bytes, whatever the column's
+  collation; an equality still finds its row by an index there.  A
+  `varchar` whose code page lacks a character would store it as `?`:
+  refused instead (`22P05`).
+- *Sent*: `=`, `<>`, ranges, `IN`, `IS [NOT] NULL`; `ORDER BY … LIMIT`;
+  `count`, exact `sum`s, `min`, `max` with `GROUP BY`; joins of two of its
+  tables on equal columns.  `LIKE` and the rest are worked out here.
+- *Transactions.*  One there for the local one, with savepoints, committed
+  just before it.  Its reads are of one snapshot where the database has
+  `ALLOW_SNAPSHOT_ISOLATION ON` — then a write to a row changed since is
+  `40001` —, else each statement sees what is committed by then.  Some
+  errors there undo the whole transaction: what follows in it is `40001`.
+- *Logins*: SQL Server's own; not Windows's (Kerberos, NTLM) nor Entra's.
+- *Its link*: TLS from the first byte (TDS 8.0; SQL Server 2025, 2022 on
+  Windows) where the server has it, else begun within the protocol, before
+  the login.  `tls 'off'` is to this machine alone, whoever says it
+  (`22023`): the login shows the password.  With no certificate given,
+  SQL Server makes one for itself: `verify` refuses it, and `tls_pin` holds
+  only until the server restarts.
+
+> **New in 0.5.0.** The foreign data wrapper `sqlserver`.
+
 **How the links to other systems are secured.**  One option for all of
 them, `tls` (PostgreSQL's servers take it too, in place of `sslmode`):
 

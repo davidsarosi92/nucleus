@@ -6,7 +6,11 @@
 # Docker on free ports of this machine, one system after the other, each
 # removed at its end.
 #
-#   scripts/foreign-test.sh [mysql] [clickhouse] [trino] [-- cargo test's arguments]
+#   scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [-- cargo test's arguments]
+#
+# SQL Server runs only when named, and only for who has read Microsoft's
+# terms for its image and says so: ACCEPT_EULA=Y (the free Developer
+# edition, for development and tests).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -71,12 +75,19 @@ mysql() {
     cargo test -p nucleus-mysql-fdw --test servers "$@"
 }
 
-clickhouse() {
+# A certificate for localhost in $work, and its SHA-256 in $pin.
+certificate() {
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost \
     -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
   chmod 755 "$work"
   chmod 644 "$work/key.pem"
+  pin=$(openssl x509 -in "$work/cert.pem" -noout -fingerprint -sha256)
+  pin=$(echo "${pin#*=}" | tr -d :)
+}
+
+clickhouse() {
+  certificate
   cat >"$work/tls.xml" <<'XML'
 <clickhouse>
   <https_port>8443</https_port>
@@ -91,10 +102,9 @@ XML
     -v "$work/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro" \
     -e CLICKHOUSE_USER=nucleus -e CLICKHOUSE_PASSWORD=$password
   ready "$name" curl -fsS "http://$(port "$name" 8123)/ping"
-  pin=$(openssl x509 -in "$work/cert.pem" -noout -fingerprint -sha256)
   NUCLEUS_CLICKHOUSE=$(port "$name" 8123) NUCLEUS_CLICKHOUSE_PASSWORD=$password \
     NUCLEUS_CLICKHOUSE_TLS=$(port "$name" 8443) \
-    NUCLEUS_CLICKHOUSE_PIN=$(echo "${pin#*=}" | tr -d :) \
+    NUCLEUS_CLICKHOUSE_PIN=$pin \
     cargo test -p nucleus-clickhouse-fdw --test servers "$@"
 }
 
@@ -105,13 +115,41 @@ trino() {
   NUCLEUS_TRINO=$(port "$name" 8080) cargo test -p nucleus-trino-fdw --test servers "$@"
 }
 
+sqlserver() {
+  if [ "${ACCEPT_EULA:-}" != Y ]; then
+    echo "SQL Server's image is under Microsoft's terms: ACCEPT_EULA=Y says you accept them" >&2
+    exit 2
+  fi
+  # (Without one it takes no TLS from the first byte, TDS 8.0; 2022 on
+  # Linux takes none with one either.)
+  certificate
+  cat >"$work/mssql.conf" <<'CONF'
+[network]
+tlscert = /tls/cert.pem
+tlskey = /tls/key.pem
+CONF
+  registry=mcr.microsoft.com/mssql/server
+  for image in ${SQLSERVER_IMAGES:-$registry:2022-latest $registry:2025-latest}; do
+    start "sqlserver-${image##*:}" "$image" --platform linux/amd64 -p 127.0.0.1::1433 \
+      -v "$work:/tls:ro" -v "$work/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
+      -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD="$password-1A" \
+      -e MSSQL_MEMORY_LIMIT_MB=2048
+    ready "$name" docker exec "$name" /opt/mssql-tools18/bin/sqlcmd -C -b -S 127.0.0.1 \
+      -U sa -P "$password-1A" -Q 'SELECT 1'
+    NUCLEUS_SQLSERVER=$(port "$name" 1433) NUCLEUS_SQLSERVER_PASSWORD=$password-1A \
+      NUCLEUS_SQLSERVER_PIN=$pin \
+      cargo test -p nucleus-sqlserver-fdw --test servers "$@"
+    end
+  done
+}
+
 systems=""
 while [ $# -gt 0 ]; do
   case $1 in
-    mysql | clickhouse | trino) systems="$systems $1" ;;
+    mysql | clickhouse | trino | sqlserver) systems="$systems $1" ;;
     --) shift && break ;;
     *)
-      echo "usage: scripts/foreign-test.sh [mysql] [clickhouse] [trino] [-- arguments]" >&2
+      echo "usage: scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [-- arguments]" >&2
       exit 2
       ;;
   esac

@@ -162,6 +162,11 @@ pub trait Dialect: Send + Sync + 'static {
         }
     }
 
+    /// The number of rows.
+    fn count_all(&self) -> &'static str {
+        "count(*)"
+    }
+
     /// The call of an aggregate whose answer's type
     /// [`aggregate`](Self::aggregate) says, of `expr` of type `t`: NULL of
     /// no rows, `Count`'s 0.
@@ -395,9 +400,11 @@ pub fn select<D: Dialect>(
     }
     sql.push_str(&groups);
     if !req.order.is_empty() {
-        let keys = req
-            .order
-            .iter()
+        // (A column again orders nothing more, and SQL Server refuses it.)
+        let again = |i: usize, o: &Order| req.order[..i].iter().any(|p| p.key == o.key);
+        let keys = (req.order.iter().enumerate())
+            .filter(|(i, o)| !again(*i, o))
+            .map(|(_, o)| o)
             .map(|o| order(d, o, cols, &name).ok_or_else(|| unwritten(o)))
             .collect::<Result<Vec<_>>>()?;
         sql.push_str(" ORDER BY ");
@@ -461,7 +468,7 @@ fn grouped<D: Dialect>(
                 d.answered(d.aggregated(c.func, &d.exact(&name(i), t), t), t)
             }
             (Some(i), Some(t)) => d.aggregated(c.func, &name(i), t),
-            _ => "count(*)".into(),
+            _ => d.count_all().into(),
         });
     }
     let by = match by.is_empty() {
