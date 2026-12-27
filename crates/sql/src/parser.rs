@@ -5,6 +5,7 @@
 //! for a PostgreSQL-like dialect (PLAN.md D4).
 
 use crate::ast::*;
+use crate::databases::Change as Databases;
 use crate::error::{Error, Result};
 use crate::ext::Volatility;
 use crate::lexer::{Token, tokenize};
@@ -702,7 +703,67 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An identifier (a non-reserved word or a quoted name).
+    /// A `CONNECTION LIMIT`'s number (`-1`: none).
+    fn connection_limit(&mut self) -> Result<Option<u32>> {
+        let neg = self.eat_op("-");
+        match self.next() {
+            Some(Token::Number(n)) => n
+                .parse::<u32>()
+                .map(|n| (!neg).then_some(n))
+                .map_err(|_| Error::syntax("bad connection limit")),
+            _ => Err(self.error("expected a number")),
+        }
+    }
+
+    /// `CREATE DATABASE`, after the words.
+    fn create_database(&mut self) -> Result<Statement> {
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = self.ident()?;
+        let (mut owner, mut limit) = (None, None);
+        self.eat_kw("with");
+        while let Some(Token::Word(w)) = self.peek() {
+            let w = w.clone();
+            self.pos += 1;
+            if w == "connection" {
+                self.expect_kw("limit")?;
+                self.eat_op("=");
+                limit = self.connection_limit()?;
+                continue;
+            }
+            self.eat_op("=");
+            if w == "owner" {
+                owner = Some(self.ident()?).filter(|o| o != "default");
+                continue;
+            }
+            // What PostgreSQL's tools write, where it says what is so here.
+            let value = match self.next() {
+                Some(Token::Word(v) | Token::Quoted(v) | Token::Str(v)) => v.to_ascii_lowercase(),
+                _ => return Err(self.error("expected a value")),
+            };
+            let same = value == "default"
+                || match w.as_str() {
+                    "encoding" => matches!(value.as_str(), "utf8" | "utf-8" | "unicode"),
+                    "template" => matches!(value.as_str(), "template0" | "template1"),
+                    "lc_collate" | "lc_ctype" | "locale" => {
+                        matches!(value.as_str(), "c" | "c.utf-8" | "c.utf8" | "posix")
+                    }
+                    _ => return Err(Error::syntax(format!("unknown option \"{w}\""))),
+                };
+            if !same {
+                return Err(Error::feature(format!(
+                    "{} {value}: a database is made empty, in UTF-8, ordered by its bytes",
+                    w.to_uppercase()
+                )));
+            }
+        }
+        Ok(Statement::Database(Databases::Create {
+            name,
+            owner,
+            limit,
+            if_not_exists,
+        }))
+    }
+
     /// `[WITH] option …` of `CREATE ROLE` / `ALTER ROLE`.
     fn role_options(&mut self) -> Result<Vec<RoleOption>> {
         self.eat_kw("with");
@@ -719,16 +780,11 @@ impl<'a> Parser<'a> {
                 "noinherit" => RoleOption::Inherit(false),
                 "createrole" => RoleOption::CreateRole(true),
                 "nocreaterole" => RoleOption::CreateRole(false),
+                "createdb" => RoleOption::CreateDb(true),
+                "nocreatedb" => RoleOption::CreateDb(false),
                 "connection" => {
                     self.expect_kw("limit")?;
-                    let neg = self.eat_op("-");
-                    let n = match self.next() {
-                        Some(Token::Number(n)) => n
-                            .parse::<u32>()
-                            .map_err(|_| Error::syntax("bad connection limit"))?,
-                        _ => return Err(self.error("expected a number")),
-                    };
-                    RoleOption::ConnectionLimit(if neg { None } else { Some(n) })
+                    RoleOption::ConnectionLimit(self.connection_limit()?)
                 }
                 "password" | "encrypted" => {
                     if w == "encrypted" {
@@ -2211,6 +2267,15 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(schedule(Schedules::Comment(name, text)));
                 }
+                if self.eat_kw("database") {
+                    let name = self.ident()?;
+                    self.expect_kw("is")?;
+                    let text = match self.eat_kw("null") {
+                        true => None,
+                        false => Some(self.string()?),
+                    };
+                    return Ok(Statement::Database(Databases::Comment(name, text)));
+                }
                 let event = self.eat_kws(&["event", "trigger"]);
                 if event || self.eat_kw("trigger") {
                     let name = self.ident()?;
@@ -2792,6 +2857,9 @@ impl<'a> Parser<'a> {
                 None
             };
             return Ok(Statement::CreateBranch { name, from, as_of });
+        }
+        if self.eat_kw("database") {
+            return self.create_database();
         }
         for replace in [false, true] {
             let words: &[&str] = if replace { &["or", "replace"] } else { &[] };
@@ -4204,6 +4272,22 @@ impl<'a> Parser<'a> {
                 if_exists,
             });
         }
+        if self.eat_kw("database") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.ident()?;
+            let mut force = false;
+            if self.eat_kw("with") || self.peek_op("(") {
+                self.expect_op("(")?;
+                self.expect_kw("force")?;
+                self.expect_op(")")?;
+                force = true;
+            }
+            return Ok(Statement::Database(Databases::Drop {
+                name,
+                if_exists,
+                force,
+            }));
+        }
         if self.eat_kw("index") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             return Ok(Statement::DropIndex {
@@ -5340,6 +5424,19 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("database") {
             let database = self.ident()?;
+            if self.eat_kws(&["rename", "to"]) {
+                let to = self.ident()?;
+                return Ok(Statement::Database(Databases::Rename(database, to)));
+            }
+            if self.eat_kws(&["owner", "to"]) {
+                let to = self.ident()?;
+                return Ok(Statement::Database(Databases::Owner(database, to)));
+            }
+            self.eat_kw("with");
+            if self.eat_kws(&["connection", "limit"]) {
+                let limit = self.connection_limit()?;
+                return Ok(Statement::Database(Databases::Limit(database, limit)));
+            }
             if self.eat_kw("reset") {
                 let name = self.ident()?;
                 return Ok(Statement::AlterDatabaseSet {

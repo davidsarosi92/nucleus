@@ -115,6 +115,9 @@ type ByText = crate::by_text::ByText<String, Box<dyn Any + Send>>;
 pub struct CatalogCache {
     /// The snapshot its entries were read at.
     at: Option<Timestamp>,
+    /// The snapshot of the database's home ([`crate::databases`]) they
+    /// were read at, if it has one.
+    home_at: Option<Timestamp>,
     /// What was read of the catalog, by part and name (a map a part, so
     /// a name is looked up as it is borrowed: no key built a lookup).
     entries: HashMap<Part, HashMap<String, Box<dyn Any + Send>>>,
@@ -158,6 +161,20 @@ impl CatalogCache {
                     .insert(name.to_string(), v);
             }
         }
+    }
+
+    /// Keeps the entries only while `home`'s catalog is as when they were
+    /// read: what a role may do comes from there too.
+    pub(crate) fn at_home(&mut self, home: &dyn Kv) {
+        let Ok(txn) = home.begin(nucleus_kv::TxnOptions::read_only()) else {
+            self.home_at = None;
+            return self.clear();
+        };
+        if self.home_at.is_some_and(|at| txn.watched_as_at(at)) {
+            return;
+        }
+        self.clear();
+        self.home_at = Some(txn.read_ts()).filter(|&now| txn.watched_as_at(now));
     }
 
     /// Drops every entry: the catalog read is not current.

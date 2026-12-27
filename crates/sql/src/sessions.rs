@@ -188,19 +188,58 @@ impl Drop for Entry {
     }
 }
 
+/// How many sessions of `kv`'s server there are, in all its databases.
+pub fn count_all(kv: &Arc<dyn Kv>) -> usize {
+    let of = crate::databases::of_server(kv);
+    let all = sessions();
+    of.iter()
+        .filter_map(|i| all.get(i))
+        .map(BTreeMap::len)
+        .sum::<usize>()
+        .max(all.get(&database(kv)).map_or(0, BTreeMap::len))
+}
+
 /// How many sessions of `kv`'s database there are, its branches' too.
 pub fn count(kv: &Arc<dyn Kv>) -> usize {
     sessions().get(&database(kv)).map_or(0, BTreeMap::len)
 }
 
-/// How many of `user`'s there are on `kv`'s branch.
+/// Ends every session of `kv`'s database (it is dropped).
+pub(crate) fn end_all(kv: &Arc<dyn Kv>) {
+    // (Ended with the list let go: ending one may take it off the list.)
+    let all: Vec<Arc<Requests>> = sessions()
+        .get(&database(kv))
+        .map_or_else(Vec::new, |t| t.values().map(|(_, r)| r.clone()).collect());
+    for r in all {
+        r.end();
+    }
+}
+
+/// How many of `user`'s there are: in every database of the server — but
+/// a branch of the main one has roles of its own, and counts its own.
 pub fn count_of(kv: &Arc<dyn Kv>, user: &str) -> usize {
-    let branch = kv.branch_name();
-    sessions().get(&database(kv)).map_or(0, |t| {
+    let home = crate::databases::home_of(kv.instance());
+    let branch = match &home {
+        Some(_) => nucleus_kv::MAIN_BRANCH.to_string(),
+        None => kv.branch_name(),
+    };
+    let main = home.as_ref().unwrap_or(kv);
+    let of = crate::databases::of_server(kv);
+    let all = sessions();
+    let count = |t: &Table, any: bool| {
         t.values()
-            .filter(|(i, _)| i.session_user == user && i.branch == branch)
+            .filter(|(i, _)| i.session_user == user && (any || i.branch == branch))
             .count()
-    })
+    };
+    let mut n = all.get(&database(main)).map_or(0, |t| count(t, false));
+    if branch == nucleus_kv::MAIN_BRANCH {
+        n += of[1..]
+            .iter()
+            .filter_map(|i| all.get(i))
+            .map(|t| count(t, true))
+            .sum::<usize>();
+    }
+    n
 }
 
 /// Whether `info`'s session is `who`'s own: the same login — and the same

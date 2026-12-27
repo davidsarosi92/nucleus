@@ -1758,7 +1758,7 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
                 }
             });
         }
-        Func::CurrentDatabase => return Ok(Value::Text("nucleus".into())),
+        Func::CurrentDatabase => return Ok(Value::Text(crate::databases::current_name()?)),
         _ => {}
     }
     if args.iter().any(Value::is_null) {

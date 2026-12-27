@@ -568,10 +568,30 @@ fn writes_apart(stmt: &Statement) -> bool {
             | Statement::CreateBranch { .. }
             | Statement::DropBranch { .. }
             | Statement::ResetBranch { .. }
+            | Statement::Database(_)
             | Statement::RotateKey { .. }
             | Statement::SetStoragePolicy { .. }
             | Statement::SetRetention { .. }
     )
+}
+
+/// Whether a statement is about what the server keeps for all of its
+/// databases ([`crate::databases`]).
+fn server_wide(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::CreateRole { .. }
+        | Statement::AlterRole { .. }
+        | Statement::RenameRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::CreateToken { .. }
+        | Statement::DropToken { .. }
+        | Statement::CreateAccessRule(..)
+        | Statement::DropAccessRule { .. } => true,
+        Statement::Grant { target, .. } => target.kind == crate::privileges::Kind::Database,
+        _ => false,
+    }
 }
 
 fn in_failed_block() -> Error {
@@ -680,6 +700,7 @@ impl Session {
     pub fn with_registry(kv: Arc<dyn Kv>, registry: Arc<Registry>) -> Self {
         crate::metrics::register();
         crate::catalog_cache::watch(&*kv);
+        crate::databases::enter(&kv);
         Self {
             kv,
             registry,
@@ -720,14 +741,22 @@ impl Session {
         let txn = self.kv.begin(TxnOptions::read_only())?;
         let who = Arc::new(crate::roles::login_identity(&*txn, user)?);
         // CONNECT on the database (PUBLIC has it unless revoked).
+        let database = crate::databases::here(&*txn)?;
         crate::access::with_who(&who, || {
             crate::privileges::Checker::new().require(
                 &*txn,
                 crate::privileges::Kind::Database,
-                crate::privileges::DATABASE,
+                &database,
                 crate::privileges::CONNECT,
                 None,
             )
+        })
+        .map_err(|e| match e.code {
+            // Closed to the role: as if it were not there.
+            "42501" if database != crate::privileges::DATABASE => {
+                crate::databases::unknown(&database)
+            }
+            _ => e,
         })?;
         self.login = who;
         self.who = self.login.clone();
@@ -904,6 +933,9 @@ impl Session {
                 "too many connections for role \"{}\"",
                 self.login.session_user
             )));
+        }
+        if !self.login.superuser {
+            crate::databases::room(&self.kv)?;
         }
         let rule = crate::rules::admit(&*txn, &self.login.session_user, &context, &suspended)?;
         let mut who = (*self.login).clone();
@@ -1619,7 +1651,12 @@ impl Session {
         if let Ok(mut v) = values.lock() {
             v.read_only = read_only;
         }
-        let cache = std::mem::take(&mut self.catalog);
+        let mut cache = std::mem::take(&mut self.catalog);
+        // The roles are the server's: another database's session asks
+        // before each statement whether they changed.
+        if let Some(home) = crate::databases::home_of(self.kv.instance()) {
+            cache.at_home(&*home);
+        }
         let (out, cache) = crate::sequences::with_session(&values, || {
             let prepared = self.prepared.clone();
             let advisory = self.advisory.clone();
@@ -1634,6 +1671,21 @@ impl Session {
         });
         self.catalog = cache;
         out
+    }
+
+    /// The database that keeps what `stmt` is about, if that is not the
+    /// session's: it runs there, in a transaction of its own (none spans
+    /// two databases).
+    fn kept_elsewhere(&self, stmt: &Statement) -> Result<Option<Arc<dyn Kv>>> {
+        if server_wide(stmt) {
+            return Ok(crate::databases::home_of(self.kv.instance()));
+        }
+        match stmt {
+            Statement::AlterDatabaseSet { database, .. } if self.who.superuser => {
+                crate::databases::other(&self.kv, database)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Runs a statement: one about the session itself returns its output,
@@ -1651,6 +1703,24 @@ impl Session {
             && writes_apart(stmt)
         {
             return Err(crate::access::read_only_here());
+        }
+        if let Some(there) = self.kept_elsewhere(stmt)? {
+            if self.block.is_some() {
+                return Err(Error::active_txn(
+                    "a statement about what another database keeps cannot run inside a \
+                     transaction block of this one",
+                )
+                .with_hint(
+                    "The server's roles, tokens, access rules and databases are kept in the \
+                     main database: run it outside the block, or there.",
+                ));
+            }
+            let here = std::mem::replace(&mut self.kv, there);
+            let (r, _) = crate::catalog_cache::with(Default::default(), || {
+                self.run_statement(stmt, params, sink)
+            });
+            self.kv = here;
+            return r;
         }
         match stmt {
             Statement::Begin(mode) => {
@@ -2069,6 +2139,16 @@ impl Session {
                         .collect(),
                     rows: vec![b.row()],
                 })
+            }
+            Statement::Database(c) => {
+                if self.block.is_some() {
+                    return Err(Error::active_txn(format!(
+                        "{} cannot run inside a transaction block",
+                        c.tag()
+                    )));
+                }
+                crate::access::with_who(&self.who, || c.run(&self.kv))?;
+                Ok(Output::Command(c.tag().into()))
             }
             Statement::CreateBranch { .. }
             | Statement::DropBranch { .. }
@@ -4442,6 +4522,12 @@ pub(crate) fn execute_statement(
             return Err(Error::active_txn(
                 "BACKUP cannot run inside a transaction block",
             ));
+        }
+        Statement::Database(c) => {
+            return Err(Error::active_txn(format!(
+                "{} cannot run inside a transaction block",
+                c.tag()
+            )));
         }
         Statement::CreateBranch { .. }
         | Statement::DropBranch { .. }

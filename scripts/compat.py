@@ -140,6 +140,7 @@ FORMATS = [
     ("event triggers", "disk", "crates/sql/src/triggers/events.rs", r"EVENT_TRIGGER_VERSION"),
     ("schedules", "disk", "crates/sql/src/schedules.rs", r"SCHEDULE_\w*VERSION"),
     ("roles", "disk", "crates/sql/src/roles.rs", r"VERSION"),
+    ("databases", "disk", "crates/sql/src/databases.rs", r"VERSION"),
     ("privileges", "disk", "crates/sql/src/privileges.rs", r"VERSION"),
     ("policies", "disk", "crates/sql/src/policies.rs", r"VERSION"),
     ("rules", "disk", "crates/sql/src/rules.rs", r"VERSION"),

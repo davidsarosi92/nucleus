@@ -109,7 +109,9 @@ impl Kind {
             Kind::Function => EXECUTE,
             Kind::Type => USAGE,
             Kind::Schema if name == schemas::PUBLIC => USAGE,
-            Kind::Database => CONNECT | TEMPORARY,
+            Kind::Database if name == DATABASE => CONNECT | TEMPORARY,
+            // Another is closed until its owner opens it (§M30 A11).
+            Kind::Database => TEMPORARY,
             _ => 0,
         }
     }
@@ -262,6 +264,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
             | Kind::Server
             | Kind::Schema
             | Kind::Function
+            | Kind::Database
     ) {
         return Ok(None);
     }
@@ -279,6 +282,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),
             Kind::Sequence => crate::sequences::get(txn, name)?.map(|s| s.owner),
+            Kind::Database => crate::databases::get(txn, name)?.map(|d| d.owner),
             Kind::Function => crate::routines::by_object(txn, name)?.map(|r| r.owner.clone()),
             _ => crate::usertypes::owner(txn, name)?,
         })
@@ -294,7 +298,13 @@ pub fn acl(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Acl> {
 
 /// [`acl`], read from the catalog.
 fn read_acl(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Acl> {
-    if let Some(b) = txn.get(&acl_key(kind, name))? {
+    let read = |txn: &dyn KvTxn| Ok(txn.get(&acl_key(kind, name))?);
+    let record = match kind {
+        // What a role may do with a whole database is kept at home.
+        Kind::Database => crate::databases::at_home(txn, read)?,
+        _ => read(txn)?,
+    };
+    if let Some(b) = record {
         return decode(&b);
     }
     let mut acl = Acl::new();
@@ -1034,7 +1044,11 @@ fn exists(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<()> {
         }
         Kind::Server => crate::foreign::server(txn, name)?.is_some(),
         Kind::Schema => schemas::exists(txn, name)?,
-        Kind::Database => name == DATABASE,
+        Kind::Database => {
+            name == DATABASE
+                || crate::databases::get(txn, name)?
+                    .is_some_and(|d| d.state == crate::databases::State::Ready)
+        }
         Kind::Secret => crate::secrets::get(txn, name)?.is_some(),
         Kind::Model => crate::models::get(txn, name)?.is_some(),
         Kind::Sequence => crate::sequences::get(txn, name)?.is_some(),
@@ -1099,7 +1113,7 @@ pub fn rename_grantee(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// The database's name (one per store).
+/// The main database's name.
 pub const DATABASE: &str = "nucleus";
 
 /// What a DDL statement needs of the current role, checked before it
@@ -1250,7 +1264,13 @@ pub fn authorize_ddl(
         Statement::CreatePropertyGraph(def) if schemas::schema_of(&def.name) != "public" => {
             create(&def.name)?
         }
-        Statement::CreateSchema { .. } => c.require(txn, Kind::Database, DATABASE, CREATE, None)?,
+        Statement::CreateSchema { .. } => c.require(
+            txn,
+            Kind::Database,
+            &crate::databases::here(txn)?,
+            CREATE,
+            None,
+        )?,
         Statement::DropSchema { names, .. } => {
             for name in names {
                 if schemas::get(txn, name)?.is_some() {
@@ -1266,7 +1286,13 @@ pub fn authorize_ddl(
         Statement::RenameSchema { name, .. } => {
             if schemas::get(txn, name)?.is_some() {
                 c.require_owner(txn, Kind::Schema, name)?;
-                c.require(txn, Kind::Database, DATABASE, CREATE, None)?;
+                c.require(
+                    txn,
+                    Kind::Database,
+                    &crate::databases::here(txn)?,
+                    CREATE,
+                    None,
+                )?;
             }
         }
         Statement::AlterSequence {
@@ -1284,9 +1310,13 @@ pub fn authorize_ddl(
         Statement::CreateSecret { .. }
         | Statement::CreateModel { .. }
         | Statement::RecordMigration { .. }
-        | Statement::ForgetMigration { .. } => {
-            c.require(txn, Kind::Database, DATABASE, CREATE, None)?
-        }
+        | Statement::ForgetMigration { .. } => c.require(
+            txn,
+            Kind::Database,
+            &crate::databases::here(txn)?,
+            CREATE,
+            None,
+        )?,
         Statement::DropModel { name, .. } => {
             if crate::models::get(txn, name)?.is_some() {
                 c.require_owner(txn, Kind::Model, name)?;
@@ -1295,7 +1325,13 @@ pub fn authorize_ddl(
         // Federation (PLAN.md §M24): a server is made by whom may create in
         // the database; a foreign table in the schema; a mapping is the
         // server owner's or a user's own (checked where it is made).
-        Statement::CreateServer { .. } => c.require(txn, Kind::Database, DATABASE, CREATE, None)?,
+        Statement::CreateServer { .. } => c.require(
+            txn,
+            Kind::Database,
+            &crate::databases::here(txn)?,
+            CREATE,
+            None,
+        )?,
         Statement::AlterServer { name, .. } => {
             if crate::foreign::server(txn, name)?.is_some() {
                 c.require_owner(txn, Kind::Server, name)?;

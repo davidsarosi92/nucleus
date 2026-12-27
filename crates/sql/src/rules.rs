@@ -213,15 +213,17 @@ pub fn host(addr: std::net::IpAddr) -> crate::inet::Net {
 /// Every rule, in order.
 pub fn all(txn: &dyn KvTxn) -> Result<Vec<Rule>> {
     let end = nucleus_kv::prefix_end(&RULES).expect("rule prefix");
-    let mut out = Vec::new();
-    for e in txn.scan(
-        std::ops::Bound::Included(&RULES[..]),
-        std::ops::Bound::Excluded(&end[..]),
-    )? {
-        out.push(Rule::decode(&e?.1)?);
-    }
-    out.sort_by_key(|r| r.position);
-    Ok(out)
+    crate::databases::at_home(txn, |txn| {
+        let mut out = Vec::new();
+        for e in txn.scan(
+            std::ops::Bound::Included(&RULES[..]),
+            std::ops::Bound::Excluded(&end[..]),
+        )? {
+            out.push(Rule::decode(&e?.1)?);
+        }
+        out.sort_by_key(|r| r.position);
+        Ok(out)
+    })
 }
 
 fn put(txn: &mut dyn KvTxn, r: &Rule) -> Result<()> {

@@ -899,6 +899,8 @@ pub enum Statement {
     Trigger(crate::triggers::Change),
     /// Of schedules.
     Schedule(Box<crate::schedules::Change>),
+    /// Of the server's databases.
+    Database(crate::databases::Change),
     /// `DROP POLICY [IF EXISTS] name ON table`.
     DropPolicy {
         /// The policy.
@@ -2302,6 +2304,8 @@ pub enum RoleOption {
     Inherit(bool),
     /// `CREATEROLE` / `NOCREATEROLE`.
     CreateRole(bool),
+    /// `CREATEDB` / `NOCREATEDB`.
+    CreateDb(bool),
     /// `CONNECTION LIMIT n` (`-1`: none).
     ConnectionLimit(Option<u32>),
     /// `PASSWORD 'p'` / `PASSWORD NULL`.

@@ -826,8 +826,9 @@ fn create(
     o: &Options,
     if_not_exists: bool,
 ) -> Result<()> {
-    use crate::privileges::{CREATE, Checker, DATABASE, Kind};
-    Checker::new().require(&*txn, Kind::Database, DATABASE, CREATE, None)?;
+    use crate::privileges::{CREATE, Checker, Kind};
+    let database = crate::databases::here(&*txn)?;
+    Checker::new().require(&*txn, Kind::Database, &database, CREATE, None)?;
     unlimited()?;
     if get(&*txn, name)?.is_some() {
         return match if_not_exists {

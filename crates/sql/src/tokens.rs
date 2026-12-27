@@ -187,14 +187,16 @@ impl Token {
 /// Every token.
 pub fn all(txn: &dyn KvTxn) -> Result<Vec<Token>> {
     let end = nucleus_kv::prefix_end(&TOKENS).expect("token prefix");
-    let mut out = Vec::new();
-    for e in txn.scan(
-        std::ops::Bound::Included(&TOKENS[..]),
-        std::ops::Bound::Excluded(&end[..]),
-    )? {
-        out.push(Token::decode(&e?.1)?);
-    }
-    Ok(out)
+    crate::databases::at_home(txn, |txn| {
+        let mut out = Vec::new();
+        for e in txn.scan(
+            std::ops::Bound::Included(&TOKENS[..]),
+            std::ops::Bound::Excluded(&end[..]),
+        )? {
+            out.push(Token::decode(&e?.1)?);
+        }
+        Ok(out)
+    })
 }
 
 /// The token that logs in as `login`.
@@ -202,7 +204,9 @@ pub fn get(txn: &dyn KvTxn, login: &str) -> Result<Option<Token>> {
     if !login.starts_with(PREFIX) {
         return Ok(None);
     }
-    txn.get(&key(login))?.map(|b| Token::decode(&b)).transpose()
+    crate::databases::at_home(txn, |txn| {
+        txn.get(&key(login))?.map(|b| Token::decode(&b)).transpose()
+    })
 }
 
 fn by_name(txn: &dyn KvTxn, name: &str) -> Result<Option<Token>> {

@@ -43,6 +43,8 @@ pub struct Role {
     pub inherit: bool,
     /// May create, alter and drop roles other than administrators.
     pub createrole: bool,
+    /// May make databases ([`crate::databases`]).
+    pub createdb: bool,
     /// The most sessions it may have at once (`None`: no limit).
     pub connection_limit: Option<u32>,
     /// Its password's SCRAM-SHA-256 verifier (`None`: no password).
@@ -60,6 +62,7 @@ impl Role {
             login: false,
             inherit: true,
             createrole: false,
+            createdb: false,
             connection_limit: None,
             password: None,
             valid_until: None,
@@ -71,7 +74,8 @@ impl Role {
         let flags = u8::from(self.superuser)
             | u8::from(self.login) << 1
             | u8::from(self.inherit) << 2
-            | u8::from(self.createrole) << 3;
+            | u8::from(self.createrole) << 3
+            | u8::from(self.createdb) << 4;
         w.u8(VERSION)
             .str(&self.name)
             .u8(flags)
@@ -106,6 +110,7 @@ impl Role {
             login: flags & 2 != 0,
             inherit: flags & 4 != 0,
             createrole: flags & 8 != 0,
+            createdb: flags & 16 != 0,
             connection_limit,
             password,
             valid_until,
@@ -129,16 +134,20 @@ fn member_key(role: &str, member: &str) -> Vec<u8> {
 
 fn scan(txn: &dyn KvTxn, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let end = nucleus_kv::prefix_end(prefix).expect("a catalog prefix");
-    txn.scan(Bound::Included(prefix), Bound::Excluded(&end))?
-        .map(|e| e.map_err(Into::into))
-        .collect()
+    crate::databases::at_home(txn, |txn| {
+        txn.scan(Bound::Included(prefix), Bound::Excluded(&end))?
+            .map(|e| e.map_err(Into::into))
+            .collect()
+    })
 }
 
 /// The role called `name`.
 pub fn get(txn: &dyn KvTxn, name: &str) -> Result<Option<Role>> {
-    txn.get(&role_key(name))?
-        .map(|b| Role::decode(&b))
-        .transpose()
+    crate::databases::at_home(txn, |txn| {
+        txn.get(&role_key(name))?
+            .map(|b| Role::decode(&b))
+            .transpose()
+    })
 }
 
 /// Every role, by name.
@@ -194,12 +203,14 @@ pub fn memberships(txn: &dyn KvTxn) -> Result<Vec<Membership>> {
 
 /// The membership of `member` in `role`, if any.
 pub fn membership(txn: &dyn KvTxn, role: &str, member: &str) -> Result<Option<Membership>> {
-    Ok(txn.get(&member_key(role, member))?.map(|v| Membership {
-        role: role.to_string(),
-        member: member.to_string(),
-        admin_option: v.first() == Some(&1),
-        condition: condition_of(&v),
-    }))
+    crate::databases::at_home(txn, |txn| {
+        Ok(txn.get(&member_key(role, member))?.map(|v| Membership {
+            role: role.to_string(),
+            member: member.to_string(),
+            admin_option: v.first() == Some(&1),
+            condition: condition_of(&v),
+        }))
+    })
 }
 
 /// Makes `member` a member of `role` (or changes its admin option).
@@ -411,6 +422,16 @@ fn apply(txn: &mut dyn KvTxn, role: &mut Role, options: &[RoleOption]) -> Result
             RoleOption::Login(b) => role.login = *b,
             RoleOption::Inherit(b) => role.inherit = *b,
             RoleOption::CreateRole(b) => role.createrole = *b,
+            RoleOption::CreateDb(b) => {
+                // Given on by who has it alone.
+                if *b && !role.createdb {
+                    let who = access::current();
+                    if !who.superuser && !get(&*txn, &who.user)?.is_some_and(|r| r.createdb) {
+                        return Err(denied("giving CREATEDB needs CREATEDB or a superuser"));
+                    }
+                }
+                role.createdb = *b;
+            }
             RoleOption::ConnectionLimit(n) => role.connection_limit = *n,
             RoleOption::Password(None) => role.password = None,
             RoleOption::Password(Some(p)) => {
@@ -562,6 +583,15 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                     "role name \"{to}\" is reserved"
                 )));
             }
+            // Records name their owner, and no transaction spans two stores.
+            let elsewhere = crate::databases::owned_by(&*txn, name)?;
+            if !elsewhere.is_empty() {
+                return Err(Error::dependent_objects(format!(
+                    "role \"{name}\" cannot be renamed because it owns {}",
+                    elsewhere.join(", ")
+                ))
+                .with_hint("Give them to another role first."));
+            }
             let members = memberships(&*txn)?;
             drop(txn, name)?;
             role.name = to.clone();
@@ -607,56 +637,8 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                         "current user cannot be dropped: \"{name}\""
                     )));
                 }
-                let mut owned: Vec<String> = crate::catalog::tables(&*txn)?
-                    .into_iter()
-                    .filter(|t| t.owner.as_deref() == Some(name.as_str()))
-                    .map(|t| format!("table {}", t.name))
-                    .collect();
-                owned.extend(
-                    crate::enums::all(&*txn)?
-                        .into_iter()
-                        .filter(|e| e.owner.as_deref() == Some(name.as_str()))
-                        .map(|e| format!("type {}", e.name)),
-                );
-                owned.extend(
-                    crate::usertypes::all(&*txn)?
-                        .into_iter()
-                        .filter(|t| t.owner == *name)
-                        .map(|t| format!("type {}", t.name)),
-                );
-                owned.extend(
-                    crate::secrets::all(&*txn)?
-                        .into_iter()
-                        .filter(|s| s.owner == *name)
-                        .map(|s| format!("secret {}", s.name)),
-                );
-                owned.extend(
-                    crate::models::all(&*txn)?
-                        .into_iter()
-                        .filter(|m| m.owner == *name)
-                        .map(|m| format!("model {}", m.name)),
-                );
-                owned.extend(
-                    crate::graphs::all(&*txn)?
-                        .into_iter()
-                        .filter(|g| g.owner == *name)
-                        .map(|g| format!("property graph {}", g.name)),
-                );
-                owned.extend(
-                    crate::schemas::owned_by(&*txn, name)?
-                        .into_iter()
-                        .map(|s| format!("schema {s}")),
-                );
-                owned.extend(
-                    crate::views::all(&*txn)?
-                        .into_iter()
-                        .filter(|v| v.owner == *name)
-                        .map(|v| format!("view {}", v.name)),
-                );
-                owned.extend(crate::routine_uses::owned_by(&*txn, name)?);
-                owned.extend(crate::schedules::owned_by(&*txn, name)?);
-                owned.extend(crate::foreign::owned_by(&*txn, name)?);
-                owned.extend(crate::privileges::held_by(&*txn, name)?);
+                let mut owned = owned_by(&*txn, name)?;
+                owned.extend(crate::databases::owned_by(&*txn, name)?);
                 if !owned.is_empty() {
                     return Err(Error::dependent_objects(format!(
                         "role \"{name}\" cannot be dropped because it owns {}",
@@ -718,6 +700,62 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
         }
         _ => Err(Error::internal("not a role statement")),
     }
+}
+
+/// What role `name` owns, or holds privileges on, in the database `txn`
+/// reads.
+pub(crate) fn owned_by(txn: &dyn KvTxn, name: &str) -> Result<Vec<String>> {
+    let mut owned: Vec<String> = crate::catalog::tables(txn)?
+        .into_iter()
+        .filter(|t| t.owner.as_deref() == Some(name))
+        .map(|t| format!("table {}", t.name))
+        .collect();
+    owned.extend(
+        crate::enums::all(txn)?
+            .into_iter()
+            .filter(|e| e.owner.as_deref() == Some(name))
+            .map(|e| format!("type {}", e.name)),
+    );
+    owned.extend(
+        crate::usertypes::all(txn)?
+            .into_iter()
+            .filter(|t| t.owner == *name)
+            .map(|t| format!("type {}", t.name)),
+    );
+    owned.extend(
+        crate::secrets::all(txn)?
+            .into_iter()
+            .filter(|s| s.owner == *name)
+            .map(|s| format!("secret {}", s.name)),
+    );
+    owned.extend(
+        crate::models::all(txn)?
+            .into_iter()
+            .filter(|m| m.owner == *name)
+            .map(|m| format!("model {}", m.name)),
+    );
+    owned.extend(
+        crate::graphs::all(txn)?
+            .into_iter()
+            .filter(|g| g.owner == *name)
+            .map(|g| format!("property graph {}", g.name)),
+    );
+    owned.extend(
+        crate::schemas::owned_by(txn, name)?
+            .into_iter()
+            .map(|s| format!("schema {s}")),
+    );
+    owned.extend(
+        crate::views::all(txn)?
+            .into_iter()
+            .filter(|v| v.owner == *name)
+            .map(|v| format!("view {}", v.name)),
+    );
+    owned.extend(crate::routine_uses::owned_by(txn, name)?);
+    owned.extend(crate::schedules::owned_by(txn, name)?);
+    owned.extend(crate::foreign::owned_by(txn, name)?);
+    owned.extend(crate::privileges::held_by(txn, name)?);
+    Ok(owned)
 }
 
 /// Whether the current role may grant `role`: an administrator, a role with

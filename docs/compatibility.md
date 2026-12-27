@@ -58,6 +58,7 @@ refused, naming both, and older ones still read:
 | event triggers | disk | 1 | `crates/sql/src/triggers/events.rs` |
 | schedules | disk | 1 | `crates/sql/src/schedules.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
+| databases | disk | 1 | `crates/sql/src/databases.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |
 | policies | disk | 1 | `crates/sql/src/policies.rs` |
 | rules | disk | 1 | `crates/sql/src/rules.rs` |

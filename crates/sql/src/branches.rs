@@ -43,6 +43,12 @@ pub fn create(
             "branch \"{name}\" already exists"
         )));
     }
+    // A client names a database of the server the same way.
+    if crate::databases::get(&*kv.begin(nucleus_kv::TxnOptions::read_only())?, name)?.is_some() {
+        return Err(Error::duplicate_database(format!(
+            "database \"{name}\" already exists"
+        )));
+    }
     let base = match from {
         Some(f) if f != kv.branch_name() => {
             find(&all, f)?;

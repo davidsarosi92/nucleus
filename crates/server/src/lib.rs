@@ -163,19 +163,23 @@ pub fn password_method(config: &Config, kv: &dyn Kv, user: &str) -> &'static str
 }
 
 /// The name a client gives for the database: `nucleus` (or `main`, or
-/// none) the main one, another a branch of it (PLAN.md §M14.13) —
-/// `3D000` when there is none.
+/// none) the main one, another a database of the server (PLAN.md §M30
+/// A11) or a branch of the main one (§M14.13) — `3D000` when there is
+/// neither.
 pub const DATABASE_NAME: &str = "nucleus";
 
-/// The database a client names ([`DATABASE_NAME`]): `kv` itself, or its
-/// branch.
+/// The database a client names ([`DATABASE_NAME`]): `kv`, the server's
+/// main one, itself, another of the server's, or a branch of `kv`.
+/// Whether the client may enter it, its login asks.
 pub fn branch_of(kv: &Arc<dyn Kv>, name: &str) -> nucleus_sql::Result<Arc<dyn Kv>> {
     if name.is_empty() || name == DATABASE_NAME || name == nucleus_kv::MAIN_BRANCH {
         return Ok(Arc::clone(kv));
     }
-    kv.branch(name).map_err(|_| {
-        nucleus_sql::Error::undefined_database(format!("database \"{name}\" does not exist"))
-    })
+    if let Some(other) = nucleus_sql::databases::named(kv, name)? {
+        return Ok(other);
+    }
+    kv.branch(name)
+        .map_err(|_| nucleus_sql::databases::unknown(name))
 }
 
 /// Whether the server takes one more session for `session`'s user: not
@@ -187,7 +191,7 @@ pub fn room_for(
 ) -> nucleus_sql::Result<()> {
     if let Some(max) = config.max_connections
         && !session.who().superuser
-        && nucleus_sql::sessions::count(kv) >= max
+        && nucleus_sql::sessions::count_all(kv) >= max
     {
         return Err(nucleus_sql::Error::too_many_connections(
             "sorry, too many clients already",

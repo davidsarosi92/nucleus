@@ -313,6 +313,12 @@ pub const KNOWN: &[Known] = &[
         check: lifetime,
     },
     Known {
+        name: crate::databases::NEW_ACCESS,
+        default: "closed",
+        description: "who may enter a database made from now on: closed (its owner and the administrators, until GRANT CONNECT) or open (every role)",
+        check: closed_or_open,
+    },
+    Known {
         name: "login_lock_failures",
         default: "10",
         description: "failed logins in a row after which a role is locked for login_lock_time",
@@ -325,6 +331,23 @@ pub const KNOWN: &[Known] = &[
         check: duration_text,
     },
 ];
+
+/// The settings about roles and logins, which the main database keeps for
+/// the server.
+const OF_THE_SERVER: [&str; 5] = [
+    "password_min_length",
+    "password_lifetime",
+    "login_lock_failures",
+    "login_lock_time",
+    crate::databases::NEW_ACCESS,
+];
+
+fn closed_or_open(v: &str) -> Result<String> {
+    match v.to_ascii_lowercase().as_str() {
+        v @ ("closed" | "open") => Ok(v.to_string()),
+        _ => Err(Error::invalid_parameter("closed or open")),
+    }
+}
 
 fn known(name: &str) -> Result<&'static Known> {
     KNOWN.iter().find(|k| k.name == name).ok_or_else(|| {
@@ -372,12 +395,17 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<(&'static Known, String, bool)>> {
 /// `ALTER DATABASE … SET name = value` (`None`: `RESET`).
 pub fn set(txn: &mut dyn KvTxn, database: &str, name: &str, value: Option<&str>) -> Result<()> {
     crate::access::require_superuser("ALTER DATABASE … SET")?;
-    if database != crate::privileges::DATABASE {
-        return Err(Error::undefined_database(format!(
-            "database \"{database}\" does not exist"
-        )));
+    let here = crate::databases::here(&*txn)?;
+    if database != here {
+        return Err(crate::databases::missing(database));
     }
     let k = known(name)?;
+    if here != crate::privileges::DATABASE && OF_THE_SERVER.contains(&name) {
+        return Err(Error::invalid_parameter(format!(
+            "\"{name}\" is the server's, not a database's: set it on \"{}\"",
+            crate::privileges::DATABASE
+        )));
+    }
     match value {
         Some(v) => {
             let v = (k.check)(v).map_err(|e| {

@@ -38,6 +38,7 @@ pub mod composites;
 pub mod conditions;
 pub mod convert;
 pub mod copy;
+pub mod databases;
 pub mod datetime;
 pub mod dbsettings;
 pub mod ddsketch;

@@ -46,6 +46,7 @@
 //! | `nc_catalog.routines` | stored function or procedure (`CREATE FUNCTION`) |
 //! | `nc_catalog.schedules` | schedule ([`crate::schedules`]) the role may see |
 //! | `nc_catalog.schedule_runs` | run of one of them |
+//! | `nc_catalog.databases` | database of the server the role may enter ([`crate::databases`]) |
 //! | `nc_catalog.definitions` | schema object, as the statement that makes it ([`crate::definitions`]) |
 //! | `nc_catalog.metrics` | metric series of the process (PLAN.md §M14.18), as the exporters see them |
 
@@ -132,6 +133,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("login", B),
             ("inherit", B),
             ("createrole", B),
+            ("createdb", B),
             ("connection_limit", I),
             ("has_password", B),
             ("valid_until", DataType::TimestampTz),
@@ -215,6 +217,17 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         ],
     ),
     ("branches", &[("name", T), ("parent", T), ("current", B)]),
+    (
+        "databases",
+        &[
+            ("name", T),
+            ("owner", T),
+            ("current", B),
+            ("connection_limit", I),
+            ("created", DataType::TimestampTz),
+            ("comment", T),
+        ],
+    ),
     (
         "ranges",
         &[
@@ -1242,6 +1255,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     Value::Bool(r.login),
                     Value::Bool(r.inherit),
                     Value::Bool(r.createrole),
+                    Value::Bool(r.createdb),
                     r.connection_limit
                         .map_or(Value::Null, |n| Value::Int(i64::from(n))),
                     Value::Bool(r.password.is_some()),
@@ -2434,6 +2448,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "schedules" => out = crate::schedules::rows(txn)?,
+        "databases" => out = crate::databases::rows(txn)?,
         "schedule_runs" => out = crate::schedules::run_rows(txn)?,
         "property_graphs" => {
             for g in crate::graphs::all(txn)? {

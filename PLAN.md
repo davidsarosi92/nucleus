@@ -23374,6 +23374,39 @@ has the feature), DOCS, changelog.
   From one database another is read, never written, as any other system
   is (A8); what must be written together belongs in schemas of one.
 
+- **A12 — a server found, and its links tried** (the owner, 2026-12-27,
+  for nucleus-workbench's issue 1: servers found on a network, linked,
+  seen as a graph and tested together).  In 0.5.0, after A11:
+  - *what it is, before a login:* a message of the protocol answered
+    without one: that it is nucleus, the protocol's versions, whether it
+    speaks TLS.  Neither its release, unless a setting says so, nor
+    anything of its databases, roles or cluster: a closed database's name
+    is not given away here either;
+  - *announced on the local network*, only when asked (`--announce`):
+    DNS-SD over multicast DNS (RFC 6762, 6763), saying no more than the
+    message above and the port;
+  - *a link tried from the server that uses it:* whether a foreign
+    server (§M24) answers, in how long, or why not — the network, TLS,
+    the login, the release told apart — with the mapping of the role that
+    asks.  An address that is no foreign server's: an administrator's
+    alone, or a role could search the server's network through it;
+  - *a database that is there into a cluster:* today by `nucleus dump`
+    and loading it into the new one, if that is so: to be tried on a real
+    cluster and documented.  Turning its directory into a node's is not
+    planned here;
+  - *progress as rows:* a decommission's is in `nc_catalog.nodes` already
+    (the node's `voters` falling to none), to be said in its
+    documentation; a replica's seeding to be looked at.
+  The workbench's suggestions (issue 72, 2026-12-27) weighed: the search,
+  the trial, the announcement and the progress taken as above.  A
+  short-lived code for joining, in place of a superuser's password,
+  belongs to A11's question of how a cluster's nodes know each other
+  (`superuser_from`), and is decided there.  Not taken: joining a cluster,
+  or becoming a replica, without a restart, as the store a server opens is
+  another then, and all its sessions end either way; starting servers on
+  other machines, which is the client's.  When it is done, what came of it
+  is written to the workbench's issue.
+
 **B — drivers and distribution.**
 
 - **B1 — TLS in the Swift driver**, by the system's Network framework:
