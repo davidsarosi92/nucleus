@@ -16,7 +16,8 @@
 //!
 //! What is written there waits for the transaction ([`beside::There::write`])
 //! and commits in that database alone: a transaction writes in one
-//! ([`beside::one_store`]).
+//! ([`beside::one_store`]), unless [`SETTING`] says several: then in all
+//! it wrote in, or in none ([`crate::together`]).
 //!
 //! [`beside::There::write`]: crate::beside::There::write
 //! [`beside::one_store`]: crate::beside::one_store
@@ -32,14 +33,14 @@ use crate::expr::Ctx;
 use crate::ext::Registry;
 use crate::types::{DataType, Value};
 
-/// The setting: how far a transaction may write (`none`, `one`).
+/// The setting: how far a transaction may write (`none`, `one`, `several`).
 pub const SETTING: &str = "write_databases";
 
 /// The setting's value checked, as it is kept.
 pub(crate) fn check(v: &str) -> Result<String> {
     match v.to_ascii_lowercase().as_str() {
-        v @ ("none" | "one") => Ok(v.to_string()),
-        _ => Err(Error::invalid_parameter("none or one")),
+        v @ ("none" | "one" | "several") => Ok(v.to_string()),
+        _ => Err(Error::invalid_parameter("none, one or several")),
     }
 }
 
@@ -61,6 +62,18 @@ fn allowed(txn: &dyn KvTxn) -> Result<()> {
     .with_hint(format!(
         "Connect to the other database and write there, or: ALTER DATABASE … SET {SETTING} = 'one'."
     )))
+}
+
+/// Whether the server's setting, and this database's where it has one,
+/// let a transaction write in several databases.  (`one` by default.)
+pub(crate) fn several_allowed(txn: &dyn KvTxn) -> Result<bool> {
+    let several = |v: &Option<String>| v.as_deref() == Some("several");
+    let server = crate::databases::at_home(txn, |t| crate::dbsettings::set_to(t, SETTING))?;
+    if !several(&server) {
+        return Ok(false);
+    }
+    let own = crate::dbsettings::set_to(txn, SETTING)?;
+    Ok(own.is_none() || several(&own))
 }
 
 /// The other database a statement written with one writes; `None`: this

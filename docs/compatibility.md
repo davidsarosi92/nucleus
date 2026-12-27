@@ -59,6 +59,8 @@ refused, naming both, and older ones still read:
 | schedules | disk | 1 | `crates/sql/src/schedules.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
 | databases | disk | 1 | `crates/sql/src/databases.rs` |
+| transactions prepared | disk | 1 | `crates/txn/src/engine.rs` |
+| commits in several databases | disk | 1 | `crates/sql/src/together.rs` |
 | role settings | disk | 1 | `crates/sql/src/role_settings.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |
 | policies | disk | 1 | `crates/sql/src/policies.rs` |

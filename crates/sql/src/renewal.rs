@@ -95,14 +95,8 @@ pub(crate) fn end(txn: &mut dyn KvTxn, reg: &Registry, commit: bool) -> Result<(
     let old = txn.replace(between)?;
     let mut held = crate::foreign::current(std::mem::take).unwrap_or_default();
     if commit {
-        let wrote = held.commit()?;
-        let sends = crate::notify::current(|c| c.committing()).flatten();
-        let at = old
-            .commit()
-            .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
-        if let Some(s) = sends {
-            s.done(at.into());
-        }
+        let channels = crate::notify::current(|c| c.clone()).unwrap_or_default();
+        let at = held.commit_with(&kv, old, &channels)?;
         HOST.with(|h| {
             if let Some(h) = h.borrow_mut().as_mut() {
                 h.last = Some(at);

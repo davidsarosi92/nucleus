@@ -189,6 +189,11 @@ pub const COMMIT_TIMES: [u8; 2] = [0, 5];
 /// big-endian)`, a replica's seed — no snapshot before it is one this
 /// database had.  Written with that commit.
 pub const HISTORY_START: [u8; 2] = [0, 6];
+/// The transactions prepared ([`crate::Transaction::prepare`], PLAN.md
+/// §M30 A14): `00 07 | id (16 bytes) -> ` what of it is not in its intents.
+/// Its commit or its rollback deletes it; one found at recovery is in
+/// doubt: whoever began it says what became of it.
+pub const PREPARED: [u8; 2] = [0, 7];
 /// The first store key past the reserved ones.
 pub const RESERVED_END: [u8; 2] = [0, 0xFF];
 
@@ -244,6 +249,14 @@ pub fn unlogged_key(start: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + start.len());
     out.extend_from_slice(&UNLOGGED);
     out.extend_from_slice(start);
+    out
+}
+
+/// The record of the transaction prepared as `id`.
+pub fn prepared_key(id: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18);
+    out.extend_from_slice(&PREPARED);
+    out.extend_from_slice(id);
     out
 }
 

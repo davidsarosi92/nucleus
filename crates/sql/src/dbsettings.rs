@@ -309,7 +309,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         name: crate::beside_write::SETTING,
         default: "one",
-        description: "how far a transaction may write: none (its own database alone) or one (one database, which may be another of the server); the server's, and a database's own where it is narrower",
+        description: "how far a transaction may write: none (its own database alone), one (one database, which may be another of the server) or several (in all it wrote in or in none); the server's, and a database's own where it is narrower",
         check: crate::beside_write::check,
     },
     Known {

@@ -174,6 +174,23 @@ struct Open {
     host: Arc<dyn Host>,
     /// By number.
     stores: BTreeMap<u64, Arc<dyn Kv>>,
+    /// The decisions of transactions in several of them that are done
+    /// with ([`crate::together`]).
+    decided: Vec<crate::together::Done>,
+}
+
+/// Keeps `done` for the next such transaction to take away.
+pub(crate) fn decided(home: &Arc<dyn Kv>, done: Vec<crate::together::Done>) {
+    if let Some(s) = servers().get_mut(&home.database_instance()) {
+        s.decided.extend(done);
+    }
+}
+
+/// The decisions done with, for the caller to take away.
+pub(crate) fn take_decided(home: &Arc<dyn Kv>) -> Vec<crate::together::Done> {
+    (servers().get_mut(&home.database_instance()))
+        .map(|s| std::mem::take(&mut s.decided))
+        .unwrap_or_default()
 }
 
 /// The servers of this process, by their home's instance.
@@ -193,6 +210,14 @@ pub fn open_all(home: &Arc<dyn Kv>, host: Arc<dyn Host>) -> Result<Vec<(String, 
     let listed = all(&*home.begin(TxnOptions::read_only())?)?;
     let mut stores = BTreeMap::new();
     let mut failed = Vec::new();
+    let mut waiting = Vec::new();
+    // What a crash left of transactions in several of them: decided here
+    // ([`crate::together`]), before anyone enters.
+    let decisions = crate::together::decisions(home)?;
+    if !home.is_replica() {
+        // (One of its own: it was another server's, made this one's main.)
+        crate::together::settle(home, &BTreeMap::new())?;
+    }
     for d in listed {
         if d.state != State::Ready {
             // (A replica's list is its primary's to change.)
@@ -202,16 +227,50 @@ pub fn open_all(home: &Arc<dyn Kv>, host: Arc<dyn Host>) -> Result<Vec<(String, 
             }
             continue;
         }
-        match host.open(d.id, false) {
+        let opened = host.open(d.id, false).and_then(|o| {
+            crate::together::settle(&o.kv, &decisions)?;
+            Ok(o)
+        });
+        match opened {
             Ok(o) => {
                 stores.insert(d.id, attach(o, home, d.id));
                 host.begin(d.id);
             }
-            Err(e) => failed.push((d.name, e)),
+            Err(e) => {
+                waiting.push(d.id);
+                failed.push((d.name, e));
+            }
         }
     }
-    servers().insert(home.database_instance(), Open { host, stores });
+    crate::together::clear(home, &decisions, |n| waiting.contains(&n))?;
+    let open = Open {
+        host,
+        stores,
+        decided: Vec::new(),
+    };
+    servers().insert(home.database_instance(), open);
     Ok(failed)
+}
+
+/// Lets go of the databases of `home`'s server: each closes with its last
+/// session, and `home` with its own.  (A process that ends needs none of
+/// it; one that opens the same files again does.)
+pub fn close_all(home: &Arc<dyn Kv>) {
+    let instance = home.database_instance();
+    let gone = servers().remove(&instance);
+    let mut places = Vec::new();
+    homes()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, p| {
+            let of_it = p.home.database_instance() == instance;
+            if of_it {
+                places.push(p.clone());
+            }
+            !of_it
+        });
+    // (With no lock held: closing one asks for them.)
+    drop((gone, places));
 }
 
 /// Changes the list, in a transaction of its own.

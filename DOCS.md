@@ -1217,7 +1217,9 @@ has), the *marks* of fresh ranges a running transaction writes without
 the WAL `00 04 ‖ start → end` (§5.2), *commit times* `00 05 ‖ ts (u64
 BE) → µs (u64 BE)` while a retention by time is set (§5.2), where the
 *history begins* `00 06 → ts` (a replica's seed: no snapshot before it,
-§9 "Read replicas"), and an older engine's *side area*
+§9 "Read replicas"), the transactions *prepared* `00 07 ‖ id (16 bytes) →`
+the branch, its number, the span of its intents, its fresh ranges and its
+appends (§5.2), and an older engine's *side area*
 `00 01 ‖ id (u64 BE) ‖ user key → tag ‖ value`, moved into versions when
 such a database opens.  Every walk over versions skips them.
 
@@ -1306,6 +1308,18 @@ simulation, or when the WAL passes twice the limit (the thread fell
 behind), it runs where it fell due, waiting for one running.  The
 thread stops with the engine, after the checkpoint it may be running.
 Write skew is possible under snapshot isolation (tested and documented).
+
+**Prepared transactions** (§M30 A14: a commit in several databases, §10).
+`Transaction::prepare(id)` makes every check of a commit under the commit
+lock, writes the transaction's writes as intents (below) and its record
+`00 07 ‖ id`, and syncs: from then on nobody sees them, whoever writes
+the same keys conflicts — or, the transaction being serializable, a key
+it read — and `Prepared::commit` can fail by the disk alone.  That
+commit is one batch: the versions, the intents and the record deleted (of
+one that spilled before, the status record instead of the versions).
+Opened after a crash, the engine keeps such a transaction as running
+(`in_doubt`) until `decide` commits it or rolls it back.  A branch drops
+the record of the one it was made from: there it never committed.
 
 **Large transactions** (§M14.11, §M14.20 V11).  A transaction keeps its
 writes in memory up to `txn_memory` (64 MiB); past it they *spill* into the
@@ -13799,8 +13813,8 @@ from another is read by one).
 *One written from another* (`beside_write.rs`, §M30 A14).
 
 > **New in 0.5.0.** `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY … FROM`
-> of `database.schema.table`; the setting `write_databases` (`one`, or
-> `none`).
+> of `database.schema.table`; the setting `write_databases` (`none`, `one`
+> or `several`).
 
 A statement names this database's tables, all but the one it writes.  It
 is run in two halves: what it reads is read here (an `INSERT`'s source,
@@ -13810,7 +13824,30 @@ of a `WITH`; then the statement, with no name of this database left in it,
 runs there as any does, over the transaction's own transaction there
 (`foreign::Held::beside`, with its savepoints, rows held and
 notifications).  It commits just before this database's, which wrote
-nothing: `beside::one_store` refuses a transaction that writes in two.
+nothing: `beside::one_store` refuses a transaction that writes in two,
+unless `write_databases` is `several`.
+
+*Several written together* (`together.rs`, §M30 A14).  Two-phase commit
+between the stores of one process, with presumed abort:
+
+1. *prepared* in each database it wrote in but the home
+   (`Transaction::prepare`, §5.2): checked as at a commit, its intents and
+   a record of it synced;
+2. *decided* at home: `00 37 <id>` (the numbers of the databases prepared)
+   goes with what it wrote there, in one commit, which is the
+   transaction's;
+3. *committed* in the others, unsynced: a crash finds them prepared.
+
+The home is opened first; each other database, before anyone enters it,
+commits what it is found with prepared if its decision is there and rolls
+it back if not (`together::settle`).  A decision goes with the next such
+transaction once the commits are on disk, or at a start — not while a
+database of it does not open.  A home commit refused (`40001`) rolls the
+others back; one that fails otherwise leaves them prepared until the next
+start (`40003`).  No lock is waited for, so nothing deadlocks.  A branch
+made of a database meanwhile has nothing of the transaction; `DROP
+DATABASE` counts it among the readers and refuses (`55006`).  A database
+made another server's main one rolls back what it has prepared.
 
 *Older releases.*  With the first database made, the main one goes to
 level 2 (`compat::SEVERAL_DATABASES`), which releases before 0.5.0
@@ -14501,7 +14538,7 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 administrator's may call, §8.23), `external_roots` and `external_urls`
 (empty; the directories and URL prefixes a role not an administrator may
 read as foreign tables or by name, §8.53), `write_databases` (`one`; `none`: a transaction writes in its own
-database alone; *New in 0.5.0*, §10), `routine_reach` (`remote`;
+database alone; `several`: in all it wrote in or in none; *New in 0.5.0*, §10), `routine_reach` (`remote`;
 how far stored functions may read, §8.56), `schedule_history` (`30 days`;
 how long a schedule's runs are kept, §8.58); a duration
 is milliseconds, `5s`, `100ms`, `2min`, `1h`, `1d` or an interval; a

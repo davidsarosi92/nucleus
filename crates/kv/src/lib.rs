@@ -388,6 +388,26 @@ pub trait Kv: Send + Sync {
     /// platform's (the operating system's generator; a simulation's seed).
     fn random_bytes(&self, buf: &mut [u8]);
 
+    /// The transactions prepared here ([`KvTxn::prepare`]) that nobody had
+    /// ended when the database was opened, to be decided.
+    fn in_doubt(&self) -> Vec<[u8; 16]> {
+        Vec::new()
+    }
+
+    /// Ends the transaction in doubt `id`, durably: commits it if
+    /// `committed` (`fill` as its [`KvTxn::append`]s were given it), rolls
+    /// it back if not.
+    fn decide(&self, id: [u8; 16], committed: bool, fill: Fill) -> Result<()> {
+        let _ = (id, committed, fill);
+        Ok(())
+    }
+
+    /// Returns once every commit so far is durable, one that returned
+    /// before it was ([`Prepared::commit`]) too.
+    fn sync_commits(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// How many threads a statement's work can usefully be split across
     /// (parallel scans, §M14.20); 1 by default.
     fn parallelism(&self) -> usize {
@@ -1017,6 +1037,18 @@ impl KvRead for Locked<'_> {
     }
 }
 
+/// A transaction prepared ([`KvTxn::prepare`]).  Dropped, it is rolled back.
+pub trait Prepared: Send {
+    /// Commits it; returns the commit timestamp.  It may return before the
+    /// commit is durable: lost by a crash, the transaction is prepared
+    /// still, and found so ([`Kv::in_doubt`]).
+    fn commit(self: Box<Self>) -> Result<Timestamp>;
+
+    /// Leaves it prepared until the database is opened again: whether the
+    /// transaction committed elsewhere is not known.
+    fn leave(self: Box<Self>);
+}
+
 /// A transaction.  Dropping it without committing rolls it back.
 pub trait KvTxn: Send {
     /// The snapshot this transaction reads.
@@ -1410,6 +1442,17 @@ pub trait KvTxn: Send {
         drop(next);
         Err(Error::Storage(
             "this transaction cannot end within a statement".into(),
+        ))
+    }
+
+    /// The first half of a commit in several databases (PLAN.md §M30 A14):
+    /// every check of a commit made and everything it needs durable, under
+    /// `id`, nobody seeing it yet ([`Prepared`]).  On an error nothing is
+    /// left of the transaction.  By default a store cannot.
+    fn prepare(self: Box<Self>, id: [u8; 16]) -> Result<Box<dyn Prepared>> {
+        let _ = id;
+        Err(Error::Storage(
+            "this store cannot commit together with another".into(),
         ))
     }
 
@@ -2135,6 +2178,19 @@ impl Kv for Database {
         self.platform.rng().fill_unpredictable(buf);
     }
 
+    fn in_doubt(&self) -> Vec<[u8; 16]> {
+        self.engine.in_doubt()
+    }
+
+    fn decide(&self, id: [u8; 16], committed: bool, fill: Fill) -> Result<()> {
+        self.engine.decide(id, committed, fill)?;
+        Ok(())
+    }
+
+    fn sync_commits(&self) -> Result<()> {
+        self.sync_log()
+    }
+
     fn files(&self) -> Option<&dyn nucleus_platform::FileSystem> {
         Some(self.platform.fs())
     }
@@ -2415,6 +2471,18 @@ impl KvRead for LocalTxn {
     }
 }
 
+struct LocalPrepared(nucleus_txn::Prepared);
+
+impl Prepared for LocalPrepared {
+    fn commit(self: Box<Self>) -> Result<Timestamp> {
+        Ok(self.0.commit(true)?)
+    }
+
+    fn leave(self: Box<Self>) {
+        self.0.leave();
+    }
+}
+
 impl KvTxn for LocalTxn {
     fn read_ts(&self) -> Timestamp {
         self.0.read_ts()
@@ -2671,6 +2739,10 @@ impl KvTxn for LocalTxn {
 
     fn into_any(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
         Some(self)
+    }
+
+    fn prepare(self: Box<Self>, id: [u8; 16]) -> Result<Box<dyn Prepared>> {
+        Ok(Box::new(LocalPrepared(self.0.prepare(id)?)))
     }
 
     fn commit(self: Box<Self>) -> Result<Timestamp> {

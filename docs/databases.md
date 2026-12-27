@@ -253,17 +253,52 @@ What the statement reads is read first, and kept in memory until it is
 written: a `FROM` or `USING` table whole.  Of a large one, name the rows
 that count: `FROM (SELECT … WHERE …) AS n`.
 
-### ⚠ A transaction writes in one database
+### ⚠ A transaction writes in one database, unless told otherwise
 
-Each database commits by itself.  So that none is left half done, a
-transaction that has written in one is refused in another, this one
-included (`0A000`):
+A transaction that has written in one database is refused in another,
+this one included (`0A000`):
 
 ```sql
 BEGIN;
 INSERT INTO shop.public.orders …;   -- fine, and more of these
 INSERT INTO log …;                  -- 0A000: this database's
 ```
+
+An administrator may let it write in **several**:
+
+```sql
+ALTER DATABASE nucleus SET write_databases = 'several';   -- the whole server
+```
+
+```sql
+BEGIN;
+UPDATE shop.public.account SET amount = amount - 10 WHERE id = 1;
+UPDATE bank.public.account SET amount = amount + 10 WHERE id = 1;
+COMMIT;                             -- in both, or in neither
+```
+
+- **All of it commits or none**, also when the server is killed or loses
+  its power half way: started again, it finishes what was decided and
+  undoes the rest, before anyone is let in.
+- A conflict or a constraint violated in one of them undoes it in all
+  (`40001`, `23505`, …), nothing left behind.  Two such transactions
+  never wait for each other, so there is no deadlock.
+- **It costs more**: each database it wrote in but `nucleus` syncs its
+  log once more, one after the other, and then `nucleus` does, which keeps
+  the decision, so it is written to even if the transaction is not about it.
+  A transaction that wrote in one database pays nothing.
+- ⚠ **It is not one snapshot.**  Who reads both at that moment may see it
+  in one and not yet in the other, and so may a backup: see
+  [Backups](#backups).  `SERIALIZABLE` holds within each database, not
+  across them.
+- Not together with a foreign server's table (`0A000`): that one commits
+  by itself.
+- `40003`, very rarely: the disk failed at the moment of the decision.
+  Whether the transaction committed is known once the server has started
+  again; look before you repeat it.
+
+What must always agree still belongs in one database, in two schemas:
+that is one commit, and one snapshot.
 
 Inside a block the writes there are seen by the block alone until
 `COMMIT`; `ROLLBACK` and savepoints take them back; two transactions on
@@ -280,8 +315,9 @@ there is checked as each statement ends.
   would lie there in the clear.
 - **Whom an administrator does not let**: `ALTER DATABASE nucleus SET
   write_databases = 'none'` for the whole server, `ALTER DATABASE shop
-  SET …` for the transactions of one.  `one`, the default, is as above.
-  The stricter of the two holds; only an administrator sets it.
+  SET …` for the transactions said in one.  `none`, `one` (the default) or
+  `several`, as above.  The stricter of the two holds; only an
+  administrator sets it.
 
 A foreign table there (another system, in two steps) and `EXPLAIN` of
 such a statement are `0A000`.
@@ -351,7 +387,8 @@ nucleus restore /backups/nucleus /data/then --at '2026-12-27 14:00'
 
 makes the whole server again, every database as it was when the main one's
 backup was made (the others are taken just before it; they are not one
-snapshot, as no transaction spans two).  One made later is not there; one
+snapshot: a transaction that wrote in several may be in one and not in
+another).  One made later is not there; one
 whose backup is missing is left out, and said.
 
 One alone, without the rest: `nucleus restore

@@ -2080,21 +2080,7 @@ impl Session {
                         txn.rollback();
                         return Err(e);
                     }
-                    // The foreign tables' remote transactions first.
-                    let wrote = match block.foreign.commit() {
-                        Ok(w) => w,
-                        Err(e) => {
-                            txn.rollback();
-                            return Err(e);
-                        }
-                    };
-                    let sends = self.channels.committing();
-                    let committed = txn
-                        .commit()
-                        .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
-                    if let Some(s) = sends {
-                        s.done(committed.into());
-                    }
+                    let committed = (block.foreign).commit_with(&self.kv, txn, &self.channels)?;
                     self.last_commit = self.last_commit.max(committed.into());
                     if block.dropped {
                         crate::online_index::mark_dropped();
@@ -3100,10 +3086,7 @@ impl Session {
         });
         let mut held = crate::foreign::uninstall(before);
         let out = out?;
-        let wrote = held.commit()?;
-        let committed = txn
-            .commit()
-            .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
+        let committed = held.commit_with(&self.kv, txn, &self.channels)?;
         let out = self.after_commit(stmt, out, committed)?;
         self.after_statement(!opts.read_only);
         Ok(Output::Command(deliver(stmt, out, sink)?))
@@ -3561,14 +3544,7 @@ impl Session {
             // A finished statement's rows (`RETURNING`) are handed over
             // once it has committed, so a retried one sends them once.
             let r = decided.and(r).and_then(|out| {
-                let wrote = held.commit()?;
-                let sends = self.channels.committing();
-                let committed = txn
-                    .commit()
-                    .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
-                if let Some(s) = sends {
-                    s.done(committed.into());
-                }
+                let committed = held.commit_with(&self.kv, txn, &self.channels)?;
                 self.last_commit = self.last_commit.max(committed.into());
                 let out = self.after_commit(stmt, out, committed)?;
                 deliver(stmt, out, sink).map(Output::Command)

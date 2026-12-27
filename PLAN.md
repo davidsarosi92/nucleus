@@ -23564,6 +23564,17 @@ has the feature), DOCS, changelog.
     between the two commits, `DROP DATABASE`, a store restored without the
     other.  Tried by crashes at every step in the simulator, before
     anything else is built on it;
+    ✅ 2026-12-27 (`Transaction::prepare`, `crates/sql/src/together.rs`):
+    prepared as a transaction that spills is, its writes intents in the
+    store, with a record of it, so that readers, writers and the vacuum
+    needed nothing new; the versions are written at the commit, when it is
+    small, and the intents deleted.  Answers: the main database is opened
+    first and keeps the decision, always; nothing waits for a lock, so
+    nothing deadlocks; a branch made between the two has nothing of it; a
+    replica and a cluster have one database, so none; `DROP DATABASE`
+    refuses; a store restored without the others rolls back what it had
+    prepared.  Not given: one snapshot of several databases (a backup of
+    all of them is not one either);
   - *the setting:* how far a transaction may write: nowhere else, in one
     other database, in several; the server's, and narrower for a database.
     `write_databases` = `none`, `one`, `several`; default `one` (the owner,

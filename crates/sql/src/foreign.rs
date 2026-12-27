@@ -508,6 +508,35 @@ impl Held {
         failed.map_or(Ok(wrote), Err)
     }
 
+    /// Commits `txn`, the transaction of `kv` itself, and what it did
+    /// elsewhere: in several databases of this server, in all of them or
+    /// in none ([`crate::together`]).  `channels`: what it sends in `kv`.
+    pub(crate) fn commit_with(
+        &mut self,
+        kv: &std::sync::Arc<dyn nucleus_kv::Kv>,
+        txn: Box<dyn nucleus_kv::KvTxn>,
+        channels: &crate::notify::Channels,
+    ) -> Result<nucleus_kv::Timestamp> {
+        let wrote = self.beside.iter().filter(|s| s.wrote()).count();
+        if wrote + usize::from(!txn.wrote_nothing()) < 2 {
+            // The foreign tables' remote transactions first.
+            let wrote = match self.commit() {
+                Ok(w) => w,
+                Err(e) => {
+                    txn.rollback();
+                    return Err(e);
+                }
+            };
+            let sends = channels.committing();
+            let at = txn.commit().map_err(|e| unknown_if(wrote, e.into()))?;
+            if let Some(s) = sends {
+                s.done(at.into());
+            }
+            return Ok(at);
+        }
+        crate::beside::commit_all(std::mem::take(&mut self.beside), kv, txn, channels)
+    }
+
     /// Rolls each back.
     pub(crate) fn rollback(&mut self) {
         self.beside.clear();

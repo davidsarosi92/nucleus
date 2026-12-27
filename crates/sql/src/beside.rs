@@ -158,22 +158,82 @@ impl Snapshot {
     }
 }
 
-/// A transaction that writes in several databases, refused: each commits by
-/// itself, and one might without the other.
-fn several() -> Error {
-    Error::feature("a transaction that writes in more than one database").with_hint(
-        "Commit what was written, then write in the other: each database commits by itself.",
-    )
+/// Commits `own`, `kv`'s, and those of the other databases `beside` that
+/// were written in, together ([`crate::together`]).  When `own` did.
+pub(crate) fn commit_all(
+    beside: Vec<Snapshot>,
+    kv: &Arc<dyn Kv>,
+    own: Box<dyn KvTxn>,
+    channels: &crate::notify::Channels,
+) -> Result<Timestamp> {
+    let read_at = own.read_ts();
+    let mut parts = Vec::new();
+    let mut sends = Vec::new();
+    let mut rest = Vec::new();
+    let mine = !own.wrote_nothing();
+    if mine {
+        parts.push(crate::together::Part {
+            kv: Arc::clone(kv),
+            txn: own,
+        });
+        sends.push(channels.committing());
+    } else {
+        own.rollback();
+    }
+    for mut s in beside {
+        if s.wrote()
+            && let Some(txn) = s.txn.take()
+        {
+            parts.push(crate::together::Part {
+                kv: Arc::clone(&s.kv),
+                txn,
+            });
+            sends.push(s.channels.committing());
+        }
+        // (Its claims, and its place among the readers of its database,
+        // until all have committed.)
+        rest.push(s);
+    }
+    let at = crate::together::commit(parts)?;
+    for (s, at) in sends.into_iter().zip(&at) {
+        if let Some(s) = s {
+            s.done((*at).into());
+        }
+    }
+    for s in &rest {
+        // (Its upkeep failing is not the statement's failure.)
+        let _ = crate::index_method::after_statement(&s.kv, true);
+    }
+    Ok(if mine { at[0] } else { read_at })
+}
+
+/// A transaction that writes in several databases, refused.
+fn several(remotely: bool) -> Error {
+    if remotely {
+        return Error::feature(
+            "a transaction that writes in another database and in a foreign server's table",
+        )
+        .with_hint("Commit what was written, then write in the other.");
+    }
+    Error::feature("a transaction that writes in more than one database").with_hint(format!(
+        "Commit what was written, then write in the other; or have an administrator let a \
+         transaction write in several, whole or not at all: ALTER DATABASE … SET {} = 'several'.",
+        crate::beside_write::SETTING
+    ))
 }
 
 /// Refuses to write in `there` when the transaction has written elsewhere.
 pub(crate) fn may_write(txn: &dyn KvTxn, there: &There) -> Result<()> {
     let instance = there.kv.instance();
-    let elsewhere = crate::foreign::current(|held| {
-        held.wrote_remotely() || (held.beside.iter()).any(|s| s.instance != instance && s.wrote())
-    });
-    if !txn.wrote_nothing() || elsewhere == Some(true) {
-        return Err(several());
+    let (remotely, elsewhere) = crate::foreign::current(|held| {
+        let elsewhere = (held.beside.iter()).any(|s| s.instance != instance && s.wrote());
+        (held.wrote_remotely(), elsewhere)
+    })
+    .unwrap_or_default();
+    if remotely
+        || (!txn.wrote_nothing() || elsewhere) && !crate::beside_write::several_allowed(txn)?
+    {
+        return Err(several(remotely));
     }
     Ok(())
 }
@@ -186,8 +246,8 @@ pub(crate) fn one_store(txn: &dyn KvTxn) -> Result<()> {
         (beside, beside && held.wrote_remotely())
     })
     .unwrap_or_default();
-    if remotely || (beside && !txn.wrote_nothing()) {
-        return Err(several());
+    if remotely || beside && !txn.wrote_nothing() && !crate::beside_write::several_allowed(txn)? {
+        return Err(several(remotely));
     }
     Ok(())
 }

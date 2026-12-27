@@ -141,6 +141,8 @@ FORMATS = [
     ("schedules", "disk", "crates/sql/src/schedules.rs", r"SCHEDULE_\w*VERSION"),
     ("roles", "disk", "crates/sql/src/roles.rs", r"VERSION"),
     ("databases", "disk", "crates/sql/src/databases.rs", r"VERSION"),
+    ("transactions prepared", "disk", "crates/txn/src/engine.rs", r"VERSION"),
+    ("commits in several databases", "disk", "crates/sql/src/together.rs", r"VERSION"),
     ("role settings", "disk", "crates/sql/src/role_settings.rs", r"VERSION"),
     ("privileges", "disk", "crates/sql/src/privileges.rs", r"VERSION"),
     ("policies", "disk", "crates/sql/src/policies.rs", r"VERSION"),

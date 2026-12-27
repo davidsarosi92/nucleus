@@ -32,9 +32,9 @@ mod recent;
 mod writes;
 
 pub use engine::{
-    BACKGROUND_CHUNK, Chunk, Engine, EngineOptions, Fill, Isolation, Mirror, RESTORED_SLOT, Scan,
-    Timestamp, Transaction, TxnOptions, UserRange, WRITTEN_KEYS, WriteWatch, WrittenKeys,
-    stream_key,
+    BACKGROUND_CHUNK, Chunk, Engine, EngineOptions, Fill, Isolation, Mirror, Prepared,
+    RESTORED_SLOT, Scan, Timestamp, Transaction, TxnOptions, UserRange, WRITTEN_KEYS, WriteWatch,
+    WrittenKeys, stream_key,
 };
 pub use error::{Error, Result};
 pub use nucleus_storage::{BranchInfo, EngineKind, MAIN_NAME};

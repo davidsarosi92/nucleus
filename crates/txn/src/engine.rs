@@ -16,10 +16,10 @@ use nucleus_storage::{
 
 use crate::error::{Error, Result};
 use crate::mvcc::{
-    self, COMMIT_TIMES, HISTORY_START, NEXT_ID, RESERVED_END, SIDE, STATUS, UNLOGGED,
+    self, COMMIT_TIMES, HISTORY_START, NEXT_ID, PREPARED, RESERVED_END, SIDE, STATUS, UNLOGGED,
     after_versions, decode_key, decode_key_onto, decode_time, decode_value, encode_key,
-    encode_value, first_version, intent_of, intent_ts, side_prefix, status_key, time_key,
-    unlogged_key,
+    encode_value, first_version, intent_of, intent_ts, prepared_key, side_prefix, status_key,
+    time_key, unlogged_key,
 };
 use crate::recent::Recent;
 
@@ -234,6 +234,15 @@ pub(crate) struct Inner {
     /// [`GARBAGE_PREFIX`] bytes) since it was last swept, and what that
     /// sweep left there: what [`Engine::vacuum_garbage`] sweeps.
     garbage: Mutex<HashMap<Vec<u8>, Garbage>>,
+    /// The transactions prepared ([`Transaction::prepare`]) that neither
+    /// committed nor were rolled back, by their ids in the side area: what
+    /// each read that no commit may write before it ends.  Changed under
+    /// the commit lock; how many there are (a commit looks at it first).
+    prepared: Mutex<BTreeMap<u64, ReadSet>>,
+    preparing: AtomicUsize,
+    /// Those found prepared when the database was opened, to be decided
+    /// ([`Engine::in_doubt`]).
+    doubts: Mutex<BTreeMap<[u8; 16], Doubt>>,
     /// The fresh ranges running transactions write without the WAL
     /// (D16), `[start, end)`; none overlaps another.  No other transaction
     /// may put an entry into one: a spill or a commit with a key in one
@@ -603,6 +612,12 @@ impl Inner {
 
     /// A spilling transaction committed or ended: the log need not be
     /// held for a replica to come any more (§M17.5 R1).
+    fn no_longer_prepared(&self, id: u64) {
+        if lock(&self.prepared).remove(&id).is_some() {
+            self.preparing.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn spill_ended(&self, id: u64) {
         if self.opts.replication {
             let mut holds = lock(&self.holds);
@@ -817,6 +832,114 @@ fn reversed_pieces<'k>(
         out.push((from, hi));
     }
     out
+}
+
+/// Whether `k` lies between `s` and `e`.
+fn within(k: &[u8], s: Bound<&[u8]>, e: Bound<&[u8]>) -> bool {
+    (match s {
+        Bound::Unbounded => true,
+        Bound::Included(s) => k >= s,
+        Bound::Excluded(s) => k > s,
+    }) && (match e {
+        Bound::Unbounded => true,
+        Bound::Included(e) => k <= e,
+        Bound::Excluded(e) => k < e,
+    })
+}
+
+/// Whether the keys `lo..=hi` and those between `s` and `e` may share one.
+fn overlap(lo: &[u8], hi: &[u8], s: Bound<&[u8]>, e: Bound<&[u8]>) -> bool {
+    within(hi, s, Bound::Unbounded) && within(lo, Bound::Unbounded, e)
+}
+
+/// A transaction prepared, as its record keeps it ([`PREPARED`]): what its
+/// intents do not tell.
+struct Doubt {
+    /// Its id in the side area.
+    id: u64,
+    /// The lowest and the highest key of its intents.
+    span: Option<(Vec<u8>, Vec<u8>)>,
+    /// The fresh ranges it wrote without the WAL.
+    unlogged: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its appends: head, entries, value.
+    appends: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+impl Doubt {
+    /// The record's form.
+    const VERSION: u8 = 1;
+
+    fn encode(txn: &Transaction, id: u64, branch: u32) -> Vec<u8> {
+        fn part(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        let mut out = vec![Self::VERSION];
+        out.extend_from_slice(&branch.to_be_bytes());
+        out.extend_from_slice(&id.to_be_bytes());
+        out.push(u8::from(txn.span.is_some()));
+        if let Some((lo, hi)) = &txn.span {
+            part(&mut out, lo);
+            part(&mut out, hi);
+        }
+        let unlogged: Vec<&Fresh> = (txn.fresh.iter())
+            .filter(|f| f.mode == FreshMode::Unlogged)
+            .collect();
+        out.extend_from_slice(&(unlogged.len() as u32).to_be_bytes());
+        for f in unlogged {
+            part(&mut out, &f.start);
+            part(&mut out, &f.end);
+        }
+        out.extend_from_slice(&(txn.appends.len() as u32).to_be_bytes());
+        for a in &txn.appends {
+            part(&mut out, &a.head);
+            part(&mut out, &a.entries);
+            part(&mut out, &a.value);
+        }
+        out
+    }
+
+    /// The branch it was prepared in, and the transaction.
+    fn decode(mut b: &[u8]) -> Option<(u32, Doubt)> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = b.split_at_checked(n)?;
+            *b = rest;
+            Some(head)
+        }
+        fn number(b: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_be_bytes(take(b, 4)?.try_into().ok()?))
+        }
+        fn part(b: &mut &[u8]) -> Option<Vec<u8>> {
+            let n = number(b)?;
+            Some(take(b, n as usize)?.to_vec())
+        }
+        if take(&mut b, 1)? != [Self::VERSION] {
+            return None;
+        }
+        let branch = number(&mut b)?;
+        let id = u64::from_be_bytes(take(&mut b, 8)?.try_into().ok()?);
+        let span = match take(&mut b, 1)? {
+            [0] => None,
+            _ => Some((part(&mut b)?, part(&mut b)?)),
+        };
+        let mut unlogged = Vec::new();
+        for _ in 0..number(&mut b)? {
+            unlogged.push((part(&mut b)?, part(&mut b)?));
+        }
+        let mut appends = Vec::new();
+        for _ in 0..number(&mut b)? {
+            appends.push((part(&mut b)?, part(&mut b)?, part(&mut b)?));
+        }
+        b.is_empty().then_some((
+            branch,
+            Doubt {
+                id,
+                span,
+                unlogged,
+                appends,
+            },
+        ))
+    }
 }
 
 /// What a serializable transaction read: keys, and key ranges.
@@ -1213,6 +1336,9 @@ impl Engine {
                 begun: AtomicU64::new(0),
                 sweep: Mutex::new(None),
                 garbage: Mutex::new(HashMap::new()),
+                prepared: Mutex::new(BTreeMap::new()),
+                preparing: AtomicUsize::new(0),
+                doubts: Mutex::new(BTreeMap::new()),
                 unlogged: Mutex::new(Vec::new()),
                 watched: RwLock::new(Vec::new()),
                 watched_at: AtomicU64::new(recovery.meta),
@@ -1630,6 +1756,52 @@ impl Engine {
             .store
             .add_engine_if_free(start, end, kind)?
             .is_some())
+    }
+
+    /// The transactions prepared ([`Transaction::prepare`]) that a crash, or
+    /// a failure, left undecided, as the database was opened: each keeps
+    /// what it wrote from everyone until [`decide`](Self::decide) ends it.
+    pub fn in_doubt(&self) -> Vec<[u8; 16]> {
+        lock(&self.inner.doubts).keys().copied().collect()
+    }
+
+    /// Ends the transaction in doubt `id`: `committed`, it commits now
+    /// (durably; `fill` as [`Transaction::append`] was given it), or it is
+    /// rolled back.  `false`: there is none.
+    pub fn decide(&self, id: [u8; 16], committed: bool, fill: Fill) -> Result<bool> {
+        let Some(doubt) = lock(&self.inner.doubts).remove(&id) else {
+            return Ok(false);
+        };
+        let mut txn = self.begin_with(TxnOptions::default())?;
+        txn.spilled = Some(doubt.id);
+        if let Some(span) = doubt.span {
+            txn.spans.ranges.push(span.clone());
+            txn.span = Some(span);
+        }
+        txn.fresh = (doubt.unlogged.into_iter())
+            .map(|(start, end)| Fresh {
+                start,
+                end,
+                mode: FreshMode::Unlogged,
+                high: None,
+            })
+            .collect();
+        txn.appends = (doubt.appends.into_iter())
+            .map(|(head, entries, value)| Append {
+                head,
+                entries,
+                value,
+                fill,
+            })
+            .collect();
+        txn.prepared = Some((id, false));
+        let txn = Prepared { txn };
+        if committed {
+            txn.commit(false)?;
+        } else {
+            txn.rollback();
+        }
+        Ok(true)
     }
 
     /// Returns once every commit logged so far is durable
@@ -2098,6 +2270,7 @@ impl Engine {
             applier: false,
             lazy: false,
             history_start: false,
+            prepared: None,
         }
     }
 
@@ -3223,20 +3396,24 @@ impl Inner {
     /// moved into versions.
     fn recover_side(&self) -> Result<()> {
         // Fresh ranges written without the WAL by transactions that never
-        // committed (D16): what of them a checkpoint holds goes.
+        // committed (D16): what of them a checkpoint holds goes — but for
+        // those of a prepared one, which may yet commit.
+        self.recover_prepared()?;
+        let kept: Vec<Vec<u8>> = (lock(&self.unlogged).iter())
+            .map(|(s, _)| s.clone())
+            .collect();
         loop {
             let mark = {
                 let tree = self.store.read()?;
-                match tree
-                    .range(Bound::Included(&UNLOGGED[..]), Bound::Excluded(&[0, 5][..]))?
-                    .next()
-                {
-                    None => None,
-                    Some(e) => {
-                        let (k, end) = e?;
-                        Some((k[2..].to_vec(), end))
+                let mut found = None;
+                for e in tree.range(Bound::Included(&UNLOGGED[..]), Bound::Excluded(&[0, 5][..]))? {
+                    let (k, end) = e?;
+                    if !kept.iter().any(|s| s[..] == k[2..]) {
+                        found = Some((k[2..].to_vec(), end));
+                        break;
                     }
                 }
+                found
             };
             let Some((start, end)) = mark else { break };
             self.drop_unlogged(&start, &end)?;
@@ -3324,6 +3501,85 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Finds the transactions prepared and not ended: each runs on — its
+    /// intents nobody's garbage, its fresh ranges its own — until it is
+    /// decided.  One of the branch this one was made from is that
+    /// branch's: here it never committed.
+    fn recover_prepared(&self) -> Result<()> {
+        let mut found = Vec::new();
+        {
+            let tree = self.store.read()?;
+            for e in tree.range(Bound::Included(&PREPARED[..]), Bound::Excluded(&[0, 8][..]))? {
+                found.push(e?);
+            }
+        }
+        for (k, v) in found {
+            let bad = || Error::Corrupt("bad record of a prepared transaction");
+            let id: [u8; 16] = k[2..].try_into().map_err(|_| bad())?;
+            let (branch, doubt) = Doubt::decode(&v).ok_or_else(bad)?;
+            if branch != self.store.info().id {
+                let last = lock(&self.commit);
+                self.store.write(Batch {
+                    meta: *last,
+                    ops: vec![(k, None)],
+                })?;
+                continue;
+            }
+            if let Some((lo, hi)) = &doubt.span {
+                let mut spans = Spans::default();
+                spans.ranges.push((lo.clone(), hi.clone()));
+                write(&self.spilling).insert(doubt.id, spans);
+            } else {
+                write(&self.spilling).insert(doubt.id, Spans::default());
+            }
+            self.side_users.fetch_add(1, Ordering::AcqRel);
+            lock(&self.unlogged).extend(doubt.unlogged.iter().cloned());
+            lock(&self.doubts).insert(id, doubt);
+        }
+        Ok(())
+    }
+
+    /// A key `txn` writes that a prepared transaction read under
+    /// serializable isolation: that one was found to conflict with nothing
+    /// and will commit, so this one conflicts.  Called under the commit
+    /// lock.
+    fn prepared_conflict(&self, txn: &Transaction) -> Option<Vec<u8>> {
+        if self.preparing.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        for (id, reads) in lock(&self.prepared).iter() {
+            if Some(*id) == txn.spilled {
+                continue;
+            }
+            let points = (reads.keys.iter())
+                .map(|k| (Bound::Included(k.as_slice()), Bound::Included(k.as_slice())));
+            let ranges = (reads.ranges.iter())
+                .filter(|(s, e)| valid_range(s, e))
+                .map(|(s, e)| (s.as_ref().map(Vec::as_slice), e.as_ref().map(Vec::as_slice)));
+            for (s, e) in points.chain(ranges) {
+                if txn.writes.range(s, e).next().is_some()
+                    || txn.spans.overlaps(s, e)
+                    || txn.fresh.iter().any(|f| overlap(&f.start, &f.end, s, e))
+                    || txn.appends.iter().any(|a| {
+                        within(&a.head, s, e)
+                            || overlap(
+                                &stream_key(&a.entries, 0),
+                                &stream_key(&a.entries, u64::MAX >> 1),
+                                s,
+                                e,
+                            )
+                    })
+                {
+                    let (Bound::Included(k) | Bound::Excluded(k)) = s else {
+                        return Some(Vec::new());
+                    };
+                    return Some(k.to_vec());
+                }
+            }
+        }
+        None
     }
 
     /// Deletes the intents of aborted transaction `id` among the keys
@@ -3868,6 +4124,9 @@ pub struct Transaction {
     /// Its commit begins the database's history
     /// ([`Transaction::begin_history`]).
     history_start: bool,
+    /// Prepared ([`Transaction::prepare`]): as what, and whether every one
+    /// of its intents is of a write it still holds in memory.
+    prepared: Option<([u8; 16], bool)>,
 }
 
 /// A savepoint: for each key written since, this transaction's own write
@@ -3960,8 +4219,59 @@ fn counted_conflict(key: Vec<u8>) -> Error {
     Error::Conflict { key }
 }
 
+/// A transaction prepared ([`Transaction::prepare`]): to be committed or
+/// rolled back, by whoever knows what became of the others.  Dropped, it is
+/// rolled back.
+#[derive(Debug)]
+pub struct Prepared {
+    txn: Transaction,
+}
+
+impl Prepared {
+    /// Commits it; returns the commit timestamp.  `lazy`: before it is
+    /// durable ([`Transaction::commit_lazy`]) — lost by a crash, it is
+    /// prepared still.
+    pub fn commit(mut self, lazy: bool) -> Result<Timestamp> {
+        self.txn.lazy = lazy;
+        let r = self.txn.commit_by();
+        match r {
+            Ok(_) => crate::metrics::COMMITS.inc(),
+            // Decided, it is not to be undone: the next opening finds it.
+            Err(_) => self.txn.leave(),
+        }
+        r
+    }
+
+    /// Rolls it back.  (Not durable when this returns: a crash finds it in
+    /// doubt again.)
+    pub fn rollback(self) {
+        drop(self);
+    }
+
+    /// Leaves it as it is, prepared, until the database is opened again:
+    /// whether the transaction committed elsewhere is not known.
+    pub fn leave(mut self) {
+        self.txn.leave();
+    }
+}
+
 impl Drop for Transaction {
     fn drop(&mut self) {
+        if let Some((id, _)) = self.prepared
+            && self.spilled.is_some()
+        {
+            // Rolled back: its record goes first, so that nobody finds it
+            // prepared with its intents half gone.
+            let last = lock(&self.engine.commit);
+            let gone = self.engine.store.write(Batch {
+                meta: *last,
+                ops: vec![(prepared_key(&id), None)],
+            });
+            drop(last);
+            if gone.is_err() {
+                self.leave(); // (The store is poisoned.)
+            }
+        }
         if !self.done {
             // Neither committed nor rolled back: dropped.
             crate::metrics::ROLLBACKS.inc();
@@ -3996,6 +4306,7 @@ impl Drop for Transaction {
         // them), then deleted (on a failure here, by vacuum).
         if let Some(id) = self.spilled.take() {
             write(&self.engine.spilling).remove(&id);
+            self.engine.no_longer_prepared(id);
             self.engine.spill_ended(id);
             self.engine.side_users.fetch_sub(1, Ordering::AcqRel);
             if let Some((lo, hi)) = self.span.take() {
@@ -5178,14 +5489,30 @@ impl Transaction {
     }
 
     fn commit_counted(mut self) -> Result<Timestamp> {
+        self.commit_by()
+    }
+
+    /// Ends it here, what is of it in the store left as it is.
+    fn leave(&mut self) {
+        self.done = true;
+        self.spilled = None;
+        self.prepared = None;
+        self.fresh.clear();
+    }
+
+    fn commit_by(&mut self) -> Result<Timestamp> {
         self.done = true;
         let unlogged = self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged);
-        if self.writes.is_empty() && self.spilled.is_none() && !unlogged && self.appends.is_empty()
+        if self.writes.is_empty()
+            && self.spilled.is_none()
+            && !unlogged
+            && self.appends.is_empty()
+            && self.prepared.is_none()
         {
             return Ok(Timestamp(self.start));
         }
         let engine = Arc::clone(&self.engine);
-        if unlogged {
+        if unlogged && self.prepared.is_none() {
             // What was written without the WAL is durable before the
             // commit record is (D16).  Commits go on meanwhile.
             self.flush_unlogged()?;
@@ -5205,24 +5532,18 @@ impl Transaction {
             }
             let wm = engine.current_watermark();
             let mut ops = Vec::with_capacity(self.writes.len() + 1);
-            // Each key's conflict (spilled keys were checked as they
-            // spilled, and every commit since has checked its keys against
-            // them).
-            let mut keys = self
-                .writes
-                .keys()
-                .map(|k| (k.as_slice(), self.unchecked(k)));
-            let conflict = engine.commit_conflict(&mut keys, self.start, spilled)?;
-            drop(keys);
-            if let Some(key) = conflict {
-                return Err(counted_conflict(key));
+            // (One prepared was checked then, and every commit since has
+            // checked its keys against it.)
+            if self.prepared.is_none() {
+                self.check(&engine, spilled)?;
             }
-            if let Some(key) = engine.unlogged_conflict(&self.writes, &self.unlogged_starts()) {
-                return Err(counted_conflict(key));
+            // Prepared with every write in memory: its commit writes them
+            // as versions and deletes the intents, so nothing is left to
+            // be made versions of later.
+            let whole = matches!(self.prepared, Some((_, true)));
+            if whole {
+                self.spans = Spans::default();
             }
-            // Serializable transactions record every read; others only
-            // their validated ones.
-            self.validate_reads(&engine)?;
             let ts = match self.replicated {
                 None => *last + 1,
                 Some((ts, _)) if ts > *last => ts,
@@ -5240,7 +5561,7 @@ impl Transaction {
             // In key order, so the store applies the batch as it is (the
             // leaves it rewrites lose what no snapshot can see any more):
             // built in it, sorted only should that fail.
-            if let Some(id) = spilled {
+            if let Some(id) = spilled.filter(|_| !whole) {
                 // The commit: this transaction's intents are versions at
                 // `ts` (and become them, as vacuum rewrites them).
                 ops.push((status_key(id), Some(ts.to_be_bytes().to_vec())));
@@ -5251,6 +5572,9 @@ impl Transaction {
             }
             if self.history_start {
                 ops.push((HISTORY_START.to_vec(), Some(ts.to_be_bytes().to_vec())));
+            }
+            if let Some((id, _)) = &self.prepared {
+                ops.push((prepared_key(id), None));
             }
             // Its time, with a retention by time (never before the last):
             // a deferred put — logged with the commit, into the tree with
@@ -5359,8 +5683,15 @@ impl Transaction {
             if let Some(id) = spilled {
                 // Committed before it stops running: a writer never finds
                 // its intents neither (a reader at `ts` starts after both).
-                write(&engine.unresolved).insert(id, (ts, Some(std::mem::take(&mut self.spans))));
+                if !whole {
+                    let spans = std::mem::take(&mut self.spans);
+                    write(&engine.unresolved).insert(id, (ts, Some(spans)));
+                }
                 write(&engine.spilling).remove(&id);
+                if whole {
+                    engine.side_users.fetch_sub(1, Ordering::AcqRel);
+                }
+                engine.no_longer_prepared(id);
                 engine.spill_ended(id);
                 self.spilled = None; // its intents are the commit's now
             }
@@ -5371,7 +5702,7 @@ impl Transaction {
                 .map(|(k, _)| k)
                 .collect();
             recent.add(keys, ts);
-            if let Some((lo, hi)) = self.span.take() {
+            if let Some((lo, hi)) = self.span.take().filter(|_| !whole) {
                 recent.add_span(lo, hi, ts);
             }
             // A reader of a stream's range (a serializable one, a
@@ -5429,6 +5760,108 @@ impl Transaction {
         }
         engine.checkpoint_if_due()?;
         Ok(Timestamp(ts))
+    }
+
+    /// The checks of a commit, under the commit lock: that nothing it
+    /// writes, or read under serializable isolation, was written by a
+    /// commit since it began, or is another's to write.  (Spilled keys
+    /// were checked as they spilled, and every commit since has checked
+    /// its keys against them.)
+    fn check(&self, engine: &Inner, spilled: Option<u64>) -> Result<()> {
+        let mut keys = self
+            .writes
+            .keys()
+            .map(|k| (k.as_slice(), self.unchecked(k)));
+        let conflict = engine.commit_conflict(&mut keys, self.start, spilled)?;
+        drop(keys);
+        if let Some(key) = conflict {
+            return Err(counted_conflict(key));
+        }
+        if let Some(key) = engine.unlogged_conflict(&self.writes, &self.unlogged_starts()) {
+            return Err(counted_conflict(key));
+        }
+        if let Some(key) = engine.prepared_conflict(self) {
+            return Err(counted_conflict(key));
+        }
+        // Serializable transactions record every read; others only their
+        // validated ones.
+        self.validate_reads(engine)
+    }
+
+    /// The first half of a commit in several databases (PLAN.md §M30 A14):
+    /// every check of a commit made, and everything it needs durable, under
+    /// `id` — so that [`Prepared::commit`] cannot fail but by the disk.
+    /// On an error nothing is left of the transaction.
+    ///
+    /// Nobody sees its writes, and who writes the same keys (or, it being
+    /// serializable, what it read) conflicts, until it is ended.  A crash
+    /// before then leaves it in doubt: the next opening finds it
+    /// ([`Engine::in_doubt`]) and leaves it so until it is decided.
+    pub fn prepare(mut self, id: [u8; 16]) -> Result<Prepared> {
+        self.savepoints.clear();
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let engine = Arc::clone(&self.engine);
+        if self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged) {
+            // Durable before its record is, as before a commit's (D16).
+            self.flush_unlogged()?;
+            engine.store.checkpoint()?;
+        }
+        let whole = self.spilled.is_none();
+        let lsn = {
+            let last = lock(&engine.commit);
+            if !self.applier && engine.is_replica() {
+                return Err(Error::ReadOnly);
+            }
+            self.check(&engine, self.spilled)?;
+            let me = match self.spilled {
+                Some(me) => me,
+                None => engine.next_id.fetch_add(1, Ordering::AcqRel),
+            };
+            if whole {
+                engine.side_users.fetch_add(1, Ordering::AcqRel);
+                self.spilled = Some(me);
+                if engine.opts.replication {
+                    let mut holds = lock(&engine.holds);
+                    holds.spills.insert(me, engine.store.log_end());
+                    engine.store.hold_log(holds.oldest());
+                }
+            }
+            if let (Some(lo), Some(hi)) = (self.writes.first_key(), self.writes.last_key()) {
+                self.span = Some(match self.span.take() {
+                    None => (lo.clone(), hi.clone()),
+                    Some((a, b)) => (a.min(lo.clone()), b.max(hi.clone())),
+                });
+            }
+            for key in self.writes.keys() {
+                self.spans.add(key);
+            }
+            // Before its intents enter the tree (under the commit lock).
+            write(&engine.spilling).insert(me, self.spans.clone());
+            lock(&engine.prepared).insert(me, std::mem::take(&mut *lock(&self.reads)));
+            engine.preparing.fetch_add(1, Ordering::AcqRel);
+            self.prepared = Some((id, whole));
+            let mut ops = Vec::with_capacity(self.writes.len() + 2);
+            ops.push((NEXT_ID.to_vec(), Some((me + 1).to_be_bytes().to_vec())));
+            let record = Doubt::encode(&self, me, engine.store.info().id);
+            ops.push((prepared_key(&id), Some(record)));
+            for (key, value) in self.writes.iter() {
+                ops.push((
+                    encode_key(key, intent_ts(me)),
+                    Some(encode_value(value.as_deref())),
+                ));
+            }
+            if !ops.is_sorted_by(|a, b| a.0 < b.0) {
+                ops.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            let lsn = engine.store.write(Batch { meta: *last, ops })?;
+            engine.last_lsn.store(lsn, Ordering::Release);
+            lsn
+        };
+        engine.store.wait_durable(lsn)?;
+        engine.checkpoint_if_due()?;
+        Ok(Prepared { txn: self })
     }
 
     /// Read validation: no key or range in the read set was written by a
