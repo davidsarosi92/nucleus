@@ -175,18 +175,18 @@ Rows of an encrypted database are not read into one in the clear
 
 ### ⚠ Two databases are two snapshots
 
-No transaction spans two databases.  Each is read at one snapshot of its
-own, the same for the whole statement, and for the whole block after
+Each is read at one snapshot of its own, the same for the whole statement, and for the whole block after
 `BEGIN`; but **the two are not of the same moment**.  Money moved from
 `shop` to `store` by two commits may be seen in both, or in neither.
 What must always agree belongs in one database, in two schemas.
 
-### Only read
+### What a query does not reach
 
-- **Nothing is written there**: `INSERT`, `UPDATE`, `DELETE`, `CREATE` and
-  the like take no database's name (`0A000`); connect to it.  A function
-  that a view there calls does not write either (`25006`).  What is read
-  may be written here: `INSERT INTO t SELECT … FROM shop.public.t`.
+- **Reading writes nothing there**: a function that a view there calls
+  does not either (`25006`).  What is read may be written here: `INSERT
+  INTO t SELECT … FROM shop.public.t`; and there, the next part.
+- `CREATE`, `ALTER`, `DROP` and `TRUNCATE` take no database's name
+  (`0A000`): connect to it.
 - **A view does not read another database**, nor does a row policy: it
   would lend its owner's rights there, and break when the other is
   renamed.  A **materialized view** does: it keeps the rows, and reads
@@ -221,6 +221,70 @@ Hash Join …
     Seq Scan on customers …
 Reach: server
 ```
+
+## Writing to another
+
+> **New in 0.5.0.** `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY … FROM`
+> of `database.schema.table`; the setting `write_databases`.
+
+```sql
+-- in the database nucleus
+INSERT INTO shop.public.orders (customer, total)
+SELECT id, 0 FROM new_customers;
+
+UPDATE shop.public.orders AS o SET total = n.total
+FROM new_totals AS n WHERE n.id = o.id RETURNING o.id;
+```
+
+**The table is that database's, and so is all that belongs to it**: its
+defaults and sequences, its constraints, its triggers, its row-level
+security, its audit log.  The role needs `CONNECT` there and the
+privileges on the table there; one here opens nothing.  An error says
+`(in database "shop")`.
+
+**The other names are this database's**, as if the statement were a query
+here: `new_customers` above is this one's, even where `shop` has a table
+of that name; `shop.public.x` names that one's.  Two exceptions, both in
+what is computed for each row there (`SET`, `WHERE`, `ON`, `RETURNING`):
+a function of your own, and a type, are looked up there.  What does not
+depend on the row, a `VALUES` row or a query, is computed here.
+
+What the statement reads is read first, and kept in memory until it is
+written: a `FROM` or `USING` table whole.  Of a large one, name the rows
+that count: `FROM (SELECT … WHERE …) AS n`.
+
+### ⚠ A transaction writes in one database
+
+Each database commits by itself.  So that none is left half done, a
+transaction that has written in one is refused in another, this one
+included (`0A000`):
+
+```sql
+BEGIN;
+INSERT INTO shop.public.orders …;   -- fine, and more of these
+INSERT INTO log …;                  -- 0A000: this database's
+```
+
+Inside a block the writes there are seen by the block alone until
+`COMMIT`; `ROLLBACK` and savepoints take them back; two transactions on
+one row end in `40001` for the later, as ever.  A deferred constraint
+there is checked as each statement ends.
+
+### Who may not
+
+- **A function, a procedure, a trigger or a schedule** writes in its own
+  database alone (`0A000`), whatever its `REACH`: who calls it may not
+  know that it does.
+- **A session held to certain tables** (a token's) or to reading.
+- **From an encrypted database into one that is not** (`55000`): its rows
+  would lie there in the clear.
+- **Whom an administrator does not let**: `ALTER DATABASE nucleus SET
+  write_databases = 'none'` for the whole server, `ALTER DATABASE shop
+  SET …` for the transactions of one.  `one`, the default, is as above.
+  The stricter of the two holds; only an administrator sets it.
+
+A foreign table there (another system, in two steps) and `EXPLAIN` of
+such a statement are `0A000`.
 
 ## Going to one
 

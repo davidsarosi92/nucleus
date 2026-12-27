@@ -48,6 +48,15 @@ pub enum SyncArg {
 /// A statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
+    /// An `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY … FROM` whose table
+    /// is written with its database, `database.schema.t` (PLAN.md §M30
+    /// A14).
+    Beside {
+        /// The database.
+        database: String,
+        /// The statement, its table without the database.
+        statement: Box<Statement>,
+    },
     /// `CREATE TABLE`.
     CreateTable {
         /// Table name.

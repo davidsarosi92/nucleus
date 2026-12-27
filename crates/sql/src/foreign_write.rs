@@ -55,6 +55,12 @@ pub(crate) fn target(txn: &dyn KvTxn, stmt: &Statement) -> Result<Option<Foreign
 /// rollback here would undo, and its caller may not know that it does
 /// (PLAN.md §M30 A8).
 fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
+    from_a_session(|| format!("foreign table \"{}\"", crate::schemas::shown(&t.name)))
+}
+
+/// Refuses to write to `what`, another system or database, from a routine
+/// or a schedule.
+pub(crate) fn from_a_session(written: impl Fn() -> String) -> Result<()> {
     // Nor does a schedule (§M30 A10): a run lost in the middle is not to
     // leave another system half written, with nobody there to see.
     let (what, hint) = if crate::routines::frame().is_some() {
@@ -68,8 +74,8 @@ fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
         return Ok(());
     };
     Err(Error::feature(format!(
-        "{what} cannot write to foreign table \"{}\": it may only read other systems",
-        crate::schemas::shown(&t.name)
+        "{what} cannot write to {}: it may only read other systems",
+        written()
     ))
     .with_hint(hint))
 }
@@ -83,6 +89,12 @@ pub(crate) fn refused(txn: &dyn KvTxn, stmt: &Statement) -> Result<()> {
             }
         }
         return refused(txn, body);
+    }
+    if let Statement::Beside { database, .. } = stmt {
+        if crate::databases::here(txn)? == *database {
+            return Ok(());
+        }
+        return from_a_session(|| format!("database \"{database}\""));
     }
     match target(txn, stmt)? {
         Some(t) => not_in_a_routine(&t),

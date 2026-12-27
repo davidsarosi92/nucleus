@@ -449,6 +449,8 @@ pub struct Held {
     remotes: Vec<HeldRemote>,
     /// The snapshots of this server's other databases it reads.
     pub(crate) beside: Vec<crate::beside::Snapshot>,
+    /// How this one was begun: those of the other databases are so.
+    pub(crate) options: nucleus_kv::TxnOptions,
     /// The local savepoints now.
     depth: usize,
 }
@@ -458,6 +460,27 @@ fn savepoint_name(n: usize) -> String {
 }
 
 impl Held {
+    /// Of a transaction begun with `options`.
+    pub(crate) fn of(options: nucleus_kv::TxnOptions) -> Held {
+        let mut held = Held::default();
+        held.options = nucleus_kv::TxnOptions {
+            read_only: options.read_only || options.at.is_some(),
+            at: None,
+            ..options
+        };
+        held
+    }
+
+    /// Whether it wrote to a foreign table.
+    pub(crate) fn wrote_remotely(&self) -> bool {
+        self.remotes.iter().any(|r| r.remote.wrote())
+    }
+
+    /// Whether it wrote in another database.
+    pub(crate) fn wrote_beside(&self) -> bool {
+        self.beside.iter().any(crate::beside::Snapshot::wrote)
+    }
+
     /// Whether the transaction reached no remote one.
     pub(crate) fn is_empty(&self) -> bool {
         self.remotes.is_empty() && self.beside.is_empty()
@@ -466,8 +489,11 @@ impl Held {
     /// Commits each remote transaction (the first failure rolls back the
     /// rest and is the error); whether one of them wrote.
     pub(crate) fn commit(&mut self) -> Result<bool> {
-        self.beside.clear();
         let mut wrote = false;
+        // (One of them wrote, at most, and then nothing else did.)
+        for s in std::mem::take(&mut self.beside) {
+            wrote |= s.commit()?;
+        }
         let mut failed = None;
         for mut r in std::mem::take(&mut self.remotes) {
             if failed.is_some() {
@@ -498,6 +524,9 @@ impl Held {
     /// A local savepoint set: one in each.
     pub(crate) fn savepoint(&mut self) -> Result<()> {
         self.depth += 1;
+        for s in &mut self.beside {
+            s.savepoint()?;
+        }
         let name = savepoint_name(self.depth);
         for r in &mut self.remotes {
             r.remote.savepoint(&name)?;
@@ -509,6 +538,9 @@ impl Held {
     /// rolled back whole.
     pub(crate) fn rollback_to(&mut self, at: usize) -> Result<()> {
         let n = at + 1;
+        for s in &mut self.beside {
+            s.rollback_to(at, self.depth)?;
+        }
         let mut kept = Vec::new();
         let mut failed = None;
         for mut r in std::mem::take(&mut self.remotes) {
@@ -530,6 +562,9 @@ impl Held {
 
     /// Local savepoint `at` (0-based) and those after it released.
     pub(crate) fn release(&mut self, at: usize) -> Result<()> {
+        for s in &mut self.beside {
+            s.release(at, self.depth);
+        }
         for r in &mut self.remotes {
             let first = r.depth.max(at) + 1;
             if first <= self.depth {

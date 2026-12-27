@@ -307,6 +307,12 @@ pub const KNOWN: &[Known] = &[
         check: reach,
     },
     Known {
+        name: crate::beside_write::SETTING,
+        default: "one",
+        description: "how far a transaction may write: none (its own database alone) or one (one database, which may be another of the server); the server's, and a database's own where it is narrower",
+        check: crate::beside_write::check,
+    },
+    Known {
         name: SCHEDULE_HISTORY,
         default: "30 days",
         description: "how long nc_catalog.schedule_runs keeps a run (an interval; infinity: by number alone, a schedule's last 10000)",
@@ -346,7 +352,7 @@ pub const KNOWN: &[Known] = &[
 
 /// The settings that say what a database reaches outside it, and what is
 /// recorded of it: not its owner's to change.
-const AN_ADMINISTRATORS: [&str; 11] = [
+const AN_ADMINISTRATORS: [&str; 12] = [
     "audit_statements",
     "audit_retention",
     "audit_roles",
@@ -358,6 +364,7 @@ const AN_ADMINISTRATORS: [&str; 11] = [
     "external_roots",
     "external_urls",
     ROUTINE_REACH,
+    crate::beside_write::SETTING,
 ];
 
 /// The settings about roles and logins, which the main database keeps for
@@ -414,6 +421,13 @@ pub fn get(txn: &dyn KvTxn, name: &str) -> Result<String> {
             None => k.default.to_string(),
         })
     })
+}
+
+/// A setting's value where it was set.
+pub(crate) fn set_to(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
+    Ok(txn
+        .get(&key(known(name)?.name))?
+        .map(|v| String::from_utf8_lossy(&v).into_owned()))
 }
 
 /// Every setting: name, value, whether set, default, description.

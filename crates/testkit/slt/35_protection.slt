@@ -30,6 +30,7 @@ show_release off false
 statement_timeout 0 false
 superuser_from any false
 work_mem 64MB false
+write_databases one false
 
 # nucleus-only
 statement ok

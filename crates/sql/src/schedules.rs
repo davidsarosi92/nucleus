@@ -608,6 +608,7 @@ impl Schedule {
                     | Statement::Delete { .. }
                     | Statement::Merge { .. }
                     | Statement::WithStatement { .. }
+                    | Statement::Beside { .. }
                     | Statement::Call { .. }
             ) && crate::session::parameters_checked(txn, reg, &s)? > 0
             {

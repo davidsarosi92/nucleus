@@ -2251,24 +2251,7 @@ impl<'a> Binder<'a> {
                     let mut then = Binder::new(txn, self.registry).checked();
                     let mut b = then.table_ref(t)?;
                     closed(then.checker.as_ref(), txn, &mut b.scope)?;
-                    // Its own types are not this database's: their text.
-                    let own = |c: &ScopeCol| c.ty.is_some_and(DataType::in_catalog);
-                    if b.scope.cols.iter().any(own) {
-                        let mut exprs = Vec::with_capacity(b.scope.cols.len());
-                        for (i, c) in b.scope.cols.iter_mut().enumerate() {
-                            exprs.push(match own(c) {
-                                true => {
-                                    c.ty = Some(DataType::Text);
-                                    Expr::Cast(Box::new(Expr::Column(i)), DataType::Text)
-                                }
-                                false => Expr::Column(i),
-                            });
-                        }
-                        b.plan = Plan::Project {
-                            input: Box::new(b.plan),
-                            exprs,
-                        };
-                    }
+                    as_text(&mut b);
                     Ok(b)
                 });
                 let b = b.map_err(|mut e| {
@@ -6944,6 +6927,36 @@ fn parse_query(sql: &str) -> Result<ast::Query> {
         ast::Statement::Query(q) => Ok(q),
         _ => Err(Error::internal("a query written by the binder")),
     }
+}
+
+/// Columns of types of a database's own, which mean nothing in another, as
+/// their text.
+pub(crate) fn as_text(b: &mut Bound) {
+    let own = |c: &ScopeCol| c.ty.is_some_and(DataType::in_catalog);
+    if !b.scope.cols.iter().any(own) {
+        return;
+    }
+    let mut exprs = Vec::with_capacity(b.scope.cols.len());
+    for (i, c) in b.scope.cols.iter_mut().enumerate() {
+        exprs.push(match own(c) {
+            true => {
+                c.ty = Some(DataType::Text);
+                Expr::Cast(Box::new(Expr::Column(i)), DataType::Text)
+            }
+            false => Expr::Column(i),
+        });
+    }
+    let input = std::mem::replace(
+        &mut b.plan,
+        Plan::Values {
+            rows: Vec::new(),
+            width: 0,
+        },
+    );
+    b.plan = Plan::Project {
+        input: Box::new(input),
+        exprs,
+    };
 }
 
 /// Each column of `scope`, of tables read through `txn` in another

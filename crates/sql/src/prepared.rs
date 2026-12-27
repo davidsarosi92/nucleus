@@ -111,6 +111,7 @@ pub fn may(stmt: &Statement) -> bool {
             | Statement::Delete { .. }
             | Statement::Merge { .. }
             | Statement::WithStatement { .. }
+            | Statement::Beside { .. }
     )
 }
 

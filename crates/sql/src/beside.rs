@@ -6,9 +6,11 @@
 //! catalog and read there, as that database has it.
 //!
 //! What decides is the other database's: whether the role may enter it
-//! (`CONNECT`), its privileges and policies, its audit log.  Nothing is written there.  Its snapshot
+//! (`CONNECT`), its privileges and policies, its audit log.  A statement writes there through
+//! [`crate::beside_write`].  Its snapshot
 //! is one for a statement, and for a transaction block ([`Held`]), but
-//! another than this database's: no transaction spans two.
+//! another than this database's: a transaction writes in one of them
+//! ([`one_store`]).
 //!
 //! [`Held`]: crate::foreign::Held
 
@@ -59,8 +61,140 @@ pub(crate) struct Snapshot {
     at: Timestamp,
     /// `None` while something reads through it.
     txn: Option<Box<dyn KvTxn>>,
+    /// Its database, for what follows a commit.
+    kv: Arc<dyn Kv>,
+    /// The rows there held until the transaction ends (dropped after
+    /// `txn`).
+    claims: crate::claims::Claims,
+    /// What is to be told there once it commits.
+    channels: crate::notify::Channels,
+    _sends: crate::notify::Transaction,
     /// The session is one of its readers: `DROP DATABASE` counts them.
     _reading: crate::sessions::Reading,
+}
+
+impl Snapshot {
+    /// `kv`'s, as a transaction of `options` begun after `depth`
+    /// savepoints.
+    fn begin(kv: &Arc<dyn Kv>, options: TxnOptions, depth: usize) -> Result<Snapshot> {
+        let reading = crate::sessions::read_beside(kv);
+        let mut txn = kv.begin(options)?;
+        let mut claims = crate::claims::Claims::default();
+        let channels = crate::notify::Channels::default();
+        for _ in 0..depth {
+            txn.savepoint()?;
+            claims.savepoint();
+            channels.savepoint();
+        }
+        Ok(Snapshot {
+            instance: kv.instance(),
+            at: txn.read_ts(),
+            txn: Some(txn),
+            kv: Arc::clone(kv),
+            claims,
+            _sends: channels.transaction(),
+            channels,
+            _reading: reading,
+        })
+    }
+
+    /// Whether the transaction wrote there.
+    pub(crate) fn wrote(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| !t.wrote_nothing())
+    }
+
+    /// Commits what was written there, if anything was.
+    pub(crate) fn commit(mut self) -> Result<bool> {
+        let wrote = self.wrote();
+        if let Some(txn) = self.txn.take() {
+            if !wrote {
+                txn.rollback();
+                return Ok(false);
+            }
+            let sends = self.channels.committing();
+            let at = txn.commit()?;
+            if let Some(s) = sends {
+                s.done(at.into());
+            }
+            // (Its upkeep failing is not the statement's failure.)
+            let _ = crate::index_method::after_statement(&self.kv, true);
+        }
+        Ok(wrote)
+    }
+
+    /// A savepoint of the transaction's.
+    pub(crate) fn savepoint(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.txn {
+            t.savepoint()?;
+        }
+        self.claims.savepoint();
+        self.channels.savepoint();
+        Ok(())
+    }
+
+    /// Back to savepoint `at` of `depth`, which stays.
+    pub(crate) fn rollback_to(&mut self, at: usize, depth: usize) -> Result<()> {
+        if let Some(t) = &mut self.txn {
+            for _ in at + 1..depth {
+                t.rollback_to_savepoint()?;
+                t.release_savepoint();
+            }
+            t.rollback_to_savepoint()?;
+        }
+        self.claims.rollback_to(at);
+        self.channels.rollback_to(at);
+        Ok(())
+    }
+
+    /// Savepoint `at` of `depth` and those after it released.
+    pub(crate) fn release(&mut self, at: usize, depth: usize) {
+        if let Some(t) = &mut self.txn {
+            for _ in at..depth {
+                t.release_savepoint();
+            }
+        }
+        self.claims.release(at);
+        self.channels.release(at);
+    }
+}
+
+/// A transaction that writes in several databases, refused: each commits by
+/// itself, and one might without the other.
+fn several() -> Error {
+    Error::feature("a transaction that writes in more than one database").with_hint(
+        "Commit what was written, then write in the other: each database commits by itself.",
+    )
+}
+
+/// Refuses to write in `there` when the transaction has written elsewhere.
+pub(crate) fn may_write(txn: &dyn KvTxn, there: &There) -> Result<()> {
+    let instance = there.kv.instance();
+    let elsewhere = crate::foreign::current(|held| {
+        held.wrote_remotely() || (held.beside.iter()).any(|s| s.instance != instance && s.wrote())
+    });
+    if !txn.wrote_nothing() || elsewhere == Some(true) {
+        return Err(several());
+    }
+    Ok(())
+}
+
+/// Refuses a statement that wrote in this database, or in another system,
+/// when the transaction has written in another database: as it ends.
+pub(crate) fn one_store(txn: &dyn KvTxn) -> Result<()> {
+    let (beside, remotely) = crate::foreign::current(|held| {
+        let beside = held.beside.iter().any(Snapshot::wrote);
+        (beside, beside && held.wrote_remotely())
+    })
+    .unwrap_or_default();
+    if remotely || (beside && !txn.wrote_nothing()) {
+        return Err(several());
+    }
+    Ok(())
+}
+
+/// Whether the statement's own database is encrypted.
+fn sealed_here() -> bool {
+    crate::datetime::current_kv().is_some_and(|kv| kv.sealed())
 }
 
 /// Whether the current role may enter database `name`, as `txn`'s sees it.
@@ -82,6 +216,37 @@ impl There {
     /// is that one.  `3D000` alike where there is none and where the role
     /// may not enter it.
     pub(crate) fn find(txn: &dyn KvTxn, name: &str) -> Result<Option<There>> {
+        let Some(mut t) = There::other(txn, name)? else {
+            return Ok(None);
+        };
+        if t.kv.sealed() && !sealed_here() {
+            return Err(Error::prerequisite(format!(
+                "database \"{name}\" is encrypted, this one is not: its rows would be written \
+                 here in the clear"
+            ))
+            .with_hint("Encrypt this one: nucleus keys <dir> encrypt."));
+        }
+        // Nothing is written there, by no function either.
+        let mut who = (*t.who).clone();
+        who.ceiling.read_only = true;
+        t.who = Arc::new(who);
+        Ok(Some(t))
+    }
+
+    /// [`find`](Self::find), for a statement that writes there.
+    pub(crate) fn find_to_write(txn: &dyn KvTxn, name: &str) -> Result<Option<There>> {
+        let there = There::other(txn, name)?;
+        if there.as_ref().is_some_and(|t| !t.kv.sealed()) && sealed_here() {
+            return Err(Error::prerequisite(format!(
+                "this database is encrypted, \"{name}\" is not: its rows would be written there \
+                 in the clear"
+            ))
+            .with_hint("Encrypt that one: nucleus keys <dir> encrypt."));
+        }
+        Ok(there)
+    }
+
+    fn other(txn: &dyn KvTxn, name: &str) -> Result<Option<There>> {
         let kv = crate::datetime::current_kv()
             .ok_or_else(|| Error::internal("another database read outside a statement"))?;
         if crate::databases::current_name()? == name {
@@ -124,17 +289,8 @@ impl There {
             _ => crate::databases::named(&home, name)?
                 .ok_or_else(|| crate::databases::unknown(name))?,
         };
-        if there.sealed() && !kv.sealed() {
-            return Err(Error::prerequisite(format!(
-                "database \"{name}\" is encrypted, this one is not: its rows would be written \
-                 here in the clear"
-            ))
-            .with_hint("Encrypt this one: nucleus keys <dir> encrypt."));
-        }
         // (The access rules are the server's: their ceiling holds already.)
-        let mut who = (*crate::access::current()).clone();
-        // Nothing is written there, by no function either.
-        who.ceiling.read_only = true;
+        let who = crate::access::current();
         if who.ceiling.tables.is_some() {
             return Err(Error::insufficient_privilege(format!(
                 "permission denied: database \"{name}\": this session is held to tables of its \
@@ -144,7 +300,7 @@ impl There {
         Ok(Some(There {
             name: name.to_string(),
             kv: there,
-            who: Arc::new(who),
+            who,
         }))
     }
 
@@ -152,14 +308,14 @@ impl There {
     /// it is there; the tables its checks look at noted as its own.
     /// Nothing the statement keeps by a name, a number or a key of its own
     /// database is seen by `f`, nor does `f` add to it ([`alone`]).
-    fn within<T>(&self, f: impl FnOnce() -> T) -> T {
+    fn within<T>(&self, writes: Option<Writes>, f: impl FnOnce() -> T) -> T {
         let (now, _, st) =
             crate::datetime::current_times().unwrap_or_else(|| (0, self.kv.clone(), 0));
         let before = INSIDE.with(|i| i.replace(true));
         let out = crate::datetime::with_times(now, &self.kv, st, || {
             crate::access::with_who(&self.who, || {
                 crate::audit::beside(&self.name, &self.kv, &self.who, || {
-                    crate::catalog_cache::with(Default::default(), || alone(f)).0
+                    crate::catalog_cache::with(Default::default(), || alone(writes, f)).0
                 })
             })
         });
@@ -182,23 +338,11 @@ impl There {
                     at: Some(at),
                     ..TxnOptions::read_only()
                 })?;
-                return self.within(|| f(&*txn));
+                return self.within(None, || f(&*txn));
             }
-            None => {
-                let reading = crate::sessions::read_beside(&self.kv);
-                let txn = self.kv.begin(TxnOptions::read_only())?;
-                crate::foreign::current(|held| {
-                    held.beside.push(Snapshot {
-                        instance,
-                        at: txn.read_ts(),
-                        txn: None,
-                        _reading: reading,
-                    });
-                });
-                txn
-            }
+            None => self.lent()?.0,
         };
-        let out = self.within(|| f(&*txn));
+        let out = self.within(None, || f(&*txn));
         crate::foreign::current(|held| {
             if let Some(s) = held.beside.iter_mut().find(|s| s.instance == instance) {
                 s.txn = Some(txn);
@@ -206,6 +350,89 @@ impl There {
         });
         out
     }
+
+    /// The statement's transaction there, begun if there is none yet,
+    /// taken out of what is held.
+    fn lent(&self) -> Result<Lent> {
+        let instance = self.kv.instance();
+        let (there, options, depth) = crate::foreign::current(|held| {
+            let there = held.beside.iter().any(|s| s.instance == instance);
+            (there, held.options, held.depth())
+        })
+        .unwrap_or((false, TxnOptions::read_only(), 0));
+        let mut new = match there {
+            true => None,
+            // (Of the transaction's own kind: it may write there later, in
+            // the same snapshot.)
+            false => Some(Snapshot::begin(&self.kv, options, depth)?),
+        };
+        if let Some(s) = &mut new
+            && crate::foreign::current(|_| ()).is_none()
+        {
+            // (Nothing holds it for the statement: this reader's alone.)
+            let txn = s.txn.take().expect("just begun");
+            return Ok((txn, Default::default(), Default::default()));
+        }
+        crate::foreign::current(|held| {
+            held.beside.extend(new);
+            let s = held.beside.iter_mut().find(|s| s.instance == instance)?;
+            Some((
+                s.txn.take()?,
+                std::mem::take(&mut s.claims),
+                s.channels.clone(),
+            ))
+        })
+        .flatten()
+        .ok_or_else(|| Error::internal("another database written while it is read"))
+    }
+
+    /// Runs `f`, a statement's write, in this database: in the
+    /// transaction's own there, which commits as this one does.  Its
+    /// constraints are checked as it ends, deferred ones too.
+    pub(crate) fn write<T>(
+        &self,
+        reg: &crate::ext::Registry,
+        f: impl FnOnce(&mut dyn KvTxn) -> Result<T>,
+    ) -> Result<T> {
+        let instance = self.kv.instance();
+        let (mut txn, mut claims, channels) = self.lent()?;
+        let writes = Writes {
+            claims: &mut claims,
+            channels: &channels,
+        };
+        let out = self.within(Some(writes), || {
+            crate::catalog::check_format(txn.as_mut(), reg)?;
+            crate::deferred::alone(txn.as_mut(), reg, |txn| {
+                let _apart = crate::storage::apart();
+                let out = crate::routines::statement(txn, reg, f);
+                let done = crate::storage::statement_done(txn, out.is_ok());
+                let out = out?;
+                done?;
+                Ok(out)
+            })
+        });
+        crate::foreign::current(|held| {
+            if let Some(s) = held.beside.iter_mut().find(|s| s.instance == instance) {
+                s.txn = Some(txn);
+                s.claims = claims;
+            }
+        });
+        out
+    }
+}
+
+/// A transaction there taken out of what is held, with its rows' claims
+/// and its notifications.
+type Lent = (
+    Box<dyn KvTxn>,
+    crate::claims::Claims,
+    crate::notify::Channels,
+);
+
+/// What a statement that writes there adds to its transaction there.
+struct Writes<'a> {
+    claims: &'a mut crate::claims::Claims,
+    channels: &'a crate::notify::Channels,
 }
 
 /// Runs `f`, in another database, without what a statement or a session
@@ -213,11 +440,19 @@ impl There {
 /// number), what routines wrote and hold (by its key), the arguments and
 /// transition tables of the routine that runs (by name), sequences'
 /// values, notifications, locks, subjects' keys, a transaction to end.
-fn alone<T>(f: impl FnOnce() -> T) -> T {
+fn alone<T>(writes: Option<Writes>, f: impl FnOnce() -> T) -> T {
     let mut sequences = crate::sequences::SessionValues::default();
-    sequences.read_only = true;
+    sequences.read_only = writes.is_none();
     let sequences = Arc::new(std::sync::Mutex::new(sequences));
-    let mut claims = crate::claims::Claims::default();
+    let mut none = crate::claims::Claims::default();
+    let (claims, channels) = match writes {
+        Some(w) => (w.claims, Some(w.channels)),
+        None => (&mut none, None),
+    };
+    let f = || match channels {
+        Some(c) => c.lend(false, f),
+        None => f(),
+    };
     crate::routines::apart(|| {
         crate::renewal::forbidden(|| {
             crate::routine_uses::unnoted(|| {
@@ -227,7 +462,7 @@ fn alone<T>(f: impl FnOnce() -> T) -> T {
                             crate::notify::unsent(|| {
                                 crate::advisory::untaken(|| {
                                     crate::sealed::with_presented(&Arc::default(), || {
-                                        crate::claims::lend(&mut claims, f)
+                                        crate::claims::lend(claims, f)
                                     })
                                 })
                             })

@@ -13787,7 +13787,7 @@ keeps much of its statement's by a table's number, a key or a name — rows
 not yet stored, what routines wrote, a function's arguments, transition
 tables, sequences' values, locks, notifications: `beside::alone` takes all
 of it away for the while, for numbers and names are a database's own.
-Nothing writes there, no function a view calls either (`25006`).  Reading
+A query writes nothing there, no function a view calls either (`25006`).  Reading
 another database is of reach `server` (§8.56).  The statement is in the
 audit log of both.  200 000 rows joined with 200 000 of another database
 take 128 ms, of the same one 79 ms on one thread (15 ms on ten; what comes
@@ -13795,6 +13795,22 @@ from another is read by one).
 
 > ⚠ **Two databases are two snapshots**, not of one moment: a commit in
 > each may be seen in one and not in the other.
+
+*One written from another* (`beside_write.rs`, §M30 A14).
+
+> **New in 0.5.0.** `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY … FROM`
+> of `database.schema.table`; the setting `write_databases` (`one`, or
+> `none`).
+
+A statement names this database's tables, all but the one it writes.  It
+is run in two halves: what it reads is read here (an `INSERT`'s source,
+the items of `FROM` and `USING`, each query within an expression; one that
+refers to the row written: its tables), and given to the statement as rows
+of a `WITH`; then the statement, with no name of this database left in it,
+runs there as any does, over the transaction's own transaction there
+(`foreign::Held::beside`, with its savepoints, rows held and
+notifications).  It commits just before this database's, which wrote
+nothing: `beside::one_store` refuses a transaction that writes in two.
 
 *Older releases.*  With the first database made, the main one goes to
 level 2 (`compat::SEVERAL_DATABASES`), which releases before 0.5.0
@@ -14484,7 +14500,8 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 §8.5), `model_urls` (empty; URL prefixes a model not an
 administrator's may call, §8.23), `external_roots` and `external_urls`
 (empty; the directories and URL prefixes a role not an administrator may
-read as foreign tables or by name, §8.53), `routine_reach` (`remote`;
+read as foreign tables or by name, §8.53), `write_databases` (`one`; `none`: a transaction writes in its own
+database alone; *New in 0.5.0*, §10), `routine_reach` (`remote`;
 how far stored functions may read, §8.56), `schedule_history` (`30 days`;
 how long a schedule's runs are kept, §8.58); a duration
 is milliseconds, `5s`, `100ms`, `2min`, `1h`, `1d` or an interval; a

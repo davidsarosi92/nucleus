@@ -100,8 +100,19 @@ pub fn mentions(sql: &str) -> Result<Vec<Mention>> {
 fn elsewhere(what: &str) -> Error {
     Error::feature(what).with_hint(
         "Of another database (database.schema.table) a query reads tables and views, in FROM; \
-         to do more there, connect to it. In this one, leave the database out.",
+         INSERT, UPDATE, DELETE, MERGE and COPY write one; to do more there, connect to it. In this one, leave the database out.",
     )
+}
+
+/// `stmt`, its table of `database` where one was written.
+fn in_database(database: Option<String>, stmt: Statement) -> Result<Statement> {
+    Ok(match database {
+        None => stmt,
+        Some(database) => Statement::Beside {
+            database,
+            statement: Box::new(stmt),
+        },
+    })
 }
 
 /// Whether columns of `r` may be named `t.column`.
@@ -1643,6 +1654,25 @@ impl<'a> Parser<'a> {
         self.relation_as(Names::Relation)
     }
 
+    /// A table whose rows a statement writes: `name`, `schema.name`, or
+    /// `database.schema.name`, the database apart.
+    fn written_relation(&mut self) -> Result<(Option<String>, String)> {
+        let name = |t: Option<&Token>| matches!(t, Some(Token::Word(_) | Token::Quoted(_)));
+        let dot = |t: Option<&Token>| matches!(t, Some(Token::Op(o)) if *o == ".");
+        let whole = name(self.peek())
+            && dot(self.peek_at(1))
+            && name(self.peek_at(2))
+            && dot(self.peek_at(3));
+        let database = if whole {
+            let d = self.ident()?;
+            self.expect_op(".")?;
+            Some(d)
+        } else {
+            None
+        };
+        Ok((database, self.relation()?))
+    }
+
     /// The name of what a statement makes: `name` or `schema.name`.
     fn new_relation(&mut self) -> Result<String> {
         self.relation_as(Names::New)
@@ -1763,13 +1793,17 @@ impl<'a> Parser<'a> {
             self.expect_kw("to")?;
             return self.copy_to(CopySource::Query(Box::new(query)));
         }
-        let table = self.relation()?;
+        let (database, table) = self.written_relation()?;
         let columns = if self.peek_op("(") {
             Some(self.ident_list()?)
         } else {
             None
         };
         if self.eat_kw("to") {
+            if database.is_some() {
+                return Err(elsewhere("COPY … TO of a table of another database")
+                    .with_hint("COPY (SELECT … FROM database.schema.table) TO STDOUT."));
+            }
             return self.copy_to(CopySource::Table { table, columns });
         }
         self.expect_kw("from")?;
@@ -1779,11 +1813,14 @@ impl<'a> Parser<'a> {
             ));
         }
         let options = self.copy_options()?;
-        Ok(Statement::Copy {
-            table,
-            columns,
-            options,
-        })
+        in_database(
+            database,
+            Statement::Copy {
+                table,
+                columns,
+                options,
+            },
+        )
     }
 
     /// After `COPY … TO`.
@@ -5977,7 +6014,7 @@ impl<'a> Parser<'a> {
     fn insert(&mut self) -> Result<Statement> {
         self.expect_kw("insert")?;
         self.expect_kw("into")?;
-        let table = self.relation()?;
+        let (database, table) = self.written_relation()?;
         let alias = if self.eat_kw("as") {
             Some(self.ident()?)
         } else {
@@ -6007,15 +6044,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::Insert {
-            table,
-            alias,
-            columns,
-            overriding,
-            source,
-            on_conflict,
-            returning: self.returning()?,
-        })
+        in_database(
+            database,
+            Statement::Insert {
+                table,
+                alias,
+                columns,
+                overriding,
+                source,
+                on_conflict,
+                returning: self.returning()?,
+            },
+        )
     }
 
     /// `[OVERRIDING SYSTEM | USER VALUE]`.
@@ -6221,7 +6261,7 @@ impl<'a> Parser<'a> {
     fn merge(&mut self) -> Result<Statement> {
         self.expect_kw("merge")?;
         self.expect_kw("into")?;
-        let table = self.relation()?;
+        let (database, table) = self.written_relation()?;
         let alias = self.dml_alias("using")?;
         self.expect_kw("using")?;
         let source = Box::new(self.table_ref()?);
@@ -6290,19 +6330,22 @@ impl<'a> Parser<'a> {
         if clauses.is_empty() {
             return Err(self.error("expected WHEN"));
         }
-        Ok(Statement::Merge {
-            table,
-            alias,
-            source,
-            on,
-            clauses,
-            returning: self.returning()?,
-        })
+        in_database(
+            database,
+            Statement::Merge {
+                table,
+                alias,
+                source,
+                on,
+                clauses,
+                returning: self.returning()?,
+            },
+        )
     }
 
     fn update(&mut self) -> Result<Statement> {
         self.expect_kw("update")?;
-        let table = self.relation()?;
+        let (database, table) = self.written_relation()?;
         let alias = self.dml_alias("set")?;
         self.expect_kw("set")?;
         let assignments = self.assignments()?;
@@ -6316,14 +6359,17 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::Update {
-            table,
-            alias,
-            assignments,
-            from,
-            filter,
-            returning: self.returning()?,
-        })
+        in_database(
+            database,
+            Statement::Update {
+                table,
+                alias,
+                assignments,
+                from,
+                filter,
+                returning: self.returning()?,
+            },
+        )
     }
 
     /// `[AS] alias` after `UPDATE t` / `DELETE FROM t` (not the keyword
@@ -6348,7 +6394,7 @@ impl<'a> Parser<'a> {
     fn delete(&mut self) -> Result<Statement> {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
-        let table = self.relation()?;
+        let (database, table) = self.written_relation()?;
         let alias = self.dml_alias("where")?;
         let using = if self.eat_kw("using") {
             self.table_refs()?
@@ -6360,13 +6406,16 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::Delete {
-            table,
-            alias,
-            using,
-            filter,
-            returning: self.returning()?,
-        })
+        in_database(
+            database,
+            Statement::Delete {
+                table,
+                alias,
+                using,
+                filter,
+                returning: self.returning()?,
+            },
+        )
     }
 
     /// `GROUP BY [ALL | DISTINCT] item, …`: the keys, and — when an item is

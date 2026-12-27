@@ -325,6 +325,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `NUCLEUS_REPLICA_PASSWORD` are given; before, as `nucleus` / `nucleus`,
   so a cluster started with `NUCLEUS_PASSWORD` did not come together.  A
   node refused by another says so in its log.
+- `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY … FROM` write a table of
+  another database of the server, `database.schema.table`, by the role's
+  privileges there, its constraints and triggers with it; a transaction
+  writes in one database.  `write_databases = 'none'` turns it off, for
+  the server or for a database's transactions (docs/databases.md).
 - `nucleus server --announce`: found on the local network by DNS-SD, saying
   no more than the protocol's answer to who it is.  Off unless asked for.
 

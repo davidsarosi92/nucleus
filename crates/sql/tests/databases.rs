@@ -789,20 +789,15 @@ fn a_session_held_to_less_is_held_there_too() {
 }
 
 #[test]
-fn only_a_query_reads_another_database() {
+fn what_does_not_reach_another_database() {
     let (s, mut root) = two_shops();
     let r = &mut root;
     for q in [
-        "INSERT INTO shop.public.t VALUES (9, 'x')",
-        "UPDATE shop.public.t SET x = 'x'",
-        "DELETE FROM shop.public.t",
-        "MERGE INTO shop.public.t USING t ON true WHEN MATCHED THEN DELETE",
         "CREATE TABLE shop.public.u (id int)",
         "DROP TABLE shop.public.t",
         "TRUNCATE shop.public.t",
         "CREATE TABLE u (id int REFERENCES shop.public.t (id))",
         "CREATE INDEX ON shop.public.t (x)",
-        "COPY shop.public.t FROM STDIN",
         "SELECT * FROM shop.public.t FOR UPDATE",
         "SELECT * FROM shop.public.f(1)",
         "CREATE VIEW v AS SELECT * FROM shop.public.t",
@@ -1065,6 +1060,7 @@ fn read_by_its_indexes_and_named_in_plan_and_log() {
     assert_eq!(found.len(), before + 1, "{found:?}");
     let last = &found[before];
     assert!(last.contains("from database nucleus"), "{last}");
+    assert!(last.contains("SELECT x FROM shop.public.t"), "{last}");
 }
 
 #[test]
@@ -1084,6 +1080,17 @@ fn an_encrypted_databases_rows_are_not_read_into_one_in_the_clear() {
         rows(&mut there, "SELECT count(*) FROM shop.public.t"),
         ["2"]
     );
+    // Written, the same: into the sealed one, not out of it.
+    run(
+        &mut root,
+        "INSERT INTO vault.public.t SELECT id FROM shop.public.t",
+    );
+    assert_eq!(rows(&mut there, "SELECT count(*) FROM t"), ["3"]);
+    let e = error(
+        &mut there,
+        "INSERT INTO shop.public.t SELECT id, 'x' FROM t",
+    );
+    assert_eq!(e.code, "55000", "{e:?}");
 }
 
 /// `ALTER ROLE … [IN DATABASE …] SET`: the nearest wins, `RESET` and
@@ -1465,4 +1472,362 @@ fn no_login_to_one_being_dropped() {
         .unwrap_err();
     assert_eq!(e.code, "3D000", "{e:?}");
     s.enter("root", "shop");
+}
+
+/// `shop` with a table of everything a write may meet, and `ann`, who may
+/// write some of it, in the main database.
+fn written() -> (Server, Session, Session) {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(
+        &mut root,
+        "CREATE DATABASE shop; GRANT CONNECT ON DATABASE shop TO ann",
+    );
+    let mut shop = s.enter("root", "shop");
+    run(
+        &mut shop,
+        "CREATE TYPE mood AS ENUM ('glad', 'sad'); CREATE SEQUENCE s START 100; \
+         CREATE TABLE people (id int PRIMARY KEY); INSERT INTO people VALUES (1), (2), (3); \
+         CREATE TABLE orders (id int PRIMARY KEY DEFAULT nextval('s'), who int NOT NULL \
+             REFERENCES people DEFERRABLE INITIALLY DEFERRED, \
+             n int DEFAULT 7 CHECK (n > 0), m mood DEFAULT 'glad', d date); \
+         CREATE TABLE log (x text); \
+         CREATE FUNCTION noted() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN INSERT INTO log VALUES (TG_OP || NEW.id || current_user); RETURN NEW; END $$; \
+         CREATE TRIGGER t AFTER INSERT OR UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION noted()",
+    );
+    run(
+        &mut root,
+        "CREATE TABLE here (id int PRIMARY KEY, who int, n int, m text); \
+         INSERT INTO here VALUES (1, 1, 10, 'glad'), (2, 2, 20, 'sad'); \
+         CREATE TABLE people (id int, name text); INSERT INTO people VALUES (9, 'mine')",
+    );
+    (s, root, shop)
+}
+
+const ORDERS: &str = "SELECT id, who, n, m::text, d FROM orders ORDER BY id";
+
+#[test]
+fn a_table_of_another_database_is_written() {
+    let (_s, mut root, mut shop) = written();
+    // Its defaults, its types, its trigger; this one's rows, whatever
+    // tables of the same name are there.
+    run(
+        &mut root,
+        "INSERT INTO shop.public.orders (who, d) VALUES (1, '2026-12-27'); \
+         INSERT INTO shop.public.orders (id, who, n, m) SELECT id, who, n, m FROM here; \
+         INSERT INTO shop.public.orders VALUES (3, (SELECT count(*) FROM people), DEFAULT, 'sad')",
+    );
+    assert_eq!(
+        rows(&mut shop, ORDERS),
+        [
+            "1|1|10|glad|NULL",
+            "2|2|20|sad|NULL",
+            "3|1|7|sad|NULL",
+            "100|1|7|glad|2026-12-27"
+        ]
+    );
+    assert_eq!(
+        rows(&mut shop, "SELECT x FROM log ORDER BY x"),
+        ["INSERT100root", "INSERT1root", "INSERT2root", "INSERT3root"]
+    );
+    // Conditions over this one's tables: read whole, and row by row.
+    assert_eq!(
+        rows(
+            &mut root,
+            "UPDATE shop.public.orders o SET n = (SELECT h.n + o.who FROM here h WHERE h.id = o.id) \
+             WHERE id IN (SELECT id FROM here WHERE n > 5) RETURNING id, n, m"
+        ),
+        ["1|11|glad", "2|22|sad"]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "UPDATE shop.public.orders o SET n = h.n * 2 FROM here h WHERE h.id = o.id \
+             RETURNING o.id, o.n, h.m"
+        ),
+        ["1|20|glad", "2|40|sad"]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "WITH big AS (SELECT id FROM here WHERE n = 20), \
+                  gone AS (DELETE FROM shop.public.orders USING big WHERE orders.id = big.id \
+                           RETURNING orders.id) \
+             SELECT * FROM gone"
+        ),
+        ["2"]
+    );
+    run(
+        &mut root,
+        "INSERT INTO shop.public.orders (id, who) SELECT 1, 2 \
+         ON CONFLICT (id) DO UPDATE SET n = excluded.who + (SELECT max(n) FROM here); \
+         MERGE INTO shop.public.orders o USING here h ON h.id = o.id \
+         WHEN MATCHED THEN UPDATE SET m = h.m \
+         WHEN NOT MATCHED THEN INSERT (id, who, n) VALUES (h.id, h.who, h.n)",
+    );
+    assert_eq!(
+        rows(&mut shop, ORDERS)[..2],
+        ["1|1|22|glad|NULL", "2|2|20|glad|NULL"]
+    );
+    assert_eq!(rows(&mut root, "SELECT count(*) FROM here"), ["2"]);
+    // By this database's own name: as without it.
+    run(&mut root, "DELETE FROM nucleus.public.here WHERE id = 2");
+    assert_eq!(rows(&mut root, "SELECT count(*) FROM here"), ["1"]);
+    // Its constraints; a deferred one as the statement ends.
+    assert_eq!(
+        code(&mut root, "INSERT INTO shop.public.orders VALUES (1, 1)"),
+        "23505"
+    );
+    assert_eq!(
+        code(&mut root, "INSERT INTO shop.public.orders VALUES (8, 1, 0)"),
+        "23514"
+    );
+    let e = error(&mut root, "INSERT INTO shop.public.orders VALUES (8, 77)");
+    assert_eq!(e.code, "23503");
+    assert!(e.message.contains("in database \"shop\""), "{e:?}");
+    assert_eq!(
+        rows(&mut shop, "SELECT count(*) FROM orders WHERE id = 8"),
+        ["0"]
+    );
+}
+
+#[test]
+fn another_databases_table_written_by_its_privileges() {
+    let (s, _root, mut shop) = written();
+    let mut ann = s.enter("ann", "nucleus");
+    let insert = "INSERT INTO shop.public.people VALUES (50)";
+    assert_eq!(code(&mut ann, insert), "42501");
+    run(&mut shop, "GRANT INSERT ON people TO ann");
+    run(&mut ann, insert);
+    // (To say which rows is to read them.)
+    let delete = "DELETE FROM shop.public.people WHERE id = 50";
+    assert_eq!(code(&mut ann, delete), "42501");
+    run(
+        &mut shop,
+        "GRANT SELECT, DELETE ON people TO ann; ALTER TABLE people ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY small ON people USING (id < 10) WITH CHECK (id < 10)",
+    );
+    run(&mut ann, delete);
+    assert_eq!(
+        rows(&mut shop, "SELECT count(*) FROM people WHERE id = 50"),
+        ["1"]
+    );
+    assert_eq!(
+        code(&mut ann, "INSERT INTO shop.public.people VALUES (51)"),
+        "42501"
+    );
+    // Who may not enter it hears nothing of it.
+    let mut bob = s.enter("bob", "nucleus");
+    assert_eq!(code(&mut bob, insert), "3D000");
+    assert_eq!(
+        code(&mut bob, "INSERT INTO nothing.public.t VALUES (1)"),
+        "3D000"
+    );
+}
+
+#[test]
+fn a_transaction_writes_in_one_database() {
+    let (_s, mut root, mut shop) = written();
+    let count = "SELECT count(*) FROM people";
+    let insert = |n: i32| format!("INSERT INTO shop.public.people VALUES ({n})");
+    // Seen by the block alone until it commits; back to a savepoint.
+    run(&mut root, "BEGIN; SAVEPOINT a");
+    run(&mut root, &insert(10));
+    run(&mut root, "SAVEPOINT b");
+    run(&mut root, &insert(11));
+    assert_eq!(
+        rows(&mut root, "SELECT count(*) FROM shop.public.people"),
+        ["5"]
+    );
+    assert_eq!(rows(&mut shop, count), ["3"]);
+    run(&mut root, "ROLLBACK TO b");
+    assert_eq!(
+        rows(&mut root, "SELECT count(*) FROM shop.public.people"),
+        ["4"]
+    );
+    run(&mut root, &insert(12));
+    run(&mut root, "RELEASE b; COMMIT");
+    assert_eq!(
+        rows(&mut shop, "SELECT id FROM people WHERE id > 9 ORDER BY 1"),
+        ["10", "12"]
+    );
+    run(&mut root, "BEGIN; SAVEPOINT a");
+    run(&mut root, &insert(13));
+    run(
+        &mut root,
+        "ROLLBACK TO a; INSERT INTO here VALUES (7); COMMIT",
+    );
+    assert_eq!(rows(&mut root, "SELECT count(*) FROM here"), ["3"]);
+    run(&mut root, "BEGIN");
+    run(&mut root, &insert(14));
+    run(&mut root, "ROLLBACK");
+    assert_eq!(rows(&mut shop, count), ["5"]);
+    // In both: refused, whichever was first, and neither is written.
+    for (a, b) in [
+        ("INSERT INTO here VALUES (8)", &*insert(15)),
+        (&*insert(15), "INSERT INTO here VALUES (8)"),
+    ] {
+        run(&mut root, "BEGIN");
+        run(&mut root, a);
+        assert_eq!(code(&mut root, b), "0A000", "{a}; {b}");
+        run(&mut root, "ROLLBACK");
+    }
+    let both = "WITH x AS (INSERT INTO here VALUES (8) RETURNING id) \
+                INSERT INTO shop.public.people SELECT id FROM x";
+    assert_eq!(code(&mut root, both), "0A000");
+    run(&mut root, "CREATE DATABASE third; BEGIN");
+    run(&mut root, &insert(15));
+    assert_eq!(
+        code(&mut root, "INSERT INTO third.public.t VALUES (1)"),
+        "0A000"
+    );
+    run(&mut root, "ROLLBACK");
+    assert_eq!(rows(&mut shop, count), ["5"]);
+    assert_eq!(rows(&mut root, "SELECT count(*) FROM here"), ["3"]);
+    // Two transactions on one row: the second is told.
+    run(
+        &mut root,
+        "BEGIN; UPDATE shop.public.people SET id = 20 WHERE id = 10",
+    );
+    run(&mut shop, "UPDATE people SET id = 21 WHERE id = 10");
+    let r = root.execute("COMMIT");
+    assert_eq!(r.unwrap_err().code, "40001");
+    assert_eq!(rows(&mut shop, "SELECT max(id) FROM people"), ["21"]);
+    // A read-only one.
+    run(&mut root, "BEGIN READ ONLY");
+    assert_eq!(code(&mut root, &insert(16)), "25006");
+    run(&mut root, "ROLLBACK");
+}
+
+/// Nothing was ever written here: the record of its format, made with the
+/// first write, is none of the transaction's.
+#[test]
+fn the_first_write_of_a_server_is_elsewhere() {
+    let s = Server {
+        home: memory(),
+        host: Arc::default(),
+    };
+    s.start();
+    let mut first = Session::new(s.home.clone());
+    run(&mut first, "CREATE DATABASE shop");
+    run(
+        &mut Session::new(named(&s.home, "shop").unwrap().unwrap()),
+        "CREATE TABLE t (id int)",
+    );
+    for sql in [
+        "INSERT INTO shop.public.t VALUES (1)",
+        "BEGIN; SELECT 1; INSERT INTO shop.public.t VALUES (2); COMMIT",
+    ] {
+        run(&mut Session::new(s.home.clone()), sql);
+    }
+    assert_eq!(
+        rows(&mut first, "SELECT count(*) FROM shop.public.t"),
+        ["2"]
+    );
+}
+
+/// The log of the database written has the statement, and says from where;
+/// a block's audited read here is no write of it.
+#[test]
+fn a_write_elsewhere_is_in_its_log() {
+    let (_s, mut root, mut shop) = written();
+    run(
+        &mut root,
+        "ALTER DATABASE shop SET audit_tables = 'people'; \
+         ALTER DATABASE nucleus SET audit_tables = 'here'; \
+         INSERT INTO shop.public.people VALUES (60); \
+         BEGIN; SELECT count(*) FROM here; INSERT INTO shop.public.people VALUES (61); COMMIT",
+    );
+    let log = "SELECT detail FROM nc_catalog.audit WHERE kind = 'statement' AND detail LIKE ";
+    let there = rows(
+        &mut shop,
+        &format!("{log} '%INSERT INTO shop%' ORDER BY seq"),
+    );
+    assert_eq!(there.len(), 2, "{there:?}");
+    assert!(there[0].contains("from database nucleus"), "{there:?}");
+    assert_eq!(rows(&mut root, &format!("{log} '%SELECT count%'")).len(), 1);
+}
+
+#[test]
+fn who_may_not_write_elsewhere() {
+    let (s, mut root, mut shop) = written();
+    let insert = "INSERT INTO shop.public.people VALUES (30)";
+    // A routine, a schedule.
+    for sql in [
+        format!("CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ {insert} $$; SELECT f()"),
+        format!("DO $$ BEGIN {insert}; END $$"),
+        format!("CREATE SCHEDULE x CRON '0 0 * * *' AS {insert}"),
+        format!("EXPLAIN {insert}"),
+        "INSERT INTO shop.public.people SELECT id FROM shop.public.people FOR UPDATE".into(),
+        "COPY shop.public.people TO STDOUT".into(),
+        "TRUNCATE shop.public.people".into(),
+    ] {
+        assert_eq!(code(&mut root, &sql), "0A000", "{sql}");
+    }
+    // The setting: the server's, and a database's own, an administrator's.
+    let none = "ALTER DATABASE nucleus SET write_databases = 'none'";
+    assert_eq!(code(&mut s.enter("ann", "nucleus"), none), "42501");
+    run(&mut root, none);
+    assert_eq!(code(&mut root, insert), "42501");
+    let back = "INSERT INTO nucleus.public.here VALUES (30)";
+    assert_eq!(code(&mut shop, back), "42501");
+    run(&mut root, "ALTER DATABASE nucleus RESET write_databases");
+    run(
+        &mut root,
+        "ALTER DATABASE shop SET write_databases = 'none'",
+    );
+    assert_eq!(code(&mut shop, back), "42501");
+    run(&mut root, insert);
+    assert_eq!(
+        code(
+            &mut root,
+            "ALTER DATABASE nucleus SET write_databases = 'x'"
+        ),
+        "22023"
+    );
+}
+
+#[test]
+fn a_write_elsewhere_prepared_and_copied() {
+    let (_s, mut root, mut shop) = written();
+    let types = |s: &mut Session, sql: &str| {
+        let stmt = nucleus_sql::parser::parse_one(sql).unwrap();
+        let (params, cols) = s.describe(&stmt, Some(sql)).unwrap();
+        let params: Vec<_> = params.iter().map(|t| t.unwrap().to_string()).collect();
+        let cols: Vec<_> = (cols.iter().flatten())
+            .map(|c| format!("{} {}", c.name, c.ty))
+            .collect();
+        format!("{}: {}", params.join(", "), cols.join(", "))
+    };
+    assert_eq!(
+        types(
+            &mut root,
+            "INSERT INTO shop.public.orders (id, who, m, d) VALUES ($1, $2, $3, $4) RETURNING id, m"
+        ),
+        "integer, integer, text, date: id integer, m text"
+    );
+    assert_eq!(
+        types(
+            &mut root,
+            "UPDATE shop.public.orders SET n = $1 WHERE id IN (SELECT id FROM here WHERE m = $2)"
+        ),
+        "integer, text: "
+    );
+    run(
+        &mut root,
+        "PREPARE p AS INSERT INTO shop.public.orders (id, who, m, d) VALUES ($1, $2, $3, $4); \
+         EXECUTE p (5, 1, 'sad', '2026-01-02')",
+    );
+    assert_eq!(rows(&mut shop, ORDERS), ["5|1|7|sad|2026-01-02"]);
+    let copy = nucleus_sql::parser::parse_one("COPY shop.public.people FROM STDIN").unwrap();
+    let out = root.run_copy(&copy, &[], &mut &b"40\n41\n"[..]).unwrap();
+    assert!(
+        matches!(&out, Output::Command(t) if t == "COPY 2"),
+        "{out:?}"
+    );
+    assert_eq!(
+        rows(&mut shop, "SELECT count(*) FROM people WHERE id >= 40"),
+        ["2"]
+    );
 }

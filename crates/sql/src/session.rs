@@ -290,6 +290,7 @@ pub fn command_tag(stmt: &Statement, out: &Output) -> String {
         Output::Command(tag) => tag.clone(),
         Output::Rows { rows, .. } => match stmt {
             Statement::WithStatement { body, .. } => command_tag(body, out),
+            Statement::Beside { statement, .. } => command_tag(statement, out),
             Statement::Call { .. } => "CALL".into(),
             Statement::Do { .. } => "DO".into(),
             Statement::Insert { .. } => format!("INSERT 0 {}", rows.len()),
@@ -409,6 +410,8 @@ pub struct Session {
     settings: BTreeMap<String, String>,
     /// The database's format record has been checked (or written).
     format_checked: bool,
+    /// The text of a statement that reached another database, for its log.
+    beside_text: Option<String>,
     /// Queries by text that call a routine that may write: each runs in a
     /// transaction that may.
     writers: std::collections::HashSet<String>,
@@ -664,6 +667,15 @@ pub(crate) fn scheduled_never(stmt: &Statement) -> bool {
         )
 }
 
+/// The columns of `stmt`'s rows, bound by `binder`.
+pub(crate) fn columns_bound(
+    binder: &mut Binder,
+    stmt: &Statement,
+) -> Result<Option<Vec<OutColumn>>> {
+    let txn = binder.txn();
+    Session::columns_in(binder, txn, stmt)
+}
+
 /// The columns of a statement of a routine's body, bound with its
 /// privileges checked.
 pub(crate) fn columns_checked(
@@ -725,6 +737,7 @@ impl Session {
             default_read_only: false,
             settings: BTreeMap::new(),
             format_checked: false,
+            beside_text: None,
             writers: Default::default(),
             last_commit: 0,
             who: Arc::new(crate::access::Who::system()),
@@ -1231,6 +1244,21 @@ impl Session {
         Ok(())
     }
 
+    /// The same in a transaction of its own, before one that may write in
+    /// another database: the record a new database is given is a write in
+    /// this one ([`crate::beside::one_store`]).  What goes wrong is met
+    /// again, and told, by the check in the transaction.
+    fn check_format_apart(&mut self) {
+        if self.format_checked || self.kv.is_replica() {
+            return;
+        }
+        let Ok(mut txn) = self.kv.begin(TxnOptions::default()) else {
+            return;
+        };
+        let kept = crate::catalog::check_format(txn.as_mut(), &self.registry);
+        self.format_checked = matches!(kept, Ok(true)) && txn.commit().is_ok();
+    }
+
     /// The session's registry.
     pub fn registry(&self) -> &Arc<Registry> {
         &self.registry
@@ -1356,11 +1384,12 @@ impl Session {
 
     /// Records the statement in the audit logs of the databases it read
     /// beside its own ([`crate::beside`]), where their settings ask for it.
-    fn audit_beside(&self, stmt: &Statement, r: &Result<Output>) -> Result<()> {
+    fn audit_beside(&mut self, stmt: &Statement, r: &Result<Output>) -> Result<()> {
         let all = crate::audit::end_beside();
         if all.is_empty() {
             return Ok(());
         }
+        let text = self.beside_text.take();
         let from = crate::databases::here(&*self.kv.begin(TxnOptions::read_only())?)?;
         for b in all {
             let now = crate::datetime::from_system(b.kv.wall_clock());
@@ -1372,7 +1401,7 @@ impl Session {
                 if !wanted.0? {
                     return Ok(None);
                 }
-                let mut record = Self::statement_record(&b.who, stmt, self.text.as_deref(), r);
+                let mut record = Self::statement_record(&b.who, stmt, text.as_deref(), r);
                 record
                     .detail
                     .push_str(&format!("\n-- from database {from}"));
@@ -2846,6 +2875,8 @@ impl Session {
         };
         crate::sessions::begin_acts();
         let r = self.run_in_txn_audited(stmt, params, text.as_deref(), &mut counted);
+        // (For the logs of the databases it reached: `audit_beside`.)
+        self.beside_text = text.clone().filter(|_| crate::audit::was_beside());
         crate::audit::end_statement();
         let noted = crate::audit::end_read();
         // What it stopped of other sessions, done whether or not it went
@@ -3055,7 +3086,7 @@ impl Session {
         );
         let mut txn = self.kv.begin(opts)?;
         let now = crate::datetime::from_system(self.kv.wall_clock());
-        let before = crate::foreign::install(crate::foreign::Held::default());
+        let before = crate::foreign::install(crate::foreign::Held::of(opts));
         // (Held until the transaction has ended.)
         let mut claims = crate::claims::Claims::default();
         let out = crate::datetime::with_now(now, &self.kv, || {
@@ -3120,6 +3151,7 @@ impl Session {
                 | Statement::Delete { .. }
                 | Statement::Merge { .. }
                 | Statement::WithStatement { .. }
+                | Statement::Beside { .. }
                 | Statement::Truncate { .. }
                 | Statement::Call { .. }
                 | Statement::Do { .. }
@@ -3255,6 +3287,16 @@ impl Session {
                 .map(|a| self.snapshot_of(&a)),
             _ => None,
         };
+        // (Not of what may only read: that writes nothing, no format either.)
+        let begins = (self.block.as_ref())
+            .map(|b| b.txn.is_none() && !b.failed && !b.mode.read_only.unwrap_or(false));
+        if begins.unwrap_or_else(|| writes_beside(stmt))
+            && !self.who.ceiling.read_only
+            && !self.default_read_only
+            && past.is_none()
+        {
+            self.check_format_apart();
+        }
         if let Some(block) = &mut self.block {
             if block.failed {
                 return Err(Error::in_failed_txn(
@@ -3283,6 +3325,7 @@ impl Session {
                     txn.savepoint()?;
                 }
                 block.txn = Some(txn);
+                block.foreign.options = crate::foreign::Held::of(opts).options;
                 if block.now == 0 {
                     block.now = crate::datetime::from_system(self.kv.wall_clock());
                 }
@@ -3325,6 +3368,10 @@ impl Session {
             let who = crate::access::current();
             let mut apart = None;
             let read_none = crate::audit::noted().is_empty();
+            // A read's record is no write of the block's, which may be for
+            // another database (§M30 A14); one that wrote there wrote
+            // nothing here.
+            let beside = block.foreign.wrote_beside() || (read_only(stmt) && txn.wrote_nothing());
             let wanted = crate::datetime::with_now(now, &self.kv, || -> Result<bool> {
                 if !ddl
                     && !crate::audit::wanted(txn.as_ref(), &who, &crate::audit::end_statement())?
@@ -3333,6 +3380,7 @@ impl Session {
                 }
                 let record = Self::statement_record(&who, stmt, text, &r);
                 if r.is_ok()
+                    && !beside
                     && !block.mode.read_only.unwrap_or(false)
                     && !who.ceiling.read_only
                     && !self.kv.is_replica()
@@ -3422,7 +3470,7 @@ impl Session {
                 None => crate::budget::settle(&*txn),
                 Some(_) => Ok(()),
             };
-            let before = crate::foreign::install(crate::foreign::Held::default());
+            let before = crate::foreign::install(crate::foreign::Held::of(opts));
             // (Released as this try ends, its transaction before them.)
             let mut claims = crate::claims::Claims::default();
             let _locks = self.advisory.transaction();
@@ -3712,6 +3760,15 @@ impl Session {
                 body,
             } => {
                 // Each data-modifying CTE given as its columns, no rows.
+                let mut all = Vec::with_capacity(ctes.len());
+                let described = |binder: &mut Binder, stmt: &Statement, all: &[GivenCte]| match stmt
+                {
+                    Statement::Beside {
+                        database,
+                        statement,
+                    } => crate::beside_write::describe(binder, database, statement, all),
+                    stmt => Self::columns_in(binder, txn, stmt),
+                };
                 for cte in ctes {
                     let given = match cte {
                         crate::ast::StatementCte::Query(cte) => GivenCte::Query {
@@ -3722,7 +3779,7 @@ impl Session {
                             name,
                             columns,
                             statement,
-                        } => match Self::columns_in(binder, txn, statement)? {
+                        } => match described(binder, statement, &all)? {
                             Some(cols) => GivenCte::Rows {
                                 name: name.clone(),
                                 aliases: columns.clone(),
@@ -3733,9 +3790,14 @@ impl Session {
                         },
                     };
                     binder.give_ctes(std::slice::from_ref(&given))?;
+                    all.push(given);
                 }
-                Self::columns_in(binder, txn, body)?
+                described(binder, body, &all)?
             }
+            Statement::Beside {
+                database,
+                statement,
+            } => crate::beside_write::describe(binder, database, statement, &[])?,
             Statement::Call { name, args } => {
                 let (r, _) = binder.procedure(name, args)?;
                 let columns = r.output(txn)?;
@@ -4030,13 +4092,20 @@ fn returning_columns(
 }
 
 /// An `INSERT`, `UPDATE` or `DELETE` run, `given` its statement's CTEs.
-fn modify(
+pub(crate) fn modify(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     stmt: &Statement,
     params: &[Value],
     given: &[GivenCte],
 ) -> Result<dml::Written> {
+    if let Statement::Beside {
+        database,
+        statement,
+    } = stmt
+    {
+        return crate::beside_write::modify(txn, reg, database, statement, params, given);
+    }
     if let Some(w) = crate::foreign_write::modify(txn, reg, stmt, params, given)? {
         return Ok(w);
     }
@@ -4187,10 +4256,7 @@ fn with_statement(
         });
     }
     let tag = match body {
-        Statement::Insert { .. } => "INSERT 0",
-        Statement::Update { .. } => "UPDATE",
-        Statement::Delete { .. } => "DELETE",
-        Statement::Merge { .. } => "MERGE",
+        body if tag_of(body).is_some() => tag_of(body).unwrap_or_default(),
         Statement::Query(q) => {
             let ro: &dyn KvTxn = &*txn;
             let mut binder = Binder::new(ro, reg).checked();
@@ -4216,6 +4282,35 @@ fn with_statement(
         _ => return Err(Error::internal("a WITH statement's body")),
     };
     Ok(written(tag, modify(txn, reg, body, params, &given)?))
+}
+
+/// Whether `stmt` names a database whose table it writes.
+fn writes_beside(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Beside { .. } => true,
+        Statement::WithStatement { ctes, body, .. } => {
+            writes_beside(body)
+                || ctes.iter().any(|c| match c {
+                    crate::ast::StatementCte::Modifying { statement, .. } => {
+                        writes_beside(statement)
+                    }
+                    crate::ast::StatementCte::Query(_) => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The command tag of a statement that writes rows, before their number.
+fn tag_of(stmt: &Statement) -> Option<&'static str> {
+    match stmt {
+        Statement::Insert { .. } => Some("INSERT 0"),
+        Statement::Update { .. } => Some("UPDATE"),
+        Statement::Delete { .. } => Some("DELETE"),
+        Statement::Merge { .. } => Some("MERGE"),
+        Statement::Beside { statement, .. } => tag_of(statement),
+        _ => None,
+    }
 }
 
 /// Whether `stmt` writes a table by other tables' rows
@@ -4371,6 +4466,7 @@ pub fn execute(
     let done = crate::storage::statement_done(txn, out.is_ok());
     let out = out?;
     done?;
+    crate::beside::one_store(&*txn)?;
     Ok(out)
 }
 
@@ -4862,6 +4958,16 @@ pub(crate) fn execute_statement(
             }
             Output::Command(format!("SELECT {n}"))
         }
+        Statement::Beside {
+            database,
+            statement,
+        } => match tag_of(statement) {
+            Some(tag) => written(tag, modify(txn, reg, stmt, params, &[])?),
+            None => Output::Command(format!(
+                "COPY {}",
+                crate::beside_write::copy(txn, reg, database, statement, sink)?
+            )),
+        },
         Statement::Copy {
             table,
             columns,

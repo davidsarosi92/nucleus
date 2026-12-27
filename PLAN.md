@@ -23550,6 +23550,10 @@ has the feature), DOCS, changelog.
     transaction commits in that store alone; having written in one, it is
     refused in another.  A routine or a view still writes in no other
     database;
+    ✅ 2026-12-27 (`crates/sql/src/beside_write.rs`): what the statement
+    reads is read here first and handed over as rows, so that no name of
+    this database is looked up in the other.  A block's audited read is
+    recorded apart, else it would count as a write here;
   - *several, whole or not at all:* two-phase commit between the stores of
     one server (Gray, 1978; Mohan, Lindsay and Obermarck, 1986, on presumed
     abort): each store's log keeps what it has prepared, one of them the
@@ -23562,7 +23566,8 @@ has the feature), DOCS, changelog.
     anything else is built on it;
   - *the setting:* how far a transaction may write: nowhere else, in one
     other database, in several; the server's, and narrower for a database.
-    Its name and default to be shown to the owner;
+    `write_databases` = `none`, `one`, `several`; default `one` (the owner,
+    2026-12-27);
   - no `CREATE`, `ALTER` or `DROP` there.  Tables of a foreign server stay
     as they are (§M24.5 Y4: committed just before the local transaction).
 - **A15 — other systems' tables** (the owner, 2026-12-27: the known ones).

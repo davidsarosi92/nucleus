@@ -726,6 +726,11 @@ pub(crate) fn end_beside() -> Vec<Beside> {
     BESIDE.with(|b| b.take())
 }
 
+/// Whether the running statement reached another database.
+pub(crate) fn was_beside() -> bool {
+    BESIDE.with(|b| !b.borrow().is_empty())
+}
+
 /// Starts noting what the next statement reads, for a read record.
 pub(crate) fn begin_read() {
     READ.with(|r| *r.borrow_mut() = Some((BTreeSet::new(), None)));
