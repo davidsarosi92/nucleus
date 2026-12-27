@@ -256,6 +256,7 @@ impl nucleus_client::Tls for TestClientTls {
         Ok(nucleus_client::Secured {
             stream: Box::new(s),
             channel_binding: None,
+            exporter: None,
         })
     }
 }

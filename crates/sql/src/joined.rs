@@ -76,9 +76,13 @@ impl Sides {
             .cols
             .iter()
             // (One of the same name in another schema stands beside it.)
-            .any(|c| {
-                c.table.as_deref() == Some(name)
-                    && (alias.is_some() || c.origin.as_ref().is_none_or(|(o, _)| *o == t.name))
+            .filter_map(|c| c.table.as_deref())
+            .any(|item| {
+                use crate::schemas::{SEPARATOR, plain, split};
+                plain(item) == name
+                    && (alias.is_some()
+                        || !item.contains(SEPARATOR)
+                        || split(item) == split(&t.name))
             })
         {
             return Err(Error::duplicate_alias(format!(

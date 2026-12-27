@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `ServerTls::accepting_peers`: other servers known by a certificate of an
+  authority of their own (§M30 A13), told apart from clients' certificates.
+- What a TLS 1.3 session exports for a login bound to it (RFC 9266).
+
 ## 0.1.6 — 2026-12-24 (preview)
 
 - A test that a statement stops when its client is gone, over TLS

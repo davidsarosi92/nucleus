@@ -1105,7 +1105,7 @@ fn connector(pg: &Pg) {
         [3; 32],
     ))));
     let mut r = Registry::builtin();
-    r.add_connector(Arc::new(nucleus_pg_fdw::Postgres::new(None)))
+    r.add_connector(Arc::new(nucleus_pg_fdw::Postgres::new(None, None)))
         .unwrap();
     let db: Arc<dyn nucleus_kv::Kv> = Arc::new(
         nucleus_kv::Database::open_on(

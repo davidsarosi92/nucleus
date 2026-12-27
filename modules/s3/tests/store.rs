@@ -261,13 +261,16 @@ fn backups_kept_in_the_store_restore() {
     )
     .unwrap();
     let first = rows(&mut s, "BACKUP TO 's3://bkt/db'");
-    assert!(first[0].ends_with("full 000001-full 0"), "{first:?}");
+    assert!(
+        first[0].ends_with("full 000001-full 0 nucleus"),
+        "{first:?}"
+    );
     let want_first = rows(&mut s, "SELECT count(*), sum(id) FROM t");
     s.execute("DELETE FROM t WHERE id > 4000; UPDATE t SET v = 'x' WHERE id < 10")
         .unwrap();
     let second = rows(&mut s, "BACKUP TO 's3://bkt/db'");
     assert!(
-        second[0].ends_with("incremental 000002-incr 0"),
+        second[0].ends_with("incremental 000002-incr 0 nucleus"),
         "{second:?}"
     );
     let want = rows(

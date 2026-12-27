@@ -7225,7 +7225,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it), `predicate` (a partial index's `WHERE`, or NULL) |
 | `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
 | `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
-| `nc_catalog.foreign_servers` | `name`, `wrapper`, `owner`, `options` (`key=value` texts) |
+| `nc_catalog.foreign_servers` | `name`, `wrapper`, `owner`, `options` (`key=value` texts), `secured` (how the link to it is: §8.36, "Another nucleus") |
 | `nc_catalog.user_mappings` | `server`, `role`, `options` — the current role's own and `PUBLIC`'s; an administrator's: all |
 | `nc_catalog.foreign_tables` | `name`, `server`, `wrapper`, `owner`, `columns`, `options` |
 | `nc_catalog.foreign_columns` | `table_name`, `name`, `type`, `nullable`, `position` |
@@ -12748,8 +12748,8 @@ SELECT number, title FROM issues WHERE owner = 'rust-lang' AND repo = 'rust' LIM
   not there).
 
 **PostgreSQL** (`modules/pg-fdw`, `Postgres`).  postgres_fdw's options:
-`host`, `port`, `dbname`, `sslmode` (`verify-full` checks the
-certificate, `require` and `prefer` encrypt), `connect_timeout`,
+`host`, `port`, `dbname`, `sslmode` (below), `tls_ca`, `tls_pin`,
+`connect_timeout`,
 `fetch_size` (10000); `user` and `secret`; `schema_name` and
 `table_name` (or `table 'schema.name'`).  `IMPORT FOREIGN SCHEMA` reads
 the remote catalog (tables, views, materialized views, foreign and
@@ -12860,9 +12860,21 @@ or never-counted one is read whole.
 pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
 
+*How it is secured.*  `sslmode` is `verify-full` unless the server is on
+this machine (`localhost`, a loopback address, a Unix socket: `prefer`):
+encrypted, the certificate checked, name and issuer.  For one no public
+authority issued, `tls_ca` is its authority's certificate (PEM) and
+`tls_pin` the certificate's own SHA-256.  Less — `require` encrypts for
+whoever answers, `prefer` lets whoever stands between turn encryption off,
+`disable` does not ask for it — is an administrator's to write
+(`42501`).
+
+> **Changed in 0.5.0.** `sslmode` was `prefer` unless given: a server on
+> another machine whose certificate cannot be checked now fails until its
+> `sslmode`, `tls_ca` or `tls_pin` is set.
+
 **Another nucleus** (`modules/ncp-fdw`, `Nucleus`).  Options: `host`,
-`port` (20035), `dbname` (`nucleus`), `tls` (`off`; `on` checks the
-certificate, `no-verify` encrypts only — the drivers' words),
+`port` (20035), `dbname` (`nucleus`), `tls`, `tls_ca`, `tls_pin` (below),
 `connect_timeout`, `fetch_size` (10000); `user` and `secret`;
 `schema_name` and `table_name` (or `table 'name'`); any other is refused
 (`22023`).  `IMPORT FOREIGN SCHEMA s` (`public`, or, from a
@@ -12881,6 +12893,58 @@ a `record`'s comparisons, `IN` lists over 10000 values.  Values cross as
 themselves, registered types by their canonical bytes (checked as a
 parameter's); the remote SQLSTATE is kept.  The address is
 `nucleus://host:port/dbname` to `external_urls`.
+
+*How it is secured* (§M30 A13).  What goes between two nucleus servers is
+encrypted, or not sent:
+
+- **TLS 1.3 alone.**  The two agree on keys afresh for each connection and
+  forget them after: who records the traffic and gets a key later reads
+  nothing of it.
+- **The certificate is checked**, its issuer, dates and name: against the
+  public authorities, against `tls_ca` (your authority's certificate,
+  PEM), or it must be the one whose SHA-256 is `tls_pin`, for one the
+  server signed itself:
+
+  ```sh
+  openssl x509 -in server.crt -noout -fingerprint -sha256
+  ```
+  ```sql
+  CREATE SERVER hq FOREIGN DATA WRAPPER nucleus
+      OPTIONS (host 'hq.internal', tls_pin 'A1:B2:…');
+  ```
+
+- **The login is bound to that very connection** (SCRAM with
+  `tls-exporter`, RFC 9266): passed on to another server it is worth
+  nothing, even to someone who holds the server's stolen key.  The
+  password itself is never sent, whatever the other side asks for; so a
+  role whose password a directory checks (LDAP) cannot be the login.
+- **`tls 'off'`** is for this machine's loopback alone, refused where it is
+  written and again where it connects (`22023`, `08001`).
+- **`nc_catalog.foreign_servers.secured`** shows how each server is:
+  `verified`, `pinned`, `local`; PostgreSQL's also `unverified`, `if
+  offered`, `none`; `refused` for one an earlier release defined and this
+  one does not take, which the server's log names as it starts.
+
+> **Changed in 0.5.0.** `tls` was `off` unless given; it is `on`, and `off`
+> only to loopback.  Give the other server a certificate (`--tls-cert`,
+> `--tls-key`), and `tls_ca` or `tls_pin` here if no public authority
+> issued it.
+
+> **Removed in 0.5.0.** `tls 'no-verify'`: `tls_pin` in its place.
+
+> **New in 0.5.0.** `tls_ca`, `tls_pin`; `nc_catalog.foreign_servers.secured`.
+
+**A login goes where its server says.**  Where a server is and how the
+connection is secured (`host`, `port`, `tls`, `sslmode`, `tls_ca`,
+`tls_pin`) is `CREATE SERVER`'s alone to say: not a mapping's, a foreign
+table's or an attachment's, whose maker may be another role than the one
+whose login they are read with (`42501`).  An HTTP server's secret goes to
+the origin its `base_url` names; a table that has it sent elsewhere is an
+administrator's to make.  Checked at every read.
+
+> **Changed in 0.5.0.** A role with `USAGE` on a server could make a table
+> of it with a `host` of its own, and whoever then read the table sent
+> their login there.
 
 **What may be read.**  `external_roots` (directories) and
 `external_urls` (URL prefixes) are database settings
@@ -14963,14 +15027,35 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   let go; the replica reconnects and resumes. A cluster member's request
   to another waits a lease at most, so one that falls silent holds up
   no later request (`nucleus_client::Config::read_timeout`).
-- **Members over TLS** (§M17.5 R6c). `--peer-tls-ca <file>`: a replica
-  reaches its primary, and a member the others, over TLS, checking their
-  certificates against that CA (each server's own `--tls-cert`, which
-  must name the host the others reach it by); a server with `--tls-cert`
-  and `--tls-key` shows its certificate as the client's, so servers
-  started with `--tls-client-ca` log their members in by certificate —
-  a certificate whose common name is the replica's user needs no
-  password.
+- **Between servers nothing goes in the clear** (§M17.5 R6c, §M30 A13).
+  Members of a cluster, its nodes, a primary and its replicas speak TLS
+  1.3 with keys of each connection's own, both ends showing a certificate:
+
+  ```sh
+  nucleus server data --tls-cert node.crt --tls-key node.key --peer-tls-ca ca.crt …
+  ```
+
+  `ca.crt` is the authority of the servers' certificates, best one used for
+  nothing else; each certificate names the host the others reach the server
+  by, and is good for a server and a client (extended key usage, if any:
+  both `serverAuth` and `clientAuth`).  A server started so takes votes,
+  leases, log frames, key-value calls and replicas only from who shows a
+  certificate of that authority *and* logs in with `REPLICATION`: a stolen
+  password does not make a member, nor does a client's certificate
+  (`--tls-client-ca`), and a server's certificate logs nobody in.  The
+  login is bound to the connection.  Beyond this machine's loopback a
+  server without these does not start; with `--insecure` it does, says so
+  in its log, and `nucleus_replication_unencrypted` is 1 while it runs
+  (the alert `NucleusReplicationUnencrypted`).
+
+  > **Changed in 0.5.0.** A cluster, or a primary and its replicas, on
+  > several machines without `--peer-tls-ca` ran in the clear without a
+  > word; it does not start.  To go over to TLS, stop the servers and start
+  > them all with certificates: one that has them does not speak to one
+  > that has none.  With `--peer-tls-ca` each server also needs
+  > `--tls-cert` and `--tls-key`, and a certificate made for servers alone
+  > (`serverAuth`) must be made again for both uses before the first server
+  > is upgraded.
 - **Applying.** Each commit is applied at the primary's timestamp and
   time (§5.4), with the replica's position in the primary's log in the
   same commit (`00 25 00`: the restart LSN, the commit, the slot). A
@@ -15545,7 +15630,7 @@ header bytes not included; at most 1 GiB), then the body.
 | Kind | Direction | Body |
 |------|-----------|------|
 | `H` Hello | client → server, first | `u16` version (18; 1–17 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
-| `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`), then SCRAM's server-first and server-final messages |
+| `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`; over TLS 1.3 `SCRAM-SHA-256-EXPORTER` too), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
 | `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness); from version 17 the session's secret, 16 bytes, for a cancellation |
 | `Q` Query | client → server | string SQL, `u8` result format (0 typed, 1 text, 2 columnar — version 7), version 6: `u32` fetch size (rows per batch; 0: the whole result at once), `u16` parameter count, the parameters as values |
@@ -15587,6 +15672,12 @@ Otherwise the client `a` client-first
 the middle, who has a session of its own with each side, cannot relay
 it), `y,,` says the client could bind but was not offered it (refused by
 a server that can — the offer was stripped on the way), `n,,` no binding;
+over TLS 1.3 the server offers `SCRAM-SHA-256-EXPORTER` too, taken by
+`p=tls-exporter,,` (RFC 9266), whose binding data is what the session
+exports (`EXPORTER-Channel-Binding`, no context, 32 bytes) and so holds
+for that session alone, whatever the certificate; a client that knows it
+and is not offered it begins its nonce with `tls-exporter.`, and a server
+that did offer it refuses the login (as TLS 1.3's downgrade mark does);
 the server `A` server-first (`r=<nonce>,s=<salt>,i=<iterations>`); the
 client `a` client-final (`c=<base64 of the GS2 header, and the binding
 data after it when bound>,r=<nonce>,p=<proof>`); the server `A` server-final

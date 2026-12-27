@@ -106,6 +106,17 @@ groups:
             it, without a time limit: fewer replicas are following than
             the commits need.
 
+      - alert: NucleusReplicationUnencrypted
+        expr: nucleus_replication_unencrypted == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} and the servers it speaks to do so in the clear"
+          description: >-
+            Started with --insecure and without --peer-tls-ca: whoever is
+            on the network between them reads every row, and may change
+            them.
+
       - alert: NucleusClusterMemberSilent
         expr: nucleus_cluster_member_answered_seconds > 30
         labels:

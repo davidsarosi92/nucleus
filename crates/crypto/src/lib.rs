@@ -564,6 +564,23 @@ fn padded(data: &[u8], big_endian: bool) -> Vec<u8> {
 
 // ------------------------------------------------------- SCRAM exchange
 
+/// The mechanism a server names when a login can be bound to the TLS 1.3
+/// session itself (`tls-exporter`, RFC 9266), not only to the server's
+/// certificate as SCRAM-SHA-256-PLUS's is here.
+pub const EXPORTER: &str = "SCRAM-SHA-256-EXPORTER";
+
+/// What a TLS session exports for it: RFC 9266's label (with an empty
+/// context, 32 bytes).
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
+
+const EXPORTER_GS2: &str = "p=tls-exporter,,";
+
+/// What the nonce of a client begins with that could bind by
+/// `tls-exporter` and was not offered it: a server that did offer knows by
+/// it that somebody between them took the offer out (the nonce is under
+/// both ends' proofs, as TLS 1.3 marks a downgrade in its random).
+const COULD_EXPORT: &str = "tls-exporter.";
+
 /// A SCRAM-SHA-256 exchange, the server's side (RFC 5802): it never sees
 /// the password, only the client's proof that it knows it.
 #[derive(Debug)]
@@ -576,7 +593,10 @@ pub struct ScramServer {
     /// The `tls-server-end-point` channel binding the server offers
     /// (SCRAM-SHA-256-PLUS, RFC 5929), if any.
     binding: Option<Vec<u8>>,
-    /// The client's GS2 header (`n,,`, `y,,`, `p=tls-server-end-point,,`).
+    /// The `tls-exporter` one (RFC 9266), if any.
+    exporter: Option<Vec<u8>>,
+    /// The client's GS2 header (`n,,`, `y,,`, `p=tls-server-end-point,,`,
+    /// `p=tls-exporter,,`).
     gs2: String,
     client_first_bare: String,
     server_first: String,
@@ -613,6 +633,7 @@ impl ScramServer {
             fake,
             server_nonce: server_nonce.to_string(),
             binding: None,
+            exporter: None,
             gs2: String::new(),
             client_first_bare: String::new(),
             server_first: String::new(),
@@ -627,6 +648,15 @@ impl ScramServer {
     /// man in the middle's would be, then fails.
     pub fn with_channel_binding(mut self, data: Vec<u8>) -> Self {
         self.binding = Some(data);
+        self
+    }
+
+    /// The same exchange, offering [`EXPORTER`] too: `data` is what the TLS
+    /// 1.3 session exports for it (RFC 9266), known to its two ends alone —
+    /// so a proof bound to it is worth nothing on another connection, even
+    /// to one who has the server's private key.
+    pub fn with_exporter(mut self, data: Vec<u8>) -> Self {
+        self.exporter = Some(data);
         self
     }
 
@@ -654,6 +684,11 @@ impl ScramServer {
                 return Err(ScramError::Malformed);
             }
             ("p=tls-server-end-point,,", b)
+        } else if let Some(b) = client_first.strip_prefix(EXPORTER_GS2) {
+            if self.exporter.is_none() {
+                return Err(ScramError::Malformed);
+            }
+            (EXPORTER_GS2, b)
         } else {
             return Err(ScramError::Malformed);
         };
@@ -661,6 +696,12 @@ impl ScramServer {
         let client_nonce = attr(bare, 'r').ok_or(ScramError::Malformed)?;
         if client_nonce.is_empty() {
             return Err(ScramError::Malformed);
+        }
+        if self.exporter.is_some()
+            && self.gs2 != EXPORTER_GS2
+            && client_nonce.starts_with(COULD_EXPORT)
+        {
+            return Err(ScramError::Rejected);
         }
         self.nonce = format!("{client_nonce}{}", self.server_nonce);
         self.client_first_bare = bare.to_string();
@@ -683,7 +724,12 @@ impl ScramServer {
         // when bound, the channel's data after it.
         let mut c = self.gs2.as_bytes().to_vec();
         if self.channel_bound() {
-            c.extend_from_slice(self.binding.as_deref().unwrap_or_default());
+            let data = match self.gs2 == EXPORTER_GS2 {
+                true => &self.exporter,
+                false => &self.binding,
+            };
+            // (Offered, or `first` had refused it.)
+            c.extend_from_slice(data.as_deref().ok_or(ScramError::Malformed)?);
         }
         let binding = base64_encode(&c);
         if attr(without_proof, 'c') != Some(binding.as_str())
@@ -758,6 +804,24 @@ impl ScramClient {
         } else {
             self.gs2 = "y,,";
         }
+        self
+    }
+
+    /// The same exchange bound to the TLS 1.3 session itself, whose
+    /// `tls-exporter` value is `data`: for a server that offers
+    /// [`EXPORTER`].
+    pub fn with_exporter(mut self, data: Vec<u8>) -> Self {
+        self.gs2 = EXPORTER_GS2;
+        self.binding = data;
+        self
+    }
+
+    /// The same exchange with a server that did not offer [`EXPORTER`],
+    /// saying that it would have been taken: one that did offer it refuses.
+    pub fn without_exporter(mut self) -> Self {
+        self.client_first_bare =
+            self.client_first_bare
+                .replacen(",r=", &format!(",r={COULD_EXPORT}"), 1);
         self
     }
 
@@ -1106,5 +1170,44 @@ mod tests {
         let len = MATCHED.lock().unwrap().len();
         assert!(len <= MATCHED_MAX, "{len}");
         assert!(v.matches("known"));
+    }
+
+    /// A login bound by `tls-exporter` holds on its own session alone, and
+    /// only where it was offered.
+    #[test]
+    fn a_proof_is_worth_one_session() {
+        let v = ScramVerifier::new("pw", &[7; 16], 4096);
+        let run = |offered: Option<u8>, client: u8| {
+            let mut server = ScramServer::new(Some(v.clone()), &[0; 16], "srv")
+                .with_channel_binding(vec![9; 32]);
+            if let Some(d) = offered {
+                server = server.with_exporter(vec![d; 32]);
+            }
+            let mut client = ScramClient::new("pw", "cli").with_exporter(vec![client; 32]);
+            let first = server.first(&client.first())?;
+            let done = server.finish(&client.respond(&first)?)?;
+            assert!(server.channel_bound());
+            client.verify(&done)
+        };
+        assert_eq!(run(Some(1), 1), Ok(()));
+        // Another session's, and one never offered.
+        assert_eq!(run(Some(1), 2), Err(ScramError::Malformed));
+        assert_eq!(run(None, 1), Err(ScramError::Malformed));
+        // The offer taken out between them: the server sees it was.
+        let mut server = ScramServer::new(Some(v.clone()), &[0; 16], "srv")
+            .with_channel_binding(vec![9; 32])
+            .with_exporter(vec![1; 32]);
+        let mut client = ScramClient::new("pw", "cli")
+            .with_channel_binding(vec![9; 32], true)
+            .without_exporter();
+        assert_eq!(server.first(&client.first()), Err(ScramError::Rejected));
+        // (One that never offered goes on.)
+        let mut server =
+            ScramServer::new(Some(v.clone()), &[0; 16], "srv").with_channel_binding(vec![9; 32]);
+        let first = server.first(&client.first()).unwrap();
+        let done = server.finish(&client.respond(&first).unwrap()).unwrap();
+        assert_eq!(client.verify(&done), Ok(()));
+        // The certificate's value does not pass for the session's.
+        assert_eq!(run(Some(1), 9), Err(ScramError::Malformed));
     }
 }

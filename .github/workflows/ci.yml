@@ -84,8 +84,12 @@ jobs:
           for f in $c/examples/*.yaml; do helm template n $c -f "$f" >/dev/null; done
           helm template n $c -f $c/examples/cluster.yaml --set cluster.initialize=true >/dev/null
           helm template n $c --set serviceMonitor.enabled=true --set prometheusRule.enabled=true >/dev/null
-          if helm template n $c --set mode=cluster --set cluster.replicas=2 >/dev/null 2>&1; then
+          helm template n $c --set mode=cluster --set cluster.unencrypted=true >/dev/null
+          if helm template n $c --set mode=cluster --set cluster.unencrypted=true --set cluster.replicas=2 >/dev/null 2>&1; then
             echo "a cluster of two nodes was accepted"; exit 1
+          fi
+          if helm template n $c --set mode=cluster >/dev/null 2>&1; then
+            echo "a cluster whose nodes speak in the clear was accepted"; exit 1
           fi
 
   modules:

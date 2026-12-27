@@ -23,7 +23,7 @@ use std::sync::Arc;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-use support::{certificates, handshake, invalid, private_key, provider, read, roots};
+use support::{certificates, exporter, handshake, invalid, private_key, provider, read, roots};
 
 /// What the server's side (`nucleus-tls`) shares with the client's: PEM
 /// reading and the handshake.  Not an API of its own.
@@ -47,8 +47,27 @@ pub mod support {
     /// assembly) until post-quantum key exchange is decided (PLAN.md
     /// §M14.25).
     #[allow(deprecated)]
+    ///
+    /// Its groups are X25519 and P-256: from 0.23.47 on a rustls server that
+    /// has P-384 asks for it whatever its order says, which costs every
+    /// client that began with X25519 — all of them — another round trip, and
+    /// both ends six times the work (215 → 1230 µs a handshake), for no
+    /// strength X25519 lacks here.
     pub fn provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        use rustls::crypto::ring::{default_provider, kx_group};
+        Arc::new(CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+            ..default_provider()
+        })
+    }
+
+    /// A TLS 1.3 session's `tls-exporter` value (RFC 9266), else `None`.
+    pub fn exporter<S>(conn: &rustls::ConnectionCommon<S>) -> Option<Vec<u8>> {
+        if conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+            return None;
+        }
+        conn.export_keying_material(vec![0; 32], nucleus_client::EXPORTER_LABEL, Some(b""))
+            .ok()
     }
 
     pub fn invalid(what: impl std::fmt::Display) -> io::Error {
@@ -102,16 +121,41 @@ pub mod support {
 /// certificate it shows.
 #[derive(Clone)]
 pub struct ClientTls {
-    /// `None`: no check.
-    roots: Option<Arc<rustls::RootCertStore>>,
+    check: Check,
+    /// TLS 1.3 alone.
+    latest: bool,
     identity: Option<(Vec<CertificateDer<'static>>, Arc<PrivateKeyDer<'static>>)>,
     config: Arc<rustls::ClientConfig>,
+}
+
+static LATEST: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// How the server's certificate is checked.
+#[derive(Clone)]
+enum Check {
+    /// Issued under one of these, for the host connected to, in its time.
+    Roots(Arc<rustls::RootCertStore>),
+    /// The one certificate whose SHA-256 this is, whatever it says.
+    Pinned([u8; 32]),
+    /// Not at all.
+    None,
+}
+
+impl std::fmt::Debug for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Check::Roots(_) => "issuer and name",
+            Check::Pinned(_) => "pinned",
+            Check::None => "none",
+        })
+    }
 }
 
 impl std::fmt::Debug for ClientTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientTls")
-            .field("verifies", &self.roots.is_some())
+            .field("check", &self.check)
+            .field("latest", &self.latest)
             .field("certificate", &self.identity.is_some())
             .finish_non_exhaustive()
     }
@@ -124,13 +168,13 @@ impl ClientTls {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        Self::build(Some(Arc::new(roots)), None).expect("the safe defaults")
+        Self::build(Check::Roots(Arc::new(roots)), None, false).expect("the safe defaults")
     }
 
     /// Checks the server's certificate against the CA certificates in
     /// `pem` (and the host name).
     pub fn with_ca_pem(pem: &[u8]) -> io::Result<Self> {
-        Self::build(Some(Arc::new(roots(pem)?)), None)
+        Self::build(Check::Roots(Arc::new(roots(pem)?)), None, false)
     }
 
     /// The same, from a file.
@@ -141,7 +185,20 @@ impl ClientTls {
     /// Encrypts without checking who the server is: anyone in the middle
     /// can pose as it.  For tests and networks one trusts anyway.
     pub fn without_verification() -> Self {
-        Self::build(None, None).expect("the safe defaults")
+        Self::build(Check::None, None, false).expect("the safe defaults")
+    }
+
+    /// Takes the server whose certificate's SHA-256 is `sha256` (`openssl
+    /// x509 -noout -fingerprint -sha256`) and no other: for one that
+    /// signed its certificate itself.  Its name and time are not looked at.
+    pub fn pinned(sha256: [u8; 32]) -> Self {
+        Self::build(Check::Pinned(sha256), None, false).expect("the safe defaults")
+    }
+
+    /// The same over TLS 1.3 alone: keys agreed on for this connection and
+    /// gone after it, and nothing older to be talked down to.
+    pub fn latest_only(self) -> io::Result<Self> {
+        Self::build(self.check, self.identity, true)
     }
 
     /// The same, showing the server a certificate (PEM: the chain, the
@@ -149,8 +206,9 @@ impl ClientTls {
     /// that accepts it logs its common name in without a password.
     pub fn with_client_certificate(self, chain: &[u8], key: &[u8]) -> io::Result<Self> {
         Self::build(
-            self.roots,
+            self.check,
             Some((certificates(chain)?, Arc::new(private_key(key)?))),
+            self.latest,
         )
     }
 
@@ -160,18 +218,28 @@ impl ClientTls {
     }
 
     fn build(
-        roots: Option<Arc<rustls::RootCertStore>>,
+        check: Check,
         identity: Option<(Vec<CertificateDer<'static>>, Arc<PrivateKeyDer<'static>>)>,
+        latest: bool,
     ) -> io::Result<Self> {
         let p = provider();
         let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&p))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(match latest {
+                true => LATEST,
+                false => rustls::DEFAULT_VERSIONS,
+            })
             .map_err(invalid)?;
-        let builder = match &roots {
-            Some(r) => builder.with_root_certificates(Arc::clone(r)),
-            None => builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerification(p))),
+        let builder = match &check {
+            Check::Roots(r) => builder.with_root_certificates(Arc::clone(r)),
+            Check::Pinned(_) | Check::None => {
+                let pin = match check {
+                    Check::Pinned(h) => Some(h),
+                    _ => None,
+                };
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(ByHash { pin, provider: p }))
+            }
         };
         let config = match &identity {
             Some((chain, key)) => builder
@@ -180,7 +248,8 @@ impl ClientTls {
             None => builder.with_no_client_auth(),
         };
         Ok(ClientTls {
-            roots,
+            check,
+            latest,
             identity,
             config: Arc::new(config),
         })
@@ -206,27 +275,42 @@ impl nucleus_client::Tls for ClientTls {
             .peer_certificates()
             .and_then(|c| c.first())
             .and_then(|c| der::server_end_point(c));
+        let exporter = exporter(&s.conn);
         Ok(nucleus_client::Secured {
             stream: Box::new(s),
             channel_binding,
+            exporter,
         })
+    }
+
+    fn checks_server(&self) -> bool {
+        !matches!(self.check, Check::None)
     }
 }
 
-/// Accepts any certificate, but still checks the handshake's signatures
-/// (so the session key is the certificate holder's, whoever that is).
+/// Accepts the one certificate with this SHA-256, or any (`None`); either
+/// way the handshake's signatures are checked (so the session key is the
+/// certificate holder's, whoever that is).
 #[derive(Debug)]
-struct NoVerification(Arc<CryptoProvider>);
+struct ByHash {
+    pin: Option<[u8; 32]>,
+    provider: Arc<CryptoProvider>,
+}
 
-impl rustls::client::danger::ServerCertVerifier for NoVerification {
+impl rustls::client::danger::ServerCertVerifier for ByHash {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Some(pin) = &self.pin
+            && ring::digest::digest(&ring::digest::SHA256, end_entity).as_ref() != pin
+        {
+            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -240,7 +324,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerification {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -254,12 +338,14 @@ impl rustls::client::danger::ServerCertVerifier for NoVerification {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 

@@ -521,6 +521,7 @@ fn serve(
     requests: Option<&OnceLock<Arc<nucleus_sql::cancel::Requests>>>,
 ) -> io::Result<()> {
     let log = logger(config, id);
+    let shown = tls_info.as_ref().is_some_and(|t| t.peer);
     let (r, w) = crate::transport::split(stream);
     let mut input = BufReader::with_capacity(WIRE_BUFFER, r);
     let mut out = BufWriter::with_capacity(WIRE_BUFFER, w);
@@ -566,17 +567,18 @@ fn serve(
     drop(deadline);
 
     // Whether it speaks for another server, asked at its first such message.
-    let mut a_server = None;
+    let mut a_server = AsServer {
+        known: None,
+        unproven: config.known_peers && !shown,
+    };
     loop {
         let (kind, body) = read_message(&mut input)?;
         if kind == nucleus_wire::kind::VOTE || kind == nucleus_wire::kind::LEASE {
             // Another member of the cluster (PLAN.md §M17.5 R4c).
             let refused = if version < 11 {
                 Some(protocol("a cluster needs protocol version 11"))
-            } else if !speaks_for_a_server(&session, &mut a_server) {
-                Some(nucleus_sql::access::denied(
-                    "a cluster's member needs REPLICATION or a superuser",
-                ))
+            } else if let Some(e) = a_server.refused(&session, "a cluster's member") {
+                Some(e)
             } else if config.cluster.is_none() {
                 Some(Error {
                     code: "55000",
@@ -612,10 +614,8 @@ fn serve(
             // frames taken in, one after another, none answered.
             let refused = if version < 16 {
                 Some(protocol("a cluster's ranges need protocol version 16"))
-            } else if !speaks_for_a_server(&session, &mut a_server) {
-                Some(nucleus_sql::access::denied(
-                    "a cluster's node needs REPLICATION or a superuser",
-                ))
+            } else if let Some(e) = a_server.refused(&session, "a cluster's node") {
+                Some(e)
             } else if config.kvnode.is_none() {
                 Some(no_ranges())
             } else {
@@ -636,17 +636,15 @@ fn serve(
             // A call on the replicated key-value store (PLAN.md §M20).
             let reply = if version < 16 {
                 Err(protocol("the key-value store needs protocol version 16"))
+            } else if let Some(e) = a_server.refused(&session, "the key-value store's client") {
+                // (Grants on it: later.)
+                Err(e)
             } else {
                 match (&config.kvnode, nucleus_wire::kv::decode(&body)) {
                     (None, _) => Err(no_ranges()),
                     (_, Err(_)) => Err(protocol("a malformed key-value call")),
                     (Some(node), Ok((op, hops))) => {
-                        if !speaks_for_a_server(&session, &mut a_server) {
-                            // (Grants on it: later.)
-                            Err(nucleus_sql::access::denied(
-                                "the key-value store needs REPLICATION or a superuser",
-                            ))
-                        } else if !crate::kvnode::client_key(&kv_key(&op)) {
+                        if !crate::kvnode::client_key(&kv_key(&op)) {
                             Err(Error {
                                 code: "22023",
                                 message: "a key-value store's key starts at byte 0x01 \
@@ -675,12 +673,8 @@ fn serve(
             // The connection becomes a replica's stream (PLAN.md §M17.5).
             let refused = if version < 11 {
                 Some(protocol("replication needs protocol version 11"))
-            } else if !speaks_for_a_server(&session, &mut a_server) {
-                Some(nucleus_sql::access::denied(
-                    "replication needs a role with REPLICATION, or a superuser",
-                ))
             } else {
-                None
+                a_server.refused(&session, "a replica")
             };
             match (refused, &config.replication) {
                 (Some(e), _) => out.write_all(&error_msg(&e, version))?,
@@ -1309,9 +1303,39 @@ fn context(
     }
 }
 
-/// [`Session::may_replicate`], kept for the connection.
-fn speaks_for_a_server(session: &Session, known: &mut Option<bool>) -> bool {
-    *known.get_or_insert_with(|| session.may_replicate().unwrap_or(false))
+/// Whether a connection speaks for another server: its role may
+/// ([`Session::may_replicate`]), and where the servers know each other by
+/// certificate it showed one.
+struct AsServer {
+    known: Option<bool>,
+    unproven: bool,
+}
+
+impl AsServer {
+    /// Why it does not; `what` is what it asked to be.
+    fn refused(&mut self, session: &Session, what: &str) -> Option<Error> {
+        if self.unproven {
+            nucleus_platform::log!(
+                "nucleus-server: refused: {what} without a certificate of the servers' authority"
+            );
+            return Some(Error {
+                hint: Some(
+                    "This server has --peer-tls-ca: start the other with it too, and with a \
+                     certificate of that authority (--tls-cert, --tls-key)."
+                        .into(),
+                ),
+                ..nucleus_sql::access::denied(&format!(
+                    "{what} shows a certificate of the servers' authority"
+                ))
+            });
+        }
+        let may = *self
+            .known
+            .get_or_insert_with(|| session.may_replicate().unwrap_or(false));
+        (!may).then(|| {
+            nucleus_sql::access::denied(&format!("{what} needs REPLICATION or a superuser"))
+        })
+    }
 }
 
 /// A login that could not be checked (the catalog could not be read): the
@@ -1607,8 +1631,8 @@ fn bearer_token(message: &str) -> Option<&str> {
 /// The authentication exchange: `A` names the mechanisms, then the
 /// client's `a` takes one.  SCRAM-SHA-256: `a` (client first) / `A`
 /// (server first) / `a` (client final) / `A` (server final); over TLS with a
-/// channel binding SCRAM-SHA-256-PLUS is offered too, and the client's GS2
-/// header says which it takes.  OAUTHBEARER (when the server has a
+/// channel binding SCRAM-SHA-256-PLUS is offered too, over TLS 1.3
+/// [`nucleus_crypto::EXPORTER`], and the client's GS2 header says which it takes.  OAUTHBEARER (when the server has a
 /// [`crate::Bearer`]): one `a` with the token (RFC 7628's initial
 /// response), which names the user — Hello's is not used.  PLAIN (RFC
 /// 4616), instead of SCRAM, for a role whose password a [`crate::Directory`]
@@ -1646,6 +1670,13 @@ fn exchange(
     {
         server = server.with_channel_binding(b.to_vec());
         mechanisms = "SCRAM-SHA-256-PLUS SCRAM-SHA-256".into();
+    }
+    if let Some(e) = tls.and_then(|t| t.exporter.as_deref())
+        && !directory
+    {
+        server = server.with_exporter(e.to_vec());
+        mechanisms.push(' ');
+        mechanisms.push_str(nucleus_crypto::EXPORTER);
     }
     if config.bearer.is_some() {
         mechanisms.push_str(" OAUTHBEARER");

@@ -60,10 +60,16 @@ pub struct TlsInfo {
     pub client_certificates: Vec<Vec<u8>>,
     /// That certificate's subject common name: who the client is.
     pub client_name: Option<String>,
+    /// Whether the certificate is one of the servers' that speak to this
+    /// one ([`crate::Config::known_peers`]).
+    pub peer: bool,
     /// The `tls-server-end-point` channel binding (RFC 5929: the hash of
     /// the server's certificate), for SCRAM-SHA-256-PLUS; `None` when the
     /// certificate's signature algorithm defines none.
     pub channel_binding: Option<Vec<u8>>,
+    /// The `tls-exporter` one (RFC 9266: what the session itself exports
+    /// for it); `None` before TLS 1.3.
+    pub exporter: Option<Vec<u8>>,
 }
 
 /// An encrypted stream, and what its handshake agreed on.

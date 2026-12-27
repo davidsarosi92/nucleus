@@ -481,7 +481,46 @@ pub fn definition(txn: &dyn KvTxn, v: &View) -> Result<String> {
         at = end;
     }
     out.push_str(&v.query[at..]);
-    Ok(out)
+    Ok(short(&out)?.unwrap_or(out))
+}
+
+/// A view's query with its `schema.table.column`s as `table.column`, if it
+/// has any and that says the same: if each such name is one table's
+/// everywhere in the query, no other table's, alias's, `WITH` query's or
+/// column's — an inner `FROM`'s would take it over without a word.
+fn short(text: &str) -> Result<Option<String>> {
+    use crate::lexer::Token;
+    use crate::schemas::plain;
+    let (read, qualified) = crate::parser::relations_read(text)?;
+    if qualified.is_empty() {
+        return Ok(None);
+    }
+    let tokens = crate::lexer::tokenize_spans(text)?;
+    let is = |i: usize, op: &str| matches!(tokens.get(i), Some((Token::Op(o), _)) if *o == op);
+    for (i, (token, at)) in tokens.iter().enumerate() {
+        let (Token::Word(name) | Token::Quoted(name)) = token else {
+            continue;
+        };
+        let Some(of) = qualified.iter().find(|q| plain(&q.name) == name) else {
+            continue;
+        };
+        // A table's own name, or what stands before a column.
+        let known = match read.iter().find(|r| r.end == at.end) {
+            Some(r) => r.name == of.name,
+            None => match qualified.iter().find(|q| q.end == at.end) {
+                Some(q) => q.name == of.name,
+                None => is(i + 1, ".") && !(i > 0 && is(i - 1, ".")),
+            },
+        };
+        if !known {
+            return Ok(None);
+        }
+    }
+    let mut out = text.to_string();
+    for q in qualified.into_iter().rev() {
+        out.replace_range(q.schema, "");
+    }
+    Ok(Some(out))
 }
 
 /// The columns relation `name` has now.
@@ -547,23 +586,17 @@ pub fn create(
     };
     let (mut bound, mut bases) = bind(&*txn, &v.query)?;
     // `schema.table.column` would name the schema of today: `table.column`
-    // says the same by the name `FROM` gives it — unless two of its tables
-    // are called so.
-    let (_, qualified) = crate::parser::relations_read(&v.text)?;
-    let mut text = v.text.clone();
-    if !qualified.is_empty() {
-        for r in qualified.into_iter().rev() {
-            text.replace_range(r.schema, "");
+    // says the same by the name `FROM` gives it, where that is one table's.
+    let text = match short(&v.text)? {
+        None => v.text.clone(),
+        Some(text) => {
+            let crate::ast::Statement::Query(q) = crate::parser::parse_one(&text)? else {
+                return Err(Error::internal("a view's query"));
+            };
+            (bound, bases) = bind(&*txn, &q)?;
+            text
         }
-        let crate::ast::Statement::Query(q) = crate::parser::parse_one(&text)? else {
-            return Err(Error::internal("a view's query"));
-        };
-        match bind(&*txn, &q) {
-            Ok(b) => (bound, bases) = b,
-            Err(e) if matches!(e.code, "42P09" | "42702") => text.clone_from(&v.text),
-            Err(e) => return Err(e),
-        }
-    }
+    };
     let mut columns: Vec<(String, DataType)> = Vec::new();
     for c in bound.scope.cols.into_iter().filter(|c| !c.hidden) {
         let name = v.columns.get(columns.len()).cloned().unwrap_or(c.name);

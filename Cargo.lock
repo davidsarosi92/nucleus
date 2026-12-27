@@ -986,6 +986,7 @@ dependencies = [
  "nucleus-vault-transit",
  "nucleus-web",
  "nucleus-wire",
+ "rcgen",
  "serde_json",
 ]
 
@@ -1438,6 +1439,7 @@ name = "nucleus-tls"
 version = "0.1.6"
 dependencies = [
  "nucleus-client",
+ "nucleus-crypto",
  "nucleus-kv",
  "nucleus-platform",
  "nucleus-server",

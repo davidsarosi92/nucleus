@@ -83,6 +83,9 @@
           "type": "integer",
           "minimum": 0
         },
+        "unencrypted": {
+          "type": "boolean"
+        },
         "clusterDomain": {
           "type": "string",
           "minLength": 1

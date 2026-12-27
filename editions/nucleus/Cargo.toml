@@ -62,6 +62,9 @@ nucleus-aws-kms = { workspace = true, features = ["mock"] }
 # The Jepsen-style test checks its registers with the raft crate's
 # linearizability checker.
 nucleus-raft.workspace = true
+# Certificates for the servers that speak to each other.
+rcgen = "0.13"
+nucleus-crypto.workspace = true
 
 [lints]
 workspace = true

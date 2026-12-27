@@ -44,7 +44,10 @@ while let Some(batch) = rows.next_batch()? {
   `sslmode`: `Disable`, `Prefer` (the default), `Require`, `VerifyFull`;
   what is checked is the `Tls`'s choice (`ClientTls::without_verification`
   for libpq's `require`, `ClientTls::with_ca_pem` / `new` for
-  `verify-full`).
+  `verify-full`).  A foreign server's `sslmode` is `verify-full` unless it
+  is on this machine; less is an administrator's to write; `tls_ca` (PEM)
+  or `tls_pin` (a certificate's SHA-256) for a certificate no public
+  authority issued.
 - **Queries**: `simple_query` (several statements, a result each),
   `query` / `query_typed` (the extended protocol, text parameters),
   `describe` (parameter and result types without running), `query_iter`

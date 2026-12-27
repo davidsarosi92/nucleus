@@ -4,6 +4,11 @@
 
 - `uuid[]`, `json[]` and `jsonb[]` columns come as arrays (they came as
   text): nucleus 0.5.0 has arrays of those types.
+- **Changed:** `sslmode` is `verify-full` unless given, `prefer` on this
+  machine alone (§M30 A13); less to another machine is an administrator's
+  to write.  New options `tls_ca` and `tls_pin`.  `Postgres::new` takes what
+  makes a checked TLS and an unchecked one; `with_modes` is gone.
+- **Changed:** `host`, `port` and the TLS options are the server's alone.
 
 ## 0.1.2 — 2026-12-21 (preview)
 

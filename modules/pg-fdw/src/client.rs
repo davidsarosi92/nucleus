@@ -130,6 +130,9 @@ pub struct Config {
     /// More run-time parameters sent at startup, after (and so over)
     /// [`PINNED`] — `statement_timeout`, `work_mem`, …
     pub settings: Vec<(String, String)>,
+    /// The addresses `host` was found to have, to connect to those and no
+    /// others (empty: looked up when connecting).
+    pub addresses: Vec<SocketAddr>,
 }
 
 impl Default for Config {
@@ -147,6 +150,7 @@ impl Default for Config {
             read_timeout: Duration::from_secs(300),
             write_timeout: Duration::from_secs(60),
             settings: Vec::new(),
+            addresses: Vec::new(),
         }
     }
 }
@@ -612,7 +616,10 @@ impl Client {
                 "sslmode require and verify-full need a TLS implementation (Config::tls)".into(),
             ));
         }
-        let addrs = resolve(&config.host, config.port, left()?)?;
+        let addrs = match config.addresses.is_empty() {
+            true => resolve(&config.host, config.port, left()?)?,
+            false => config.addresses.clone(),
+        };
         let mut last = None;
         let mut connected = None;
         for addr in addrs {

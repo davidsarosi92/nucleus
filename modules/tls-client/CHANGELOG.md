@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `ClientTls::pinned`: a server known by its certificate's SHA-256;
+  `latest_only`: TLS 1.3 alone (§M30 A13).
+- What a TLS 1.3 session exports for a login bound to it (RFC 9266).
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - On rustls 0.23.49 (it was 0.23.46; 0.23.47 fixed a TLS 1.3 server's

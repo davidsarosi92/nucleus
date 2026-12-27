@@ -262,6 +262,7 @@ checked against.
 
 - **The Variant format (Spark, Delta, Iceberg, Parquet); MySQL's binary JSON** — node headers and per-container offset widths. §M14.15 J1.
 - **RFC 8785 (JCS) numbers; RFC 8259 / I-JSON** — J1.
+- **RFC 9266 (channel bindings for TLS 1.3, `tls-exporter`); RFC 8446 §4.1.3 (the downgrade mark in the server's random); RFC 7469 and OpenSSH's known hosts (one certificate or key held to by its hash)** — a login worth one TLS session, an offer stripped on the way noticed, `tls_pin`. Written fresh in `nucleus_crypto`, `nucleus_client` and `modules/tls-client`. §M30 A13.
 - **PostgreSQL's `jsonpath` grammar and executor** — SQL/JSON paths. J3a.
 - **PostgreSQL GIN `jsonb_path_ops` and `jsonb_ops`** — the containment index. J4b.
 - **pg_jsonschema's names; the `jsonschema` crate's compiled keywords** — schema checks. J5.

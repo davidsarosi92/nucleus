@@ -440,6 +440,14 @@ the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
 to who needs it, give it `SET search_path = …` and an owner with few rights.
 **WARNING:** a function or procedure cannot write a foreign table (`0A000`).
 `REACH database` on one keeps it from reading other systems too (`2F004`).
+**Another database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
+nucleus | postgres OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
+r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
+FROM SERVER s INTO local`.  The link is encrypted and the certificate
+checked; for one of your own making give `tls_ca '<PEM>'` or `tls_pin
+'<SHA-256>'` — never turn it off (`tls 'off'`, `sslmode 'disable'`) to get
+past an error.  `host`, `port` and the TLS options are the server's alone
+(`42501` on a mapping or a table).
 One that decides, repeats or handles errors is `LANGUAGE plpgsql`:
 
 ```sql

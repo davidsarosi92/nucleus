@@ -45,6 +45,10 @@ nucleus server n2 --listen 10.0.0.2:26100 --locality zone=b \
 nucleus cluster nodes -h 10.0.0.1:26200         # nc_catalog.nodes
 ```
 
+Each server also takes `--tls-cert`, `--tls-key` and `--peer-tls-ca`
+(DOCS.md §9): nodes do not speak in the clear across machines.  For a test
+on a network of its own `--insecure` lets them.
+
 Every node keeps its directory (`<dir>/cluster-node`: the ranges' store
 and their Raft log) and its peers' addresses, so it can be killed and
 started again with the same command.  `--node-dead-after <s>` (300 by

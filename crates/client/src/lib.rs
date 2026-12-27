@@ -45,6 +45,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::time::Duration;
 
 pub use nucleus_wire::Said;
+/// What [`Client::kv`] asks and is answered.
+pub use nucleus_wire::kv;
 use nucleus_wire::{
     Malformed, Reader, WireValue, columnar, frame, put, read_frame, read_value, tag,
 };
@@ -118,6 +120,16 @@ pub struct Config {
     /// cluster's node bounds it so, as a peer that took the connection
     /// but does not run (a process paused) holds the handshake.
     pub hello_timeout: Option<Duration>,
+    /// The addresses `host` was found to have, to connect to those and no
+    /// others: who looked the name up and approved of them is not given
+    /// another by a second look (empty: `host` looked up here).
+    pub addresses: Vec<std::net::SocketAddr>,
+    /// As one server speaks to another (PLAN.md §M30 A13), what goes
+    /// between them being encrypted or not sent.  Beyond this machine's
+    /// loopback only over TLS 1.3, by a [`Tls`] that checks who the server
+    /// is, the login bound to that session; the password itself never
+    /// sent.  What cannot be had so is an error before anything is said.
+    pub strict: bool,
 }
 
 /// Which server a connection settles on (libpq's `target_session_attrs`).
@@ -161,6 +173,67 @@ pub trait Tls: Send + Sync + fmt::Debug {
     /// Runs a handshake on `tcp` as the client, checking the server is
     /// `host` as the implementation requires.
     fn connect(&self, tcp: TcpStream, host: &str) -> io::Result<Secured>;
+
+    /// Whether it checks that the server is the one meant, and refuses any
+    /// other ([`Config::strict`] asks for one that does).
+    fn checks_server(&self) -> bool {
+        false
+    }
+}
+
+/// How another server's certificate is checked where a link to it is
+/// written as options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// Issued by a public authority, for the host named.
+    Public,
+    /// Issued under one of these certificates (PEM), for the host named.
+    Authority(String),
+    /// The certificate with this SHA-256.
+    Pinned([u8; 32]),
+}
+
+/// Makes the [`Tls`] of a [`Check`].
+pub type MakeTls = dyn Fn(&Check) -> io::Result<std::sync::Arc<dyn Tls>> + Send + Sync;
+
+impl Check {
+    /// The check two options say: the authorities' certificates, or one
+    /// certificate's SHA-256 as `openssl x509 -fingerprint -sha256` prints
+    /// it (`AB:CD:…`; the digits alone, or `sha256:` before them, too).
+    pub fn of(ca: Option<&str>, pin: Option<&str>) -> Result<Check, String> {
+        match (ca, pin) {
+            (Some(_), Some(_)) => Err(
+                "tls_ca or tls_pin, not both: those under an authority, or one certificate".into(),
+            ),
+            (Some(pem), None) => Ok(Check::Authority(pem.to_string())),
+            (None, Some(p)) => fingerprint(p).map(Check::Pinned).ok_or_else(|| {
+                "option tls_pin is a certificate's SHA-256: 64 hexadecimal digits, as openssl \
+                 x509 -noout -fingerprint -sha256 prints them"
+                    .into()
+            }),
+            (None, None) => Ok(Check::Public),
+        }
+    }
+}
+
+fn fingerprint(s: &str) -> Option<[u8; 32]> {
+    let t = s.trim();
+    let t = t.strip_prefix("sha256:").unwrap_or(t);
+    let digits: Vec<u8> = (t.chars().filter(|c| *c != ':'))
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()?;
+    let bytes: Vec<u8> = (digits.as_chunks::<2>().0.iter())
+        .map(|p| p[0] << 4 | p[1])
+        .collect();
+    (digits.len() == 64).then(|| bytes.try_into().ok())?
+}
+
+/// Whether `host` as written is this machine's loopback (a name other than
+/// `localhost` is not said to be).
+pub fn is_loopback(host: &str) -> bool {
+    let bare = host.trim_matches(['[', ']']);
+    bare.eq_ignore_ascii_case("localhost")
+        || (bare.parse::<std::net::IpAddr>()).is_ok_and(|a| a.to_canonical().is_loopback())
 }
 
 /// An encrypted stream.
@@ -171,6 +244,16 @@ pub struct Secured {
     /// SCRAM to it (SCRAM-SHA-256-PLUS); `None` if the server's certificate
     /// defines none.
     pub channel_binding: Option<Vec<u8>>,
+    /// The session's `tls-exporter` value (RFC 9266), its two ends' alone;
+    /// `None` before TLS 1.3.
+    pub exporter: Option<Vec<u8>>,
+}
+
+/// What a login can be bound to.
+#[derive(Default)]
+struct Bindings {
+    end_point: Option<Vec<u8>>,
+    exporter: Option<Vec<u8>>,
 }
 
 impl Default for Config {
@@ -192,6 +275,8 @@ impl Default for Config {
             failover_timeout: Duration::from_secs(30),
             read_timeout: None,
             hello_timeout: None,
+            strict: false,
+            addresses: Vec::new(),
         }
     }
 }
@@ -238,7 +323,14 @@ pub enum Error {
     Protocol(String),
     /// A value that cannot be sent as its column's type (`copy_rows`).
     Value(String),
+    /// The connection would not be as [`Config::strict`] asks: nothing was
+    /// said over it.
+    Insecure(String),
 }
+
+/// What a TLS session exports for a login bound to it ([`Secured::exporter`];
+/// an empty context, 32 bytes).
+pub use nucleus_crypto::EXPORTER_LABEL;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -247,6 +339,7 @@ impl fmt::Display for Error {
             Error::Server(e) => write!(f, "{e}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
             Error::Value(m) => write!(f, "{m}"),
+            Error::Insecure(m) => write!(f, "refused: {m}"),
         }
     }
 }
@@ -1304,7 +1397,7 @@ impl Client {
             {
                 let stream = std::os::unix::net::UnixStream::connect(&config.host)?;
                 let at = cancel::At::Unix(config.host.clone());
-                let mut c = Self::hello(Box::new(stream), None, config)?;
+                let mut c = Self::hello(Box::new(stream), Bindings::default(), config)?;
                 c.at = Some(at);
                 return Ok(c);
             }
@@ -1318,7 +1411,26 @@ impl Client {
         // `127.0.0.1`).
         let mut last = None;
         let mut connected = None;
-        for addr in (config.host.as_str(), config.port).to_socket_addrs()? {
+        if config.strict && config.tls.as_ref().is_some_and(|t| !t.checks_server()) {
+            return Err(Error::Insecure(format!(
+                "the certificate of {} would not be checked",
+                config.host
+            )));
+        }
+        let addresses = if config.addresses.is_empty() {
+            (config.host.as_str(), config.port)
+                .to_socket_addrs()?
+                .collect()
+        } else {
+            config.addresses.clone()
+        };
+        for addr in addresses {
+            if config.strict && config.tls.is_none() && !addr.ip().to_canonical().is_loopback() {
+                return Err(Error::Insecure(format!(
+                    "{} is another machine, and the connection would not be encrypted",
+                    config.host
+                )));
+            }
             match TcpStream::connect_timeout(&addr, config.connect_timeout) {
                 Ok(s) => {
                     connected = Some(s);
@@ -1351,7 +1463,11 @@ impl Client {
                 // after its writer's next ones).
                 let shared = std::sync::Arc::new(stream);
                 shared.set_read_timeout(hello.or(long))?;
-                let mut c = Self::hello(Box::new(SharedTcp(shared.clone())), None, config)?;
+                let mut c = Self::hello(
+                    Box::new(SharedTcp(shared.clone())),
+                    Bindings::default(),
+                    config,
+                )?;
                 shared.set_read_timeout(long)?;
                 c.socket = Some(shared);
                 c.at = at;
@@ -1366,7 +1482,17 @@ impl Client {
                 let shared_options = !cfg!(windows) && socket.is_some();
                 stream.set_read_timeout(if shared_options { hello.or(long) } else { long })?;
                 let s = tls.connect(stream, &config.host)?;
-                let mut c = Self::hello(s.stream, s.channel_binding, config)?;
+                if config.strict && s.exporter.is_none() {
+                    return Err(Error::Insecure(format!(
+                        "{} does not speak TLS 1.3",
+                        config.host
+                    )));
+                }
+                let bindings = Bindings {
+                    end_point: s.channel_binding,
+                    exporter: s.exporter,
+                };
+                let mut c = Self::hello(s.stream, bindings, config)?;
                 if shared_options && let Some(socket) = &socket {
                     socket.set_read_timeout(long)?;
                 }
@@ -1381,7 +1507,7 @@ impl Client {
     /// database in this process (`nucleus-embedded`'s, PLAN.md §M14.23),
     /// say; `config`'s address and TLS are not used.
     pub fn over(stream: Box<dyn Stream>, config: Config) -> Result<Self, Error> {
-        Self::hello(stream, None, config)
+        Self::hello(stream, Bindings::default(), config)
     }
 
     /// [`over`](Client::over) a stream `dial` makes, which is asked for
@@ -1393,16 +1519,12 @@ impl Client {
         dial: impl Fn() -> io::Result<Box<dyn Stream>> + Send + Sync + 'static,
         config: Config,
     ) -> Result<Self, Error> {
-        let mut c = Self::hello(dial()?, None, config)?;
+        let mut c = Self::hello(dial()?, Bindings::default(), config)?;
         c.at = Some(cancel::At::Dial(std::sync::Arc::new(dial)));
         Ok(c)
     }
 
-    fn hello(
-        stream: Box<dyn Stream>,
-        binding: Option<Vec<u8>>,
-        config: Config,
-    ) -> Result<Self, Error> {
+    fn hello(stream: Box<dyn Stream>, bindings: Bindings, config: Config) -> Result<Self, Error> {
         let mut c = Client {
             conn: BufReader::with_capacity(64 << 10, stream),
             status: TxnStatus::Idle,
@@ -1463,6 +1585,14 @@ impl Client {
                             if offered.contains(&"PLAIN") && !offered.contains(&"SCRAM-SHA-256") {
                                 // A directory checks this role's password:
                                 // the password itself, never without TLS.
+                                if c.config.strict {
+                                    return Err(Error::Insecure(
+                                        "the server asks for the password itself (a directory \
+                                         checks it): log in as a role whose password the server \
+                                         has"
+                                        .into(),
+                                    ));
+                                }
                                 if c.config.tls.is_none() {
                                     return Err(Error::Protocol(
                                         "the server asks for the password itself, which needs TLS"
@@ -1483,9 +1613,25 @@ impl Client {
                             }
                             let password = c.config.password.clone().unwrap_or_default();
                             let mut client = nucleus_crypto::ScramClient::new(&password, &nonce());
-                            if let Some(data) = binding.clone() {
-                                let plus = offered.contains(&"SCRAM-SHA-256-PLUS");
-                                client = client.with_channel_binding(data, plus);
+                            let plus = offered.contains(&"SCRAM-SHA-256-PLUS");
+                            if let Some(data) = &bindings.exporter
+                                && offered.contains(&nucleus_crypto::EXPORTER)
+                            {
+                                client = client.with_exporter(data.clone());
+                            } else if c.config.strict
+                                && c.config.tls.is_some()
+                                && (!plus || bindings.end_point.is_none())
+                            {
+                                return Err(Error::Insecure(
+                                    "the server does not bind the login to the connection".into(),
+                                ));
+                            } else {
+                                if let Some(data) = &bindings.end_point {
+                                    client = client.with_channel_binding(data.clone(), plus);
+                                }
+                                if bindings.exporter.is_some() {
+                                    client = client.without_exporter();
+                                }
                             }
                             let first = client.first();
                             scram = Some(client);

@@ -402,6 +402,10 @@ pub struct Config {
     /// Its node of the cluster's ranges: Raft's frames taken in, the
     /// replicated key-value store served (PLAN.md §M20).
     pub kvnode: Option<Arc<kvnode::KvNode>>,
+    /// Who speaks as another server — a member, a node, a replica — shows
+    /// one of their certificates ([`TlsInfo::peer`]), beside the login
+    /// (PLAN.md §M30 A13).
+    pub known_peers: bool,
 }
 
 impl Default for Config {
@@ -434,6 +438,7 @@ impl Config {
             cluster: None,
             replica: None,
             kvnode: None,
+            known_peers: false,
         }
     }
 

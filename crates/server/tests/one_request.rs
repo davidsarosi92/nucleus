@@ -34,6 +34,8 @@ fn caller(user: &str, credential: Credential, peer: &str, tls: bool) -> Caller {
             client_certificates: Vec::new(),
             client_name: None,
             channel_binding: None,
+            peer: false,
+            exporter: None,
         }),
         recorded: false,
         front_end: "ncp".into(),

@@ -26,6 +26,7 @@ pub mod connector;
 pub mod convert;
 
 pub use connector::Nucleus;
+pub use nucleus_client::{Check, MakeTls};
 
 use nucleus_sql::ext::Error;
 
@@ -52,6 +53,16 @@ pub fn remote(e: nucleus_client::Error) -> Error {
             code: "08P01",
             message: format!("remote: protocol error: {m}"),
             hint: None,
+            more: None,
+        },
+        E::Insecure(m) => Error {
+            code: "08001",
+            message: format!("not connected: {m}"),
+            hint: Some(
+                "Another nucleus is reached over TLS 1.3, its certificate checked: OPTIONS (tls \
+                 'on'), with tls_ca or tls_pin for a certificate no public authority issued."
+                    .into(),
+            ),
             more: None,
         },
         E::Value(m) => Error {

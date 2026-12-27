@@ -56,7 +56,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - `USAGE` on schema `public` is asked for: `REVOKE USAGE ON SCHEMA public
   FROM PUBLIC` was recorded and had no effect.
 - `schema.table.column` and `schema.table.*` name that schema's table
-  alone (`42P01`); the schema was passed over.  `RETURNING t.*` of a table
+  alone (`42P01`), and no alias, subquery or `WITH` query called as the
+  table is; the schema was passed over.  `RETURNING t.*` of a table
   that is not there is refused.
 - Fixed: `nucleus migrate diff` dropped a `serial` column's sequence a
   second time after its table, so that `down` failed.
@@ -228,6 +229,30 @@ release's notes list what changed in them (`scripts/compat.py release`).
   refused (`42712`), as in PostgreSQL; it was taken, and what a name then
   meant was unclear.  `t.x`, where two schemas' tables called `t` are
   joined, is `42P09` and says how to tell them apart.
+- **Security, changed** (§M30 A13): what goes from one server to another is
+  encrypted, or not sent.  TLS 1.3 alone, its keys agreed on afresh for
+  each connection; the certificate checked or pinned; the login bound to
+  that connection (`tls-exporter`, RFC 9266) and the password never sent.
+  - Foreign servers of another nucleus: `tls` was `off` unless given, now
+    `on`; `off` to loopback alone; `tls_ca`, `tls_pin`; `no-verify` removed.
+    Of PostgreSQL: `sslmode` was `prefer`, now `verify-full`; less is an
+    administrator's to write.  `nc_catalog.foreign_servers.secured` shows
+    each, and the log names at start those that are refused now.
+  - Clusters, and primaries with replicas, across machines need
+    `--peer-tls-ca`, `--tls-cert`, `--tls-key`, or do not start without
+    `--insecure`, which `nucleus_replication_unencrypted` then shows.  Their
+    certificates must be good for a client too.  With `--peer-tls-ca` a
+    login alone no longer makes a member, node or replica: it shows a
+    certificate.  The Helm chart refuses a cluster without TLS
+    (`cluster.unencrypted` allows it).
+- **Security, fixed:** a role with `USAGE` on a foreign server could make a
+  foreign table of it that named another host, and whoever read the table
+  sent their own login there.  Where a server is and how the link to it is
+  secured is now the server's alone to say.
+- Fixed: a TLS connection cost another round trip and 1 ms more of both
+  ends' work since 0.4.7: the TLS library (rustls 0.23.47 on) has a server
+  ask for P-384 whatever the client began with.  X25519, or P-256, is taken
+  as offered; a client with P-384 alone is no longer answered.
 - The page cache takes memory for its bookkeeping as it fills: an empty
   server with `--cache 8GB` used 334 MB, now 31 MB.
 

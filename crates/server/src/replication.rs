@@ -2570,6 +2570,15 @@ pub fn publish(primary: Option<Arc<Primary>>, replica: Option<Arc<Replica>>) {
     }
 }
 
+/// Whether this server and the others speak in the clear beyond this
+/// machine (`--insecure`), as the metrics say while it runs.
+static IN_THE_CLEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says so.
+pub fn in_the_clear() {
+    IN_THE_CLEAR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The replication's metrics collected from now on (once).
 pub(crate) fn collect() {
     let mut c = lock(&COLLECTOR);
@@ -2743,6 +2752,13 @@ pub fn metrics(
     replica: Option<&Arc<Replica>>,
     member: Option<&Arc<crate::cluster::Member>>,
 ) {
+    let clear = IN_THE_CLEAR.load(std::sync::atomic::Ordering::Relaxed);
+    s.gauge(
+        "nucleus_replication_unencrypted",
+        "1 while this server and the others speak in the clear beyond this machine.",
+        &[],
+        if clear { 1.0 } else { 0.0 },
+    );
     let db = primary
         .map(|p| &p.db)
         .or(replica.map(|r| &r.db))

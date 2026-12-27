@@ -38,6 +38,7 @@ does not exist: uninstall, delete their claims, begin with step 1 (README.md).
 {{- end }}
 {{- if not .Values.tls.enabled }}
 
-Without TLS (tls.enabled), statements and rows cross the network in the clear.
+Without TLS (tls.enabled), statements and rows cross the network in the clear{{ if eq .Values.mode "cluster" }},
+between the nodes too: whoever is on it reads and may change them{{ end }}.
 {{- end }}
 {{- end }}

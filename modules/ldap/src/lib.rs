@@ -211,7 +211,15 @@ impl Ldap {
     #[allow(deprecated)]
     fn tls(&self, tcp: TcpStream) -> Result<Box<dyn ReadWrite>, String> {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            // X25519 first: what servers take without asking again.
+            rustls::crypto::CryptoProvider {
+                kx_groups: vec![
+                    rustls::crypto::ring::kx_group::X25519,
+                    rustls::crypto::ring::kx_group::SECP256R1,
+                    rustls::crypto::ring::kx_group::SECP384R1,
+                ],
+                ..rustls::crypto::ring::default_provider()
+            },
         ))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?

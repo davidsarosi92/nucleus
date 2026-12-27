@@ -547,10 +547,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("server: --peer-tls-ca with --tls-cert: {e}"))?,
                 _ => t,
             };
+            let t = t
+                .latest_only()
+                .map_err(|e| format!("server: --peer-tls-ca: {e}"))?;
             Some(Arc::new(t))
         }
     };
+    // Between servers nothing goes in the clear beyond this machine
+    // (§M30 A13), unless the owner says --insecure.
+    let peer_strict = peer_tls.is_some() || !insecure;
+    if peer_tls.is_none() {
+        let members = cluster.iter().flat_map(|l| l.split(','));
+        let far: Vec<&str> = members
+            .map(|m| m.split_once('@').map_or(m, |(_, at)| at))
+            .chain(replica_of.as_deref())
+            .chain(join.iter().flat_map(|l| l.split(',')))
+            .chain(advertise.as_deref())
+            .filter(|at| !at.is_empty() && !on_this_machine(at))
+            .collect();
+        if !far.is_empty() {
+            const OPEN: &str = "what goes between this server and those of its cluster, its \
+                                primary or its replicas is not encrypted";
+            if peer_strict {
+                return Err(format!(
+                    "server: {OPEN} ({}): give each --peer-tls-ca, --tls-cert and --tls-key — or \
+                     say --insecure, where nobody else is on the network",
+                    far.join(", ")
+                ));
+            }
+            nucleus_platform::log!("nucleus: WARNING: {OPEN} (--insecure): {}", far.join(", "));
+            nucleus_server::replication::in_the_clear();
+        }
+    }
     let config = Config {
+        known_peers: peer_tls_ca.is_some() && tls_cert.is_some(),
         auth: match password {
             Some(password) => Arc::new(Password { user, password }),
             None => Arc::new(Trust),
@@ -565,6 +595,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     Some(ca) => tls
                         .accepting_client_certificates_file(ca.as_ref())
                         .map_err(|e| format!("server: --tls-client-ca: {e}"))?,
+                    None => tls,
+                };
+                let tls = match &peer_tls_ca {
+                    Some(ca) => tls
+                        .accepting_peers_file(ca.as_ref())
+                        .map_err(|e| format!("server: --peer-tls-ca: {e}"))?,
                     None => tls,
                 };
                 Some(Arc::new(tls))
@@ -799,6 +835,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 connect_timeout: lease / 2,
                 read_timeout: Some(lease),
                 tls: peer_tls.clone(),
+                strict: peer_strict,
                 ..Default::default()
             },
         ));
@@ -837,6 +874,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     client_name: "nucleus replica".into(),
                     read_timeout: Some(replication_timeout),
                     tls: peer_tls.clone(),
+                    strict: peer_strict,
                     ..Default::default()
                 },
                 slot: replica_slot.clone(),
@@ -943,6 +981,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .clone()
                 .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
             tls: peer_tls.clone(),
+            strict: peer_strict,
             ..Default::default()
         };
         let mut c = nucleus_server::kvnode::KvConfig::new(node_dir, address.clone(), peer);
@@ -1135,6 +1174,36 @@ pub fn run(args: &[String]) -> Result<(), String> {
                  unless they must, ALTER DATABASE nucleus SET superuser_from = 'local'"
             );
         }
+    }
+    // Foreign servers an earlier release defined and this one refuses.
+    let refused = {
+        let txn = kv
+            .begin(nucleus_kv::TxnOptions::read_only())
+            .map_err(|e| e.to_string())?;
+        nucleus_sql::foreign::refused_servers(&*txn).map_err(|e| e.message)?
+    };
+    for (name, e) in refused {
+        nucleus_platform::log!(
+            "nucleus: WARNING: foreign server \"{name}\" is not used until altered (ALTER SERVER): \
+             {}",
+            e.message
+        );
+    }
+    // Replicas and nodes reach this one here.
+    if !exposed.is_empty()
+        && config.tls.is_none()
+        && (config.replication.is_some() || config.cluster.is_some() || config.kvnode.is_some())
+    {
+        const OPEN: &str = "replicas and other servers would be answered unencrypted";
+        if !insecure {
+            return Err(format!(
+                "server: refusing to listen on {}: {OPEN}: give --tls-cert, --tls-key and \
+                 --peer-tls-ca, listen on loopback, or say --insecure",
+                exposed.join(", ")
+            ));
+        }
+        nucleus_platform::log!("nucleus: WARNING: {OPEN} (--insecure)");
+        nucleus_server::replication::in_the_clear();
     }
     if !exposed.is_empty() && !insecure {
         let unclaimed = || -> Result<bool, String> {
@@ -1487,4 +1556,13 @@ fn watch_replaced(
             }
         }
     }
+}
+/// Whether `host[:port]` is this machine's loopback by what is written (a
+/// name is looked up when it is connected to, and checked again).
+fn on_this_machine(at: &str) -> bool {
+    let host = match at.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => at,
+    };
+    nucleus_client::is_loopback(host)
 }

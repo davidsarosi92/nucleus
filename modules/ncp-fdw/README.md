@@ -11,16 +11,22 @@ use std::sync::Arc;
 use nucleus_sql::ext::Registry;
 
 let mut r = Registry::builtin();
-// TLS from the tls module: `on` checks the certificate, `no-verify` does not.
-r.add_connector(Arc::new(nucleus_ncp_fdw::Nucleus::with_modes(
-    Arc::new(nucleus_tls::ClientTls::new()),
-    Arc::new(nucleus_tls::ClientTls::without_verification()),
-)))?;
+// TLS from the tls module, the certificate checked as the options say.
+r.add_connector(Arc::new(nucleus_ncp_fdw::Nucleus::new(Some(Box::new(|check| {
+    use nucleus_ncp_fdw::Check;
+    use nucleus_tls::ClientTls;
+    let tls = match check {
+        Check::Public => ClientTls::new(),
+        Check::Authority(pem) => ClientTls::with_ca_pem(pem.as_bytes())?,
+        Check::Pinned(sha256) => ClientTls::pinned(*sha256),
+    };
+    Ok(Arc::new(tls.latest_only()?)) // TLS 1.3
+})))))?;
 ```
 
 ```sql
 CREATE SERVER hq FOREIGN DATA WRAPPER nucleus
-    OPTIONS (host 'hq.internal', port '20035', dbname 'sales', tls 'on');
+    OPTIONS (host 'hq.internal', port '20035', dbname 'sales');
 CREATE SECRET hq_pw VALUE '…';
 CREATE USER MAPPING FOR reporting SERVER hq OPTIONS (user 'reader', secret 'hq_pw');
 IMPORT FOREIGN SCHEMA public FROM SERVER hq INTO public;
@@ -29,11 +35,17 @@ CREATE FOREIGN TABLE big_orders SERVER hq OPTIONS (table_name 'orders');
 
 - **Options** (a server's, a mapping's and a table's together; any other
   is refused, `22023`): `host`, `port` (20035), `dbname` (`nucleus`),
-  `tls` (`off`, the default; `on`, the certificate checked; `no-verify`,
-  encrypted only — the drivers' `tls` and `--tls-no-verify`),
+  `tls` (`on`; `off` to this machine's loopback alone), `tls_ca` (the
+  certificate's authority, PEM) or `tls_pin` (the certificate's SHA-256),
+  for one no public authority issued,
   `connect_timeout` (seconds, 10), `fetch_size` (rows a batch, 10000);
   `user` (`nucleus`) and `secret` (its password); `schema_name` and
   `table_name`, or `table 'name'`.
+- **Encrypted, or not sent.**  TLS 1.3 alone; the certificate checked; the
+  login bound to the connection (`tls-exporter`, RFC 9266), the password
+  never sent.  A server that does not do so is refused (`08001`).  Where
+  the server is and how it is checked is `CREATE SERVER`'s to say, not a
+  mapping's or a table's (`42501`).
 - **Everything sent.**  The remote engine is nucleus, so it decides every
   condition as this one does: each conjunct (`=`, `<>`, ranges, `IN`,
   `IS [NOT] NULL`, `[I]LIKE`) is bid exact and sent as SQL over the remote

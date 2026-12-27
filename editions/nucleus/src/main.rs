@@ -281,8 +281,10 @@ usage:
                                     stream silent that long is cut, on
                                     either side (default 60);
                                     --peer-tls-ca: members reach each
-                                    other over TLS, checked against it,
-                                    showing --tls-cert as theirs);
+                                    other over TLS 1.3 and show each
+                                    other --tls-cert, checked against
+                                    it; needed beyond loopback, else
+                                    --insecure);
                                     --sync-replicas k: a commit is
                                     visible and answered once k
                                     replicas have it (nc_last_commit()

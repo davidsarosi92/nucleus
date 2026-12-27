@@ -390,7 +390,13 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
     ),
     (
         "foreign_servers",
-        &[("name", T), ("wrapper", T), ("owner", T), ("options", TA)],
+        &[
+            ("name", T),
+            ("wrapper", T),
+            ("owner", T),
+            ("options", TA),
+            ("secured", T),
+        ],
     ),
     (
         "user_mappings",
@@ -1894,11 +1900,13 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         }
         "foreign_servers" => {
             for sv in crate::foreign::servers(txn)? {
+                let secured = crate::foreign::secured(&sv);
                 out.push(vec![
                     text(sv.name),
                     text(sv.wrapper),
                     text(sv.owner),
                     options_array(&sv.options),
+                    secured.map_or(Value::Null, text),
                 ]);
             }
         }

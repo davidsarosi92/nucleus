@@ -1529,15 +1529,27 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
         // Federation's connectors (PLAN.md §M24): files, PostgreSQL,
         // another nucleus.
         nucleus_files::connect::register(&mut r).expect("the files module registers");
-        r.add_connector(std::sync::Arc::new(nucleus_pg_fdw::Postgres::with_modes(
-            std::sync::Arc::new(nucleus_tls::ClientTls::new()),
-            std::sync::Arc::new(nucleus_tls::ClientTls::without_verification()),
+        // (Checked as the options say, §M30 A13; between two nucleus
+        // servers TLS 1.3 alone.)
+        fn checked(c: &nucleus_client::Check) -> std::io::Result<nucleus_tls::ClientTls> {
+            use nucleus_client::Check;
+            use nucleus_tls::ClientTls;
+            Ok(match c {
+                Check::Public => ClientTls::new(),
+                Check::Authority(pem) => ClientTls::with_ca_pem(pem.as_bytes())?,
+                Check::Pinned(sha256) => ClientTls::pinned(*sha256),
+            })
+        }
+        r.add_connector(std::sync::Arc::new(nucleus_pg_fdw::Postgres::new(
+            Some(Box::new(|c| Ok(std::sync::Arc::new(checked(c)?)))),
+            Some(std::sync::Arc::new(
+                nucleus_tls::ClientTls::without_verification(),
+            )),
         )))
         .expect("the pg-fdw module registers");
-        r.add_connector(std::sync::Arc::new(nucleus_ncp_fdw::Nucleus::with_modes(
-            std::sync::Arc::new(nucleus_tls::ClientTls::new()),
-            std::sync::Arc::new(nucleus_tls::ClientTls::without_verification()),
-        )))
+        r.add_connector(std::sync::Arc::new(nucleus_ncp_fdw::Nucleus::new(Some(
+            Box::new(|c| Ok(std::sync::Arc::new(checked(c)?.latest_only()?))),
+        ))))
         .expect("the ncp-fdw module registers");
         r.add_view(std::sync::Arc::new(nucleus_server::replication::View))
             .expect("nc_catalog.replication registers");

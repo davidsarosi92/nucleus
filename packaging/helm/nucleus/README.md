@@ -86,10 +86,16 @@ each other with it, so keep it.
 ## TLS
 
 `tls.existingSecret` names a `kubernetes.io/tls` Secret.  A cluster's also
-needs `ca.crt`: the nodes check each other against it, so the certificate
-must name them: `*.<name>-headless.<namespace>.svc.cluster.local`, beside
-the names clients use.  Clients that do not ask for TLS are still let in
-unencrypted.  Restart the pods after renewing the certificate.
+needs `ca.crt`: the nodes check each other against it, both ways, so the
+certificate must name them (`*.<name>-headless.<namespace>.svc.cluster.local`,
+beside the names clients use) and be good for a server and for a client
+(cert-manager: `usages: [server auth, client auth]`).  Keep that authority
+for the nodes: whoever has a certificate of it and the password is a node.
+Clients that do not ask for TLS are still let in unencrypted.  Restart the
+pods after renewing the certificate.
+
+A cluster without TLS is refused: every row goes between its nodes over the
+network.  `cluster.unencrypted: true` allows it, to try one out.
 
 Without TLS the server is given `--insecure`: the kubelet reads the health
 checks over the network, and nucleus serves them in plain HTTP beyond

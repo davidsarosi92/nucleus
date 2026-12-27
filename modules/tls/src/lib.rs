@@ -19,12 +19,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
 
 pub use nucleus_tls_client::ClientTls;
 use nucleus_tls_client::der;
 use nucleus_tls_client::support::{
-    certificates, handshake, invalid, private_key, provider, read, roots,
+    certificates, exporter, handshake, invalid, private_key, provider, read, roots,
 };
 
 // ----------------------------------------------------------------- server
@@ -36,12 +37,23 @@ pub struct ServerTls {
     chain: Vec<CertificateDer<'static>>,
     key: Arc<PrivateKeyDer<'static>>,
     client_roots: Option<Arc<rustls::RootCertStore>>,
+    /// The CA of the servers that speak to this one.
+    peer_roots: Option<Arc<rustls::RootCertStore>>,
+    /// What tells whose of the two a certificate is, where there are both.
+    tell: Option<Tell>,
     config: Arc<rustls::ServerConfig>,
     /// SCRAM's channel binding for this certificate.
     end_point: Option<Vec<u8>>,
     /// The configurations offering application protocols (ALPN), by the
     /// protocols offered: made at their first use.
     offering: Arc<Mutex<Vec<Offering>>>,
+}
+
+/// The clients' CA (if any) and the peers', each by itself.
+#[derive(Clone)]
+struct Tell {
+    client: Option<Arc<dyn ClientCertVerifier>>,
+    peer: Arc<dyn ClientCertVerifier>,
 }
 
 /// A configuration offering `.0` (ALPN).
@@ -60,7 +72,12 @@ impl ServerTls {
     /// From PEM: the certificate chain (the server's own first) and its
     /// private key (PKCS #8, PKCS #1 or SEC1).
     pub fn from_pem(chain: &[u8], key: &[u8]) -> io::Result<Self> {
-        Self::build(certificates(chain)?, Arc::new(private_key(key)?), None)
+        Self::build(
+            certificates(chain)?,
+            Arc::new(private_key(key)?),
+            None,
+            None,
+        )
     }
 
     /// From PEM files.
@@ -72,7 +89,22 @@ impl ServerTls {
     /// one is not required, but one that is sent must verify, and its
     /// subject's common name is [`nucleus_server::TlsInfo::client_name`].
     pub fn accepting_client_certificates(self, pem: &[u8]) -> io::Result<Self> {
-        Self::build(self.chain, self.key, Some(Arc::new(roots(pem)?)))
+        let roots = Some(Arc::new(roots(pem)?));
+        Self::build(self.chain, self.key, roots, self.peer_roots)
+    }
+
+    /// The same, also knowing the other servers of its cluster, and its
+    /// replicas, by a certificate of the CA in `pem`
+    /// ([`nucleus_server::TlsInfo::peer`]).  That certificate logs nobody
+    /// in.
+    pub fn accepting_peers(self, pem: &[u8]) -> io::Result<Self> {
+        let peers = Some(Arc::new(roots(pem)?));
+        Self::build(self.chain, self.key, self.client_roots, peers)
+    }
+
+    /// The same, the CA from a file.
+    pub fn accepting_peers_file(self, path: &Path) -> io::Result<Self> {
+        self.accepting_peers(&read(path)?)
     }
 
     /// The same, the CA from a file.
@@ -84,21 +116,32 @@ impl ServerTls {
         chain: Vec<CertificateDer<'static>>,
         key: Arc<PrivateKeyDer<'static>>,
         client_roots: Option<Arc<rustls::RootCertStore>>,
+        peer_roots: Option<Arc<rustls::RootCertStore>>,
     ) -> io::Result<Self> {
+        // The certificates of either are taken; whose one is, told after.
+        let mut all = rustls::RootCertStore::empty();
+        for r in [&client_roots, &peer_roots].into_iter().flatten() {
+            all.extend(r.roots.iter().cloned());
+        }
+        let verifier = |r: Arc<rustls::RootCertStore>| {
+            rustls::server::WebPkiClientVerifier::builder_with_provider(r, provider())
+                .allow_unauthenticated()
+                .build()
+                .map_err(invalid)
+        };
+        let tell = match &peer_roots {
+            None => None,
+            Some(p) => Some(Tell {
+                client: client_roots.clone().map(verifier).transpose()?,
+                peer: verifier(Arc::clone(p))?,
+            }),
+        };
         let builder = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(invalid)?;
-        let builder = match &client_roots {
-            Some(r) => builder.with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::clone(r),
-                    provider(),
-                )
-                .allow_unauthenticated()
-                .build()
-                .map_err(invalid)?,
-            ),
-            None => builder.with_no_client_auth(),
+        let builder = match all.is_empty() {
+            false => builder.with_client_cert_verifier(verifier(Arc::new(all))?),
+            true => builder.with_no_client_auth(),
         };
         let config = builder
             .with_single_cert(chain.clone(), key.clone_key())
@@ -108,6 +151,8 @@ impl ServerTls {
             chain,
             key,
             client_roots,
+            peer_roots,
+            tell,
             config: Arc::new(config),
             offering: Arc::default(),
         })
@@ -153,6 +198,17 @@ impl ServerTls {
             .peer_certificates()
             .map(|c| c.iter().map(|d| d.to_vec()).collect())
             .unwrap_or_default();
+        let of = |v: &Arc<dyn ClientCertVerifier>| {
+            s.conn.peer_certificates().is_some_and(|c| {
+                c.split_first().is_some_and(|(own, rest)| {
+                    v.verify_client_cert(own, rest, UnixTime::now()).is_ok()
+                })
+            })
+        };
+        let (client, peer) = match &self.tell {
+            None => (true, false),
+            Some(t) => (t.client.as_ref().is_some_and(of), of(&t.peer)),
+        };
         let info = nucleus_server::TlsInfo {
             version: version_name(s.conn.protocol_version()),
             cipher: s
@@ -163,9 +219,12 @@ impl ServerTls {
                 .to_string(),
             client_name: client_certificates
                 .first()
+                .filter(|_| client)
                 .and_then(|c| der::common_name(c)),
             client_certificates,
+            peer,
             channel_binding: self.end_point.clone(),
+            exporter: exporter(&s.conn),
         };
         let pending = Arc::<AtomicBool>::default();
         Ok((

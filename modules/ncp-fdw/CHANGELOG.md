@@ -5,6 +5,13 @@
 - `IMPORT FOREIGN SCHEMA` of any schema of a server of 0.5.0 on, not
   `public` alone (§M30 A3).
 - `IMPORT FOREIGN SCHEMA` imports views too (§M30 A9).
+- **Changed:** what goes to another nucleus is encrypted, or not sent
+  (§M30 A13): `tls` is `on` unless given, TLS 1.3 alone, the login bound to
+  the connection; `off` is for loopback alone.  New options `tls_ca` and
+  `tls_pin`; `tls 'no-verify'` is gone.  `Nucleus::new` takes what makes a
+  checked TLS (`MakeTls`); `with_modes` is gone.
+- **Changed:** `host`, `port` and the `tls` options are the server's alone:
+  a user mapping, a foreign table or an attachment cannot give others.
 
 ## 0.1.2 — 2026-12-21 (preview)
 

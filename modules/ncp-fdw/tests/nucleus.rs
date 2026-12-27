@@ -149,7 +149,7 @@ fn another_nucleus() {
 
     let mut s = session();
     s.execute(&format!(
-        "CREATE SERVER hq FOREIGN DATA WRAPPER nucleus OPTIONS (host '127.0.0.1', port '{port}', fetch_size '100')"
+        "CREATE SERVER hq FOREIGN DATA WRAPPER nucleus OPTIONS (host '127.0.0.1', tls 'off', port '{port}', fetch_size '100')"
     ))
     .unwrap();
     // An option it does not take: refused.
@@ -409,7 +409,7 @@ fn a_silent_server_is_given_up() {
     let port = listener.local_addr().unwrap().port();
     let mut s = session();
     s.execute(&format!(
-        "CREATE SERVER mute FOREIGN DATA WRAPPER nucleus OPTIONS (host '127.0.0.1', port '{port}')"
+        "CREATE SERVER mute FOREIGN DATA WRAPPER nucleus OPTIONS (host '127.0.0.1', tls 'off', port '{port}')"
     ))
     .unwrap();
     s.execute("CREATE FOREIGN TABLE t (x int) SERVER mute OPTIONS (table_name 't')")
@@ -424,4 +424,64 @@ fn a_silent_server_is_given_up() {
     );
     assert!(["08006", "57014"].contains(&e.code), "{e}");
     drop(listener);
+}
+
+/// A login goes where its server says (PLAN.md §M30 A13): a role that may
+/// use a server cannot make a table, a mapping or an attachment of it that
+/// sends another's login elsewhere — nor will one made before be read, an
+/// administrator least of all.
+#[test]
+fn a_login_is_not_sent_elsewhere() {
+    let (addr, elsewhere) = (server(), TcpListener::bind("127.0.0.1:0").unwrap());
+    let away = elsewhere.local_addr().unwrap().port();
+    elsewhere.set_nonblocking(true).unwrap();
+    remote(addr).execute("CREATE TABLE t (x int)", &[]).unwrap();
+    let mut s = session();
+    let port = addr.port();
+    for sql in [
+        &format!("ALTER DATABASE nucleus SET external_urls = 'nucleus://127.0.0.1:{port}'"),
+        "CREATE SECRET pw VALUE 'nucleus'",
+        &format!(
+            "CREATE SERVER hq FOREIGN DATA WRAPPER nucleus \
+             OPTIONS (host '127.0.0.1', port '{port}', tls 'off')"
+        ),
+        "CREATE USER MAPPING FOR PUBLIC SERVER hq OPTIONS (user 'nucleus', secret 'pw')",
+        "CREATE ROLE bob LOGIN",
+        "GRANT USAGE ON FOREIGN SERVER hq TO bob",
+        "GRANT CREATE ON SCHEMA public TO bob",
+        "SET ROLE bob",
+        "CREATE FOREIGN TABLE t (x int) SERVER hq OPTIONS (table_name 't')",
+    ] {
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert!(rows(&mut s, "SELECT * FROM t").is_empty());
+    for sql in [
+        &format!(
+            "CREATE FOREIGN TABLE u (x int) SERVER hq OPTIONS (table_name 't', port '{away}')"
+        ),
+        "CREATE FOREIGN TABLE u (x int) SERVER hq OPTIONS (table_name 't', host 'localhost')",
+        "CREATE FOREIGN TABLE u SERVER hq OPTIONS (table_name 't', tls 'on')",
+        &format!("ATTACH SERVER hq AS far OPTIONS (port '{away}')"),
+        &format!("IMPORT FOREIGN SCHEMA public FROM SERVER hq INTO public OPTIONS (port '{away}')"),
+        "CREATE USER MAPPING FOR bob SERVER hq OPTIONS (user 'bob', host 'localhost')",
+    ] {
+        let e = fails(&mut s, sql);
+        assert_eq!(e.code, "42501", "{sql}: {e}");
+    }
+    // An administrator's too: the server is altered, not gone round.
+    s.execute("RESET ROLE").unwrap();
+    let e = fails(
+        &mut s,
+        "CREATE FOREIGN TABLE u (x int) SERVER hq OPTIONS (table_name 't', host 'localhost')",
+    );
+    assert_eq!(e.code, "42501", "{e}");
+    // One that was made while the server said so, and says so no more.
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE old (x int) SERVER hq OPTIONS (table_name 't', port '{port}'); \
+         ALTER SERVER hq OPTIONS (SET port '{away}')"
+    ))
+    .unwrap();
+    let e = fails(&mut s, "SELECT * FROM old");
+    assert_eq!(e.code, "42501", "{e}");
+    assert!(elsewhere.accept().is_err(), "somebody called");
 }

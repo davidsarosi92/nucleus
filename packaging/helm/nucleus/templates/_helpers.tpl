@@ -107,6 +107,9 @@ httpGet:
 {{- end -}}
 {{- end -}}
 {{- if eq $v.mode "cluster" -}}
+{{- if not (or $v.tls.enabled $v.cluster.unencrypted) -}}
+{{- fail "mode cluster needs tls.enabled and tls.existingSecret: every row goes between the nodes over the network.  In the clear only by cluster.unencrypted: true" -}}
+{{- end -}}
 {{- if $v.pgCompat.enabled -}}
 {{- fail "pgCompat.enabled is for mode single: on a cluster it would serve one node's own store, not the cluster's data" -}}
 {{- end -}}

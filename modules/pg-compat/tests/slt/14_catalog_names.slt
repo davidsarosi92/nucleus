@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A catalog's table found without its schema is still that schema's.
+
+statement ok
+CREATE TABLE named (id int)
+
+query T
+SELECT pg_catalog.pg_class.relname FROM pg_class WHERE pg_class.relname = 'named'
+----
+named
+
+query T
+SELECT pg_class.relname FROM pg_catalog.pg_class WHERE pg_catalog.pg_class.relname = 'named'
+----
+named
+
+statement error 42P01
+SELECT public.pg_class.relname FROM pg_class

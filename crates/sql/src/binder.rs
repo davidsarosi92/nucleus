@@ -2117,18 +2117,24 @@ impl<'a> Binder<'a> {
 
     fn table_ref(&mut self, t: &TableRef) -> Result<Bound> {
         let mut b = self.table_ref_plain(t)?;
-        // In a view's query a table without an alias keeps its schema as
-        // written: `schema.t.column` means it wherever the table has gone.
-        if self.viewing.is_some()
-            && let TableRef::Table {
-                schema,
-                name,
-                alias: None,
-                ..
-            } = t
+        // A table without an alias keeps its schema: `schema.t.column` means
+        // it — in a view's query as written, wherever the table has gone —
+        // and no alias, subquery or `WITH` query called `t`.
+        if let TableRef::Table {
+            schema,
+            name,
+            alias: None,
+            ..
+        } = t
             && (schema.is_some() || !self.ctes.iter().any(|c| c.name == *name))
         {
-            let schema = schema.as_deref().unwrap_or(crate::schemas::PUBLIC);
+            // (One of a searched schema's views is that schema's.)
+            let found = match &b.plan {
+                Plan::View { .. } => self.registry.view(None, name).map(|v| v.schema()),
+                _ => None,
+            };
+            let schema = schema.as_deref().or(found);
+            let schema = schema.unwrap_or(crate::schemas::PUBLIC);
             let full = format!("{schema}{}{name}", crate::schemas::SEPARATOR);
             for c in &mut b.scope.cols {
                 if c.table.as_ref() == Some(name) {
@@ -4727,7 +4733,7 @@ impl<'a> Binder<'a> {
                 let mut tables: Vec<&str> = std::iter::once(scope)
                     .chain(self.outer.iter())
                     .flat_map(|s| s.cols.iter())
-                    .filter_map(|c| c.table.as_deref())
+                    .filter_map(|c| c.table.as_deref().map(crate::schemas::plain))
                     .collect();
                 tables.dedup();
                 let e =

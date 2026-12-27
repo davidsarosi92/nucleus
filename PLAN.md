@@ -23443,7 +23443,10 @@ has the feature), DOCS, changelog.
     an error and not a fallback).  `tls 'on'` is the default.  `off` only
     to a loopback address; `no-verify` is gone.  Refused where it is
     written and again where it connects, so a server defined before is not
-    used in the clear: `nucleus upgrade check` names those;
+    used in the clear: the server's log names those as it starts (not
+    `nucleus upgrade check`, which reads the version file alone: naming
+    them would mean opening the database), and the catalog shows them
+    `refused`;
   - *a cluster's members and replicas*: the same, both ends showing a
     certificate; none beyond loopback in plain text unless the owner says
     `--insecure`, which the log and the metrics then keep saying.  The
@@ -23460,9 +23463,28 @@ has the feature), DOCS, changelog.
   - *tried by attack*: one who listens finds no value on the wire; one who
     stands between is refused with a certificate of another name, issuer
     or date, a relayed login, TLS 1.2, SCRAM without its binding.
-  Post-quantum key agreement (X25519MLKEM768) is not in ring, the
-  library in use (§M14.25): its price, aws-lc-rs in place of it, is to be
-  measured, then decided with the owner.
+  ✅ 2026-12-27 (what of it concerns `server` reach — rows of one database
+  kept past `work_mem` for another's query — with that).  Built so:
+  - the login is bound to the TLS session, not its certificate alone
+    (`tls-exporter`, RFC 9266): a relay with the server's stolen key is
+    refused.  A client that is not offered it marks its nonce, so an offer
+    stripped on the way is found out (TLS 1.3's downgrade mark's idea);
+  - a server known by its certificate must also log in, one that logs in
+    must show it: neither alone makes a member;
+  - the addresses looked at (`Policy`) are the ones connected to: a name
+    that changes between two lookups gains nothing.
+  Found on the way: whoever had `USAGE` on a foreign server could make a
+  table of it with a `host` of their own, and another reading it sent their
+  login there; a view's `a.t.x` was shortened to `t.x` and read an inner
+  `FROM`'s table of that name; `a.t.x` meant a subquery called `t` as well;
+  rustls from 0.23.47 on asks for P-384, a round trip and 1 ms more.
+  Tried on three nodes of 0.4.8 with TLS rolled to this one: no write lost.
+  **Post-quantum key agreement** (X25519MLKEM768) is not in ring, the
+  library in use (§M14.25).  Measured, rustls on aws-lc-rs in place of ring,
+  this Mac, both ends of a handshake: 275 µs against X25519's 215 (197 by
+  aws-lc-rs), 3358 bytes against 980; the rows' own encryption as fast (2.3
+  GB/s); a program 1.7 MB larger, built twice as long, with a C library that
+  needs a C compiler for each target.  To be decided with the owner.
 
 **B — drivers and distribution.**
 

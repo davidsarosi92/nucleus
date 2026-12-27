@@ -98,10 +98,10 @@ pub fn column_of(t: &str, table: Option<&str>, origin: Option<&str>) -> bool {
     }
     match t.split_once(SEPARATOR) {
         None => table == Some(t),
-        // (An alias hides its table's name; a subquery's and a catalog
-        // view's columns have no relation to ask.)
+        // (An alias hides its table's name; a subquery's or a `WITH`
+        // query's is in no schema.)
         Some((schema, name)) => {
-            table == Some(name) && origin.is_none_or(|o| split(o) == (schema, name))
+            table == Some(name) && origin.is_some_and(|o| split(o) == (schema, name))
         }
     }
 }

@@ -95,6 +95,50 @@ SELECT * FROM w
 ----
 1 a1 b1
 
+# An inner FROM has a table, an alias or a WITH query of the same name: the
+# schema says which is meant, in a view as in the query itself.
+
+statement ok
+CREATE VIEW inner_table AS SELECT (SELECT a.t.x FROM b.t) AS x FROM a.t
+
+statement ok
+CREATE VIEW inner_alias AS SELECT (SELECT a.t.x FROM b.t AS t) AS x FROM a.t
+
+statement ok
+CREATE VIEW inner_with AS SELECT (WITH t AS (SELECT 'w' AS x) SELECT a.t.x FROM t) AS x FROM a.t
+
+query TTTT
+SELECT (SELECT a.t.x FROM b.t), i.x, j.x, k.x FROM a.t, inner_table i, inner_alias j, inner_with k
+----
+a1 a1 a1 a1
+
+query TT
+SELECT (WITH t AS (SELECT 'w' AS x) SELECT a.t.x FROM t), (SELECT a.t.x FROM (SELECT 's' AS x) t) FROM a.t
+----
+a1 a1
+
+# A schema that is not the table's, or that no table stands for, is no name.
+
+statement error 42P01
+SELECT nosuch.tables.name FROM nc_catalog.tables
+
+statement error 42P01
+WITH t AS (SELECT 1 AS x) SELECT a.t.x FROM t
+
+query B
+SELECT count(nc_catalog.tables.name) > 0 FROM nc_catalog.tables
+----
+true
+
+statement ok
+DROP VIEW inner_table
+
+statement ok
+DROP VIEW inner_alias
+
+statement ok
+DROP VIEW inner_with
+
 query T
 SELECT public.t.x FROM t
 ----

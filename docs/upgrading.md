@@ -121,6 +121,35 @@ Node by node, while the cluster serves (a rolling upgrade):
    again.  After it, an old binary's node is refused ("run its release,
    or a later one") and stops.
 
+## To 0.5.0: servers that speak to each other
+
+From 0.5.0 on nothing goes from one server to another in the clear (DOCS.md
+§8.53, "Another nucleus", and §9, "Between servers nothing goes in the
+clear").  What ran so before does not go on by itself; look at these first:
+
+- **Members of a cluster, a primary and its replicas, on several
+  machines.**  Without `--peer-tls-ca`, `--tls-cert` and `--tls-key` a
+  server does not start (`--insecure` lets it, and its log and metrics say
+  so).  If yours run without, turn TLS on first, on the release you have:
+  all stopped, then all started with certificates.  If they run with it,
+  look at the certificates: `openssl x509 -in node.crt -noout -ext
+  extendedKeyUsage` must name `TLS Web Client Authentication` beside the
+  server's, or nothing at all.  Then upgrade one after another as above.
+- **Foreign servers of another nucleus.**  `tls` is on unless `off` is
+  written, and `off` is for this machine alone.  Give the other server a
+  certificate, and `ALTER SERVER hq OPTIONS (ADD tls_ca '…')` or `(ADD
+  tls_pin '…')` if no public authority issued it.
+- **Foreign servers of PostgreSQL** on another machine check its
+  certificate unless `sslmode` says less: `ALTER SERVER sales OPTIONS (ADD
+  tls_ca '…')`, or, by an administrator, `(ADD sslmode 'require')`.
+- **Tables that go elsewhere than their server.**  A foreign table, a user
+  mapping or an attachment with a `host`, a `port` or TLS options of its
+  own is refused: make a server for it.
+
+The server's log names at each start the foreign servers it no longer
+takes, and `SELECT name, secured FROM nc_catalog.foreign_servers` shows how
+each is reached.
+
 ## What may run together
 
 - **A single database or an embedded file**: from any older release to

@@ -3568,3 +3568,170 @@ fn every_database_backed_up_and_restored() {
     assert!(ok && out.contains("third"), "{out}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Another nucleus is reached over TLS 1.3, its certificate checked or
+/// held to by its hash, and in the clear on this machine alone; and a
+/// server does not start where it would speak to others in the clear
+/// (PLAN.md §M30 A13).
+#[test]
+fn servers_speak_to_each_other_encrypted() {
+    let root = temp_dir("links");
+    std::fs::create_dir_all(&root).unwrap();
+    let made = |name: &str| {
+        let c = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let (cert, key) = (
+            root.join(format!("{name}.crt")),
+            root.join(format!("{name}.key")),
+        );
+        std::fs::write(&cert, c.cert.pem()).unwrap();
+        std::fs::write(&key, c.key_pair.serialize_pem()).unwrap();
+        let hash = nucleus_crypto::sha256(c.cert.der());
+        let hash: String = hash.iter().map(|b| format!("{b:02X}")).collect();
+        (
+            cert.to_str().unwrap().to_string(),
+            key.to_str().unwrap().to_string(),
+            c.cert.pem(),
+            hash,
+        )
+    };
+    let (cert, key, pem, pin) = made("there");
+    let (.., other) = made("other");
+    let start = |name: &str, more: &[&str]| {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["server", root.join(name).to_str().unwrap()])
+            .args(["--listen", "127.0.0.1:0"])
+            .args(more)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let line = listening_line(server.stderr.take().unwrap());
+        let addr = line
+            .split_whitespace()
+            .find(|w| w.starts_with("127.0.0.1:"))
+            .unwrap()
+            .to_string();
+        (server, addr)
+    };
+    let (mut there, far) = start("there", &["--tls-cert", &cert, "--tls-key", &key]);
+    let (mut here, near) = start("here", &[]);
+    let sql = |addr: &str, text: &str| nucleus(&["sql", "-h", addr, "-c", text], "");
+    let ok = |addr: &str, text: &str| {
+        let (ok, out) = sql(addr, text);
+        assert!(ok, "{text}: {out}");
+        out
+    };
+    ok(
+        &far,
+        "CREATE TABLE t (x text); INSERT INTO t VALUES ('from-there')",
+    );
+    ok(&near, "CREATE SECRET pw VALUE 'nucleus'");
+    let port = far.rsplit(':').next().unwrap();
+    let server = |name: &str, host: &str, more: &str| {
+        sql(
+            &near,
+            &format!(
+                "CREATE SERVER {name} FOREIGN DATA WRAPPER nucleus \
+                 OPTIONS (host '{host}', port '{port}'{more}); \
+                 CREATE USER MAPPING FOR PUBLIC SERVER {name} \
+                 OPTIONS (user 'nucleus', secret 'pw'); \
+                 CREATE FOREIGN TABLE {name}_t (x text) SERVER {name} OPTIONS (table_name 't')"
+            ),
+        )
+    };
+    for (name, more, reaches) in [
+        ("pinned", format!(", tls_pin '{pin}'"), true),
+        ("authority", format!(", tls_ca '{pem}'"), true),
+        ("public", String::new(), false),
+        ("wrong", format!(", tls_pin '{other}'"), false),
+    ] {
+        let (made, out) = server(name, "localhost", &more);
+        assert!(made, "{name}: {out}");
+        let (read, out) = sql(&near, &format!("SELECT x FROM {name}_t"));
+        assert_eq!(read, reaches, "{name}: {out}");
+        assert_eq!(out.contains("from-there"), reaches, "{name}: {out}");
+    }
+    for (host, more, why) in [
+        ("192.0.2.1", ", tls 'off'", "this machine's loopback"),
+        ("localhost", ", tls 'no-verify'", "without knowing for whom"),
+        ("localhost", ", tls_pin 'ab'", "64 hexadecimal digits"),
+    ] {
+        let (made, out) = server("refused", host, more);
+        assert!(!made && out.contains(why), "{host} {more}: {out}");
+    }
+    let shown = ok(
+        &near,
+        "SELECT name, secured FROM nc_catalog.foreign_servers ORDER BY name",
+    );
+    for (name, how) in [("pinned", "pinned"), ("authority", "verified")] {
+        assert!(
+            (shown.lines()).any(|l| l.contains(name) && l.matches(how).count() >= 1),
+            "{shown}"
+        );
+    }
+    for s in [&mut there, &mut here] {
+        s.kill().unwrap();
+        s.wait().unwrap();
+    }
+    // A primary and its replica, each showing the other its certificate;
+    // one that shows none does not follow, whatever its login.
+    let own = [
+        "--tls-cert",
+        &cert,
+        "--tls-key",
+        &key,
+        "--peer-tls-ca",
+        &cert,
+    ];
+    let with = |more: &[&'static str]| [&own[..], more].concat();
+    let (mut primary, at) = start("primary", &with(&["--replication"]));
+    ok(
+        &at,
+        "CREATE TABLE t (x text); INSERT INTO t VALUES ('kept')",
+    );
+    let of = format!("localhost:{}", at.rsplit(':').next().unwrap());
+    let follow = ["--replica-of", &of, "--replica-slot", "r"];
+    let (mut replica, there) = start("replica", &[&own[..], &follow].concat());
+    let dir = root.join("stranger");
+    let (follows, out) = nucleus(
+        &[
+            "server",
+            dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--peer-tls-ca",
+            &cert,
+            "--replica-of",
+            &of,
+            "--replica-slot",
+            "s",
+        ],
+        "",
+    );
+    assert!(!follows && out.contains("shows a certificate"), "{out}");
+    let started = std::time::Instant::now();
+    loop {
+        let (read, out) = sql(&there, "SELECT x FROM t");
+        if read && out.contains("kept") {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 30, "not followed: {out}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for s in [&mut primary, &mut replica] {
+        s.kill().unwrap();
+        s.wait().unwrap();
+    }
+    // Neither towards another machine, nor open to one.
+    for args in [
+        &["--replica-of", "192.0.2.1:20035"][..],
+        &["--replication", "--cluster", "b@192.0.2.1:20035"],
+        &["--replication", "--listen", "0.0.0.0:0", "--password", "x"],
+    ] {
+        let dir = root.join("never");
+        let mut all = vec!["server", dir.to_str().unwrap()];
+        all.extend(args);
+        let (ok, out) = nucleus(&all, "");
+        assert!(!ok && out.contains("encrypted"), "{args:?}: {out}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

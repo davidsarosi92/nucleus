@@ -7,7 +7,7 @@
 //!
 //! ```sql
 //! CREATE SERVER hq FOREIGN DATA WRAPPER nucleus
-//!     OPTIONS (host 'hq.internal', port '20035', dbname 'sales', tls 'on');
+//!     OPTIONS (host 'hq.internal', port '20035', dbname 'sales');
 //! CREATE USER MAPPING FOR reporting SERVER hq OPTIONS (user 'reader', secret 'hq_pw');
 //! CREATE FOREIGN TABLE orders SERVER hq OPTIONS (table_name 'orders');
 //! IMPORT FOREIGN SCHEMA public FROM SERVER hq INTO public;
@@ -15,8 +15,10 @@
 //!
 //! Options (a server's, a mapping's and a table's together; any other is
 //! refused, `22023`): `host`, `port` (20035), `dbname` (`nucleus`), `tls`
-//! (`off`, `on` — the certificate checked — or `no-verify`, as the
-//! drivers' `tls` and `--tls-no-verify`), `connect_timeout` (seconds, 10),
+//! (`on`, the default, or `off`: to this machine's loopback alone),
+//! `tls_ca` (the authorities' certificates, PEM) or `tls_pin` (the
+//! server's certificate by its SHA-256, `openssl x509 -fingerprint
+//! -sha256`; else Mozilla's authorities), `connect_timeout` (seconds, 10),
 //! `fetch_size` (rows a batch, 10000); `user` and `secret` (its
 //! password); `schema_name` and `table_name` (or `table 'name'`).
 //!
@@ -45,11 +47,10 @@
 //! link-local address only when that URL is listed.
 
 use std::net::ToSocketAddrs;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::Duration;
 
-use nucleus_client::{Batch, Client, Config, Tls, Type, Value as Remote};
+use nucleus_client::{Batch, Check, Client, Config, MakeTls, Type, Value as Remote};
 use nucleus_sql::ext::foreign::{
     Conjunct, Connector, Context, Location, Options, Order, OrderKey, RemoteTable, Request, Rows,
     SourceColumn, Support,
@@ -66,6 +67,8 @@ pub const OPTIONS: &[&str] = &[
     "port",
     "dbname",
     "tls",
+    "tls_ca",
+    "tls_pin",
     "connect_timeout",
     "fetch_size",
     "user",
@@ -79,50 +82,62 @@ pub const OPTIONS: &[&str] = &[
 /// protocol carries at most 65535 a statement).
 pub const MAX_IN: usize = 10_000;
 
-/// The `nucleus` connector.
+/// The `nucleus` connector.  What it reads and writes goes over TLS 1.3,
+/// the server's certificate checked and the login bound to the session
+/// ([`Config::strict`]; PLAN.md §M30 A13), or stays on this machine.
 pub struct Nucleus {
-    verified: Option<Arc<dyn Tls>>,
-    unverified: Option<Arc<dyn Tls>>,
+    tls: Option<Box<MakeTls>>,
 }
 
 impl Nucleus {
-    /// One that secures connections with `tls` (`nucleus_tls::ClientTls`;
-    /// `None`: `tls 'on'` fails) — the server's certificate checked by it
-    /// for `on` and `no-verify` alike.
-    pub fn new(tls: Option<Arc<dyn Tls>>) -> Nucleus {
-        Nucleus {
-            unverified: tls.clone(),
-            verified: tls,
-        }
-    }
-
-    /// One whose `tls 'on'` checks the server's certificate with
-    /// `verified`, and `tls 'no-verify'` encrypts with `unverified`.
-    pub fn with_modes(verified: Arc<dyn Tls>, unverified: Arc<dyn Tls>) -> Nucleus {
-        Nucleus {
-            verified: Some(verified),
-            unverified: Some(unverified),
-        }
+    /// One whose TLS `tls` makes (`nucleus_tls::ClientTls`; `None`: only
+    /// this machine's servers are reached).
+    pub fn new(tls: Option<Box<MakeTls>>) -> Nucleus {
+        Nucleus { tls }
     }
 }
 
-/// The `tls` option's choices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TlsMode {
-    Off,
-    On,
-    NoVerify,
-}
-
-fn tls_mode(o: &Options) -> Result<TlsMode> {
-    match o.get("tls").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("off" | "false" | "disable") => Ok(TlsMode::Off),
-        Some("on" | "true" | "verify-full") => Ok(TlsMode::On),
-        Some("no-verify" | "require") => Ok(TlsMode::NoVerify),
-        Some(m) => Err(Error::invalid_parameter(format!(
-            "option tls must be off, on or no-verify, not {m}"
-        ))),
+/// The certificate's check, or `None` with `tls 'off'`: this machine alone.
+fn check(o: &Options) -> Result<Option<Check>> {
+    let off = match o.get("tls").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("on" | "true" | "verify-full") => false,
+        Some("off" | "false" | "disable") => true,
+        Some(m @ ("no-verify" | "require")) => {
+            return Err(Error::invalid_parameter(format!(
+                "option tls '{m}' is no more: it encrypts without knowing for whom"
+            ))
+            .with_hint(
+                "For a certificate the server signed itself: OPTIONS (tls_pin '<its SHA-256>'), \
+                 as openssl x509 -noout -fingerprint -sha256 prints it.",
+            ));
+        }
+        Some(m) => {
+            return Err(Error::invalid_parameter(format!(
+                "option tls must be on or off, not {m}"
+            )));
+        }
+    };
+    let (ca, pin) = (o.get("tls_ca"), o.get("tls_pin"));
+    if off {
+        if ca.is_some() || pin.is_some() {
+            return Err(Error::invalid_parameter(
+                "tls_ca and tls_pin say how TLS is checked: not with tls 'off'",
+            ));
+        }
+        // (A name is looked at again as it is resolved: Config::strict.)
+        if let Some(h) = o.get("host")
+            && !nucleus_client::is_loopback(h)
+        {
+            return Err(Error::invalid_parameter(format!(
+                "tls 'off' is for this machine's loopback, not {h}: what goes between two \
+                 servers is encrypted"
+            )));
+        }
+        return Ok(None);
     }
+    Check::of(ca, pin)
+        .map(Some)
+        .map_err(Error::invalid_parameter)
 }
 
 fn port(o: &Options) -> Result<u16> {
@@ -197,12 +212,11 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
         .to_string();
     let port = port(o)?;
     let u = url(o).unwrap_or_default();
+    let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
     if !cx.policy().private_addresses(&u) {
-        // Resolved now, as the client will (a name that changes its
-        // address between the two is the residual risk; a listed URL
-        // avoids the check).
+        // The client connects to these, not to what a second look says.
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let addrs: Vec<_> = (bare, port)
+        addresses = (bare, port)
             .to_socket_addrs()
             .map_err(|e| Error {
                 code: "08001",
@@ -211,7 +225,7 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
                 more: None,
             })?
             .collect();
-        if addrs.iter().any(|a| !nucleus_http::is_public(a.ip())) {
+        if addresses.iter().any(|a| !nucleus_http::is_public(a.ip())) {
             return Err(Error::insufficient_privilege(format!(
                 "{host} is a private, loopback or link-local address"
             ))
@@ -220,17 +234,14 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
             )));
         }
     }
-    let tls = match tls_mode(o)? {
-        TlsMode::Off => None,
-        mode => Some(
-            match mode {
-                TlsMode::On => n.verified.clone(),
-                _ => n.unverified.clone(),
-            }
-            .ok_or_else(|| {
+    let tls = match check(o)? {
+        None => None,
+        Some(c) => {
+            let make = n.tls.as_ref().ok_or_else(|| {
                 Error::feature("TLS to another nucleus needs the tls module (nucleus-tls)")
-            })?,
-        ),
+            })?;
+            Some(make(&c).map_err(|e| Error::invalid_parameter(format!("option tls_ca: {e}")))?)
+        }
     };
     let wait = wait_bound(cx);
     let config = Config {
@@ -247,6 +258,8 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
             .min(wait),
         tls,
         read_timeout: Some(wait),
+        strict: true,
+        addresses,
         ..Config::default()
     };
     Client::connect(config).map_err(remote)
@@ -491,10 +504,25 @@ impl Connector for Nucleus {
             ));
         }
         port(o)?;
-        tls_mode(o)?;
+        if let (Some(c), Some(make)) = (check(o)?, &self.tls) {
+            make(&c).map_err(|e| Error::invalid_parameter(format!("option tls_ca: {e}")))?;
+        }
         o.number("fetch_size", 1..=1_000_000)?;
         o.number("connect_timeout", 1..=3600)?;
         Ok(())
+    }
+
+    fn secured(&self, o: &Options) -> Option<&'static str> {
+        Some(match check(o) {
+            Err(_) => "refused",
+            Ok(None) => "local",
+            Ok(Some(Check::Pinned(_))) => "pinned",
+            Ok(Some(_)) => "verified",
+        })
+    }
+
+    fn server_options(&self) -> &[&str] {
+        &["host", "port", "tls", "tls_ca", "tls_pin"]
     }
 
     fn locations(&self, o: &Options) -> Vec<Location> {
@@ -930,7 +958,29 @@ mod tests {
                     .collect(),
             )
         };
-        assert!(n.check(&o(&[("host", "h"), ("tls", "no-verify")])).is_ok());
+        assert!(n.check(&o(&[("host", "h")])).is_ok());
+        assert!(
+            n.check(&o(&[("host", "127.0.0.1"), ("tls", "off")]))
+                .is_ok()
+        );
+        for refused in [
+            &[("host", "h"), ("tls", "no-verify")][..],
+            &[("host", "h"), ("tls", "off")],
+            &[("host", "10.0.0.7"), ("tls", "off")],
+            &[("host", "h"), ("tls_pin", "abc")],
+            &[("host", "localhost"), ("tls", "off"), ("tls_ca", "x")],
+            &[
+                ("host", "h"),
+                ("tls_ca", "x"),
+                ("tls_pin", &"ab".repeat(32)),
+            ],
+        ] {
+            assert_eq!(
+                n.check(&o(refused)).unwrap_err().code,
+                "22023",
+                "{refused:?}"
+            );
+        }
         assert_eq!(
             n.check(&o(&[("host", "h"), ("sslmode", "require")]))
                 .unwrap_err()

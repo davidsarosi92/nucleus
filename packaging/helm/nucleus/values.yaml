@@ -38,6 +38,10 @@ cluster:
   nodeHistory: 14400
   # Seconds a restarted node is ready before the next is restarted.
   minReadySeconds: 30
+  # true: a cluster without tls.enabled, its nodes' data crossing the
+  # network in the clear, for whoever is on it to read and to change.  To
+  # try one out; the servers' log and metrics keep saying so.
+  unencrypted: false
   # The Kubernetes cluster's DNS domain, for the nodes' addresses.
   clusterDomain: cluster.local
   podDisruptionBudget:

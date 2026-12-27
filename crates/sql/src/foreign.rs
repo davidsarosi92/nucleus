@@ -774,6 +774,37 @@ pub trait Connector: Send + Sync {
         Ok(())
     }
 
+    /// How what goes to a server of `options` and back is secured:
+    /// `verified` (encrypted, its certificate checked), `pinned` (held to
+    /// one certificate), `unverified` (encrypted for whoever answers), `if
+    /// offered`, `none`, `local` (not beyond this machine) or `refused`
+    /// (its options are no longer taken); `None`: no server is spoken to.
+    fn secured(&self, options: &Options) -> Option<&'static str> {
+        self.locations(options).iter().find_map(|l| match l {
+            Location::Url(u) => match u.split_once("://") {
+                Some((s, _)) if s.eq_ignore_ascii_case("https") => Some("verified"),
+                Some((s, _)) if s.eq_ignore_ascii_case("http") => Some("none"),
+                _ => None,
+            },
+            Location::Path(_) => None,
+        })
+    }
+
+    /// The options a server alone may give — where it is and how the
+    /// connection to it is secured —, not a mapping, a foreign table or an
+    /// attachment: whoever makes one of those would else send another
+    /// role's login where they like.  Refused elsewhere (`42501`).
+    fn server_options(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Checks a server's options as `CREATE` and `ALTER SERVER` write
+    /// them, by an administrator (`admin`) or another role.
+    fn check_server(&self, options: &Options, admin: bool) -> Result<()> {
+        let _ = (options, admin);
+        Ok(())
+    }
+
     /// The places the options make it read: checked against the
     /// database's lists when an object is made and at every read.
     fn locations(&self, options: &Options) -> Vec<Location>;
@@ -1289,6 +1320,76 @@ pub fn merged(layers: &[&[(String, String)]]) -> Options {
     Options(out)
 }
 
+/// The options of `server`, of a mapping (`login`) and of what `maker` made
+/// over them (`own`: a foreign table, an attachment), merged — where the
+/// login still goes where the server says (PLAN.md §M30 A13): the
+/// connector's [`Connector::server_options`] are the server's alone, and a
+/// secret not the maker's own is not sent to another origin than the
+/// server's, unless the maker is an administrator.  Checked at every read,
+/// for whoever reads: what a role made is read with the reader's login.
+fn layered(
+    txn: &dyn KvTxn,
+    c: &dyn Connector,
+    server: &Server,
+    login: &[(String, String)],
+    own: &[(String, String)],
+    maker: Option<&str>,
+) -> Result<Options> {
+    let refused = |what: String| {
+        Error::insufficient_privilege(what).with_hint(format!(
+            "Where a login is sent is the server's to say: ALTER SERVER {} OPTIONS (…).",
+            server.name
+        ))
+    };
+    for (k, v) in login.iter().chain(own) {
+        if c.server_options().contains(&k.as_str())
+            && !server.options.iter().any(|(sk, sv)| sk == k && sv == v)
+        {
+            return Err(refused(format!(
+                "option \"{k}\" is given by server \"{}\" alone",
+                server.name
+            )));
+        }
+    }
+    let o = merged(&[&server.options, login, own]);
+    if o.get("secret").is_some() && !own.iter().any(|(k, _)| k == "secret") {
+        let origins = |o: &Options| -> Vec<String> {
+            (c.locations(o).into_iter())
+                .filter_map(|l| match l {
+                    Location::Url(u) => origin(&u),
+                    Location::Path(_) => None,
+                })
+                .collect()
+        };
+        let home = origins(&merged(&[&server.options, login]));
+        if let Some(away) = origins(&o).into_iter().find(|u| !home.contains(u)) {
+            let trusted = match maker {
+                None => false,
+                Some(crate::access::SYSTEM_USER) => true,
+                Some(r) => crate::roles::get(txn, r)?.is_some_and(|r| r.superuser),
+            };
+            if !trusted {
+                return Err(refused(format!(
+                    "the secret of server \"{}\" is not sent to {away}",
+                    server.name
+                )));
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// An `http` or `https` URL's scheme, host and port.
+fn origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#', '\\']).next()?;
+    Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
+}
+
 fn object_exists(txn: &dyn KvTxn, name: &str) -> Result<bool> {
     crate::schemas::is_relation(txn, name)
 }
@@ -1314,6 +1415,7 @@ pub fn create_server(
     let o = Options(options.to_vec());
     c.check(&o)?;
     let admin = access::current().superuser;
+    c.check_server(&o, admin)?;
     for l in c.locations(&o) {
         allowed(&*txn, &l, admin)?;
     }
@@ -1325,6 +1427,29 @@ pub fn create_server(
     };
     txn.put(&key(&SERVERS, &[name]), &s.encode())?;
     Ok(())
+}
+
+/// How the link to `s` is secured ([`Connector::secured`]).
+pub fn secured(s: &Server) -> Option<&'static str> {
+    let c = connector(&s.wrapper).ok()?;
+    let o = Options(s.options.clone());
+    match c.check(&o) {
+        Err(_) => Some("refused"),
+        Ok(()) => c.secured(&o),
+    }
+}
+
+/// The servers whose options are no longer taken, and why: defined by an
+/// earlier release, they fail where they are used.
+pub fn refused_servers(txn: &dyn KvTxn) -> Result<Vec<(String, Error)>> {
+    Ok(servers(txn)?
+        .into_iter()
+        .filter_map(|s| {
+            let c = connector(&s.wrapper).ok()?;
+            let e = c.check(&Options(s.options)).err()?;
+            Some((s.name, e))
+        })
+        .collect())
 }
 
 /// `DROP SERVER [IF EXISTS] name [CASCADE]`: with `CASCADE`, its user
@@ -1390,6 +1515,7 @@ pub fn alter_server(txn: &mut dyn KvTxn, name: &str, changes: &[OptionChange]) -
     let o = Options(s.options.clone());
     c.check(&o)?;
     let admin = access::current().superuser;
+    c.check_server(&o, admin)?;
     for l in c.locations(&o) {
         allowed(&*txn, &l, admin)?;
     }
@@ -1467,7 +1593,8 @@ pub fn create_mapping(
         )));
     }
     check_written(&*txn, options)?;
-    connector(&s.wrapper)?.check(&merged(&[&s.options, options]))?;
+    let c = connector(&s.wrapper)?;
+    c.check(&layered(&*txn, &*c, &s, options, &[], None)?)?;
     let m = Mapping {
         server: server_name.to_string(),
         role: role.clone(),
@@ -1496,7 +1623,8 @@ pub fn alter_mapping(
     let mut m = Mapping::decode(&b)?;
     m.options = changed(&m.options, changes)?;
     check_written(&*txn, &m.options)?;
-    connector(&s.wrapper)?.check(&merged(&[&s.options, &m.options]))?;
+    let c = connector(&s.wrapper)?;
+    c.check(&layered(&*txn, &*c, &s, &m.options, &[], None)?)?;
     txn.put(&k, &m.encode())?;
     Ok(())
 }
@@ -1594,11 +1722,14 @@ pub fn create_table(
     let c = connector(&s.wrapper)?;
     let user = access::current().user.clone();
     let mapping = mapping_for(&*txn, server_name, &user)?;
-    let o = merged(&[
-        &s.options,
+    let o = layered(
+        &*txn,
+        &*c,
+        &s,
         mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
         &t.options,
-    ]);
+        Some(&t.owner),
+    )?;
     c.check(&o)?;
     let admin = access::current().superuser;
     for l in c.locations(&o) {
@@ -1769,7 +1900,7 @@ pub fn attach(
     }
     check_written(&*txn, options)?;
     let c = connector(&s.wrapper)?;
-    let o = merged(&[&s.options, options]);
+    let o = layered(&*txn, &*c, &s, &[], options, Some(&access::current().user))?;
     c.check(&o)?;
     let a = Attached {
         name: name.to_string(),
@@ -1840,12 +1971,15 @@ pub fn attached_source(call: &CallContext, a: &Attached, table: &str) -> Result<
         .filter(|(k, _)| k != "schema")
         .cloned()
         .collect();
-    let o = merged(&[
-        &s.options,
+    let c = connector(&s.wrapper)?;
+    let o = layered(
+        txn,
+        &*c,
+        &s,
         mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
         &rest,
-    ]);
-    let c = connector(&s.wrapper)?;
+        Some(&a.owner),
+    )?;
     let admin = access::current().superuser;
     for l in c.locations(&o) {
         allowed(txn, &l, admin)?;
@@ -1892,6 +2026,7 @@ pub fn attached_source(call: &CallContext, a: &Attached, table: &str) -> Result<
         server: Some(a.server.clone()),
         options,
         server_options: s.options,
+        owner: Some(a.owner.clone()),
         columns: rt.columns.clone(),
         aggregate: None,
         join: None,
@@ -1925,11 +2060,14 @@ pub fn import_schema(
     let c = connector(&s.wrapper)?;
     let user = access::current().user.clone();
     let mapping = mapping_for(&*txn, server_name, &user)?;
-    let o = merged(&[
-        &s.options,
+    let o = layered(
+        &*txn,
+        &*c,
+        &s,
         mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
         options,
-    ]);
+        Some(&user),
+    )?;
     let admin = access::current().superuser;
     for l in c.locations(&o) {
         allowed(&*txn, &l, admin)?;
@@ -2184,6 +2322,8 @@ pub struct Source {
     /// The server's options when the statement was planned (what bids
     /// and estimates are made from; a read takes them anew).
     pub server_options: Vec<(String, String)>,
+    /// Who made the foreign table, or attached its schema.
+    pub owner: Option<String>,
     /// Its columns.
     pub columns: Vec<SourceColumn>,
     /// Groups and aggregates its connector computes (§M24.5 Y4), and the
@@ -2214,6 +2354,7 @@ impl Source {
             server: Some(t.server.clone()),
             options: t.options.clone(),
             server_options: s.options,
+            owner: Some(t.owner.clone()),
             columns: t.columns.clone(),
             aggregate: None,
             join: None,
@@ -2247,6 +2388,7 @@ impl Source {
             server: None,
             options: all,
             server_options: Vec::new(),
+            owner: None,
             columns,
             aggregate: None,
             join: None,
@@ -2504,11 +2646,14 @@ impl Source {
             Some(name) => {
                 let s = existing_server(txn, name)?;
                 let m = mapping_for(txn, name, &who.user)?;
-                merged(&[
-                    &s.options,
+                layered(
+                    txn,
+                    &*c,
+                    &s,
                     m.as_ref().map_or(&[][..], |m| &m.options[..]),
                     &self.options,
-                ])
+                    self.owner.as_deref(),
+                )?
             }
             None => Options(self.options.clone()),
         };

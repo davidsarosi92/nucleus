@@ -13,8 +13,10 @@
 //! ```
 //!
 //! Options (a server's, a mapping's and a table's together): `host`,
-//! `port` (5432), `dbname`, `sslmode` (`disable`, `prefer`, `require`,
-//! `verify-full`), `connect_timeout` (seconds, 10), `fetch_size` (rows a
+//! `port` (5432), `dbname`, `sslmode` (`verify-full`, the default but on
+//! this machine; an administrator's server may say `require`, `prefer` or
+//! `disable`), `tls_ca` (PEM) or `tls_pin` (a certificate's SHA-256) for
+//! one no public authority issued, `connect_timeout` (seconds, 10), `fetch_size` (rows a
 //! round trip, 10000); `user` and `secret` (its password); `schema_name`
 //! and `table_name` (postgres_fdw's names; `table 'schema.name'` too).
 //!
@@ -51,40 +53,57 @@ use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 use crate::client::{Client, Config, Isolation, SslMode, Tls};
 use crate::convert::{RowConverter, data_type};
 use crate::quote::{quote_ident, quote_literal};
+use nucleus_client::{Check, MakeTls};
 
-/// The `postgres` connector.
+/// The `postgres` connector.  To another machine it asks for TLS and
+/// checks the certificate unless an administrator's server says less
+/// (PLAN.md §M30 A13).
 pub struct Postgres {
-    tls: Option<Arc<dyn Tls>>,
+    verified: Option<Box<MakeTls>>,
     unverified: Option<Arc<dyn Tls>>,
 }
 
 impl Postgres {
-    /// One that secures connections with `tls` (`nucleus_tls::ClientTls`;
-    /// `None`: `sslmode` `prefer` reads in the clear, `require` fails) —
-    /// the server's certificate checked by it for every `sslmode`.
-    pub fn new(tls: Option<Arc<dyn Tls>>) -> Postgres {
+    /// One whose `verify-full` checks certificates as `verified` makes it
+    /// (`nucleus_tls::ClientTls`), and whose `require` and `prefer` encrypt
+    /// with `unverified` (libpq's meaning of the modes); `None`: none.
+    pub fn new(verified: Option<Box<MakeTls>>, unverified: Option<Arc<dyn Tls>>) -> Postgres {
         Postgres {
-            unverified: tls.clone(),
-            tls,
+            verified,
+            unverified,
         }
     }
 
-    /// One whose `sslmode` `verify-full` checks the server's certificate
-    /// with `verified`, and `require` and `prefer` encrypt with
-    /// `unverified` (libpq's meaning of the modes).
-    pub fn with_modes(verified: Arc<dyn Tls>, unverified: Arc<dyn Tls>) -> Postgres {
-        Postgres {
-            tls: Some(verified),
-            unverified: Some(unverified),
+    fn tls_for(&self, mode: SslMode, o: &Options) -> Result<Option<Arc<dyn Tls>>> {
+        if mode != SslMode::VerifyFull {
+            return Ok(self.unverified.clone());
         }
+        let check = checked(o)?;
+        (self.verified.as_ref())
+            .map(|make| {
+                make(&check).map_err(|e| Error::invalid_parameter(format!("option tls_ca: {e}")))
+            })
+            .transpose()
     }
+}
 
-    fn tls_for(&self, mode: &str) -> Option<Arc<dyn Tls>> {
-        if mode.eq_ignore_ascii_case("verify-full") {
-            self.tls.clone()
-        } else {
-            self.unverified.clone()
-        }
+fn checked(o: &Options) -> Result<Check> {
+    Check::of(o.get("tls_ca"), o.get("tls_pin")).map_err(Error::invalid_parameter)
+}
+
+/// Whether the server is on this machine: its Unix socket or loopback.
+fn here(o: &Options) -> bool {
+    o.get("host")
+        .is_none_or(|h| h.starts_with('/') || nucleus_client::is_loopback(h))
+}
+
+/// `sslmode`: `verify-full` unless said, `prefer` on this machine.
+fn sslmode(o: &Options) -> Result<SslMode> {
+    match o.get("sslmode") {
+        Some(m) => m.parse().map_err(Error::invalid_parameter),
+        None if o.get("tls_ca").is_some() || o.get("tls_pin").is_some() => Ok(SslMode::VerifyFull),
+        None if here(o) => Ok(SslMode::Prefer),
+        None => Ok(SslMode::VerifyFull),
     }
 }
 
@@ -163,21 +182,21 @@ fn live_id(o: &Options, live: &crate::live::Live) -> Result<String> {
 
 /// A connection for this read, its session pinned.
 fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
-    let tls = p.tls_for(o.get("sslmode").unwrap_or("prefer"));
+    let sslmode = sslmode(o)?;
+    let tls = p.tls_for(sslmode, o)?;
     let host = need(o, "host")?.to_string();
     let port = port(o)?;
     let policy = cx.policy();
     let u = url(o).unwrap_or_default();
+    let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
     if !policy.private_addresses(&u) {
-        // Resolved now, as the client will (a name that changes its
-        // address between the two is the residual risk; a listed URL
-        // avoids the check).
+        // The client connects to these, not to what a second look says.
         let host_only = host.trim_start_matches('[').trim_end_matches(']');
-        let addrs: Vec<_> = (host_only, port)
+        addresses = (host_only, port)
             .to_socket_addrs()
             .map_err(|e| Error::io(format!("{host}: {e}")))?
             .collect();
-        if addrs.iter().any(|a| !nucleus_http::is_public(a.ip())) {
+        if addresses.iter().any(|a| !nucleus_http::is_public(a.ip())) {
             return Err(Error::insufficient_privilege(format!(
                 "{host} is a private, loopback or link-local address"
             ))
@@ -186,11 +205,6 @@ fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
             )));
         }
     }
-    let sslmode: SslMode = o
-        .get("sslmode")
-        .unwrap_or("prefer")
-        .parse()
-        .map_err(|e: String| Error::invalid_parameter(e))?;
     let connect_timeout = Duration::from_secs(o.number("connect_timeout", 1..=3600)?.unwrap_or(10));
     let read_timeout = cx
         .time_left()
@@ -208,6 +222,7 @@ fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
         tls,
         connect_timeout,
         read_timeout,
+        addresses,
         ..Config::default()
     };
     Ok(Client::connect(&config)?)
@@ -540,10 +555,12 @@ impl Postgres {
     /// and user), begun `REPEATABLE READ` the first time; `None` where the
     /// read holds none.
     fn held(&self, cx: &Context, o: &Options) -> Result<Option<Arc<Held>>> {
-        let id: Vec<&str> = ["host", "port", "dbname", "user", "sslmode", "secret"]
-            .iter()
-            .map(|k| o.get(k).unwrap_or(""))
-            .collect();
+        let id: Vec<&str> = [
+            "host", "port", "dbname", "user", "sslmode", "tls_ca", "tls_pin", "secret",
+        ]
+        .iter()
+        .map(|k| o.get(k).unwrap_or(""))
+        .collect();
         let key = format!("postgres\u{0}{}", id.join("\u{0}"));
         let handle = cx.transaction(&key, &mut || {
             let mut c = connect(self, cx, o)?;
@@ -562,10 +579,12 @@ impl Postgres {
     /// Whether the local transaction holds a remote one with this server
     /// that wrote (none is begun to find out).
     fn wrote_there(&self, cx: &Context, o: &Options) -> bool {
-        let id: Vec<&str> = ["host", "port", "dbname", "user", "sslmode", "secret"]
-            .iter()
-            .map(|k| o.get(k).unwrap_or(""))
-            .collect();
+        let id: Vec<&str> = [
+            "host", "port", "dbname", "user", "sslmode", "tls_ca", "tls_pin", "secret",
+        ]
+        .iter()
+        .map(|k| o.get(k).unwrap_or(""))
+        .collect();
         let key = format!("postgres\u{0}{}", id.join("\u{0}"));
         let mut none = || -> Result<Box<dyn Remote>> { Err(Error::internal("none held")) };
         matches!(
@@ -630,12 +649,48 @@ impl Connector for Postgres {
 
     fn check(&self, o: &Options) -> Result<()> {
         port(o)?;
-        if let Some(m) = o.get("sslmode") {
-            m.parse::<SslMode>().map_err(Error::invalid_parameter)?;
+        if sslmode(o)? == SslMode::VerifyFull {
+            self.tls_for(SslMode::VerifyFull, o)?;
+        } else if o.get("tls_ca").is_some() || o.get("tls_pin").is_some() {
+            return Err(Error::invalid_parameter(
+                "tls_ca and tls_pin check the certificate: with sslmode 'verify-full' alone",
+            ));
         }
         o.number("fetch_size", 1..=1_000_000)?;
         o.number("connect_timeout", 1..=3600)?;
         crate::live::Live::of(o)?;
+        Ok(())
+    }
+
+    fn secured(&self, o: &Options) -> Option<&'static str> {
+        Some(match sslmode(o) {
+            Err(_) => "refused",
+            Ok(_) if here(o) && o.get("sslmode").is_none() => "local",
+            Ok(SslMode::VerifyFull) if o.get("tls_pin").is_some() => "pinned",
+            Ok(SslMode::VerifyFull) => "verified",
+            Ok(SslMode::Require) => "unverified",
+            Ok(SslMode::Prefer) => "if offered",
+            Ok(SslMode::Disable) => "none",
+        })
+    }
+
+    fn server_options(&self) -> &[&str] {
+        &["host", "port", "sslmode", "tls_ca", "tls_pin"]
+    }
+
+    fn check_server(&self, o: &Options, admin: bool) -> Result<()> {
+        let m = sslmode(o)?;
+        if !admin && m != SslMode::VerifyFull && !here(o) {
+            return Err(Error::insufficient_privilege(format!(
+                "sslmode '{}' to another machine: only an administrator may ask for less than \
+                 verify-full",
+                o.get("sslmode").unwrap_or_default()
+            ))
+            .with_hint(
+                "For a certificate of your own authority or making: tls_ca '<its PEM>' or \
+                 tls_pin '<its SHA-256>'.",
+            ));
+        }
         Ok(())
     }
 
@@ -1116,6 +1171,61 @@ mod tests {
             ty,
             nullable: true,
         }
+    }
+
+    /// Encrypted and checked unless an administrator says less; what is not
+    /// known to be this machine is another.
+    #[test]
+    fn how_a_link_is_secured() {
+        let p = Postgres::new(None, None);
+        let o = |o: &[(&str, &str)]| {
+            Options(
+                o.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        let pin = "ab".repeat(32);
+        for (opts, how, others) in [
+            (vec![("host", "db.internal")], "verified", true),
+            (vec![("host", "127.0.0.1.example")], "verified", true),
+            (
+                vec![("host", "db"), ("tls_pin", pin.as_str())],
+                "pinned",
+                true,
+            ),
+            (
+                vec![("host", "db"), ("sslmode", "require")],
+                "unverified",
+                false,
+            ),
+            (
+                vec![("host", "db"), ("sslmode", "prefer")],
+                "if offered",
+                false,
+            ),
+            (vec![("host", "db"), ("sslmode", "disable")], "none", false),
+            (vec![("host", "127.0.0.1")], "local", true),
+            (vec![("host", "[::1]")], "local", true),
+            (vec![("host", "/var/run/postgresql")], "local", true),
+            (
+                vec![("host", "localhost"), ("sslmode", "disable")],
+                "none",
+                true,
+            ),
+        ] {
+            let o = o(&opts);
+            p.check(&o).unwrap();
+            assert_eq!(p.secured(&o), Some(how), "{opts:?}");
+            p.check_server(&o, true).unwrap();
+            let r = p.check_server(&o, false);
+            assert_eq!(r.is_ok(), others, "{opts:?}");
+            if let Err(e) = r {
+                assert_eq!(e.code, "42501");
+            }
+        }
+        let e = p.check(&o(&[("sslmode", "require"), ("tls_pin", &pin)]));
+        assert_eq!(e.unwrap_err().code, "22023");
     }
 
     #[test]
