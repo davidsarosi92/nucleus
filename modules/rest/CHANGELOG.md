@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-27 (preview)
+
 - Serves the tables of `public`: a table in another schema (§M30 A3) has
   no path.
 - Views of `public` (§M30 A9) are served.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-27 (preview)
+
+- Built against nucleus 0.5.0 (its crates' requirements raised).
+
 ## 0.1.1 — 2026-12-24 (preview)
 
 - `on_interrupt`: a call each time the process is asked to stop, which

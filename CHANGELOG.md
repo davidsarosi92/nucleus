@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-27 (preview)
+
+- Something a release before 0.5.0 would miss (a view, a schema, a function,
+  a trigger, a schedule, a deferrable foreign key, …) raises its database to
+  level 2 when it is first made: 0.4.9 refuses that database from then on,
+  where it would have written its tables without running their triggers.  A
+  database without such things is still opened by 0.4.9.  A cluster takes
+  them once it is finalized (its level 3; `docs/upgrading.md`).
 - Partial indexes (§M30 A1): `CREATE [UNIQUE] INDEX … WHERE p`, unique
   among the rows `p` holds for alone, used where a query's conditions
   imply `p`, an arbiter of `ON CONFLICT (…) WHERE p`;

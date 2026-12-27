@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-27 (preview)
+
+- With the Java driver 0.2.4, which refuses a server that never proved it
+  knows the password.
+
 ## 0.1.3 — 2026-12-24 (preview)
 
 - On the Java driver 0.2.3 (`Statement.cancel()`, an array's and an

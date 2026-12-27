@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## 0.1.6 — 2026-12-27 (preview)
+
 - Fixed (security): a server that asked for the password and never proved
   it knows it was taken for the real one.  It is refused now (RFC 5802).
   Which server it is, is for TLS to say.
+- The database in the process is nucleus 0.5.0.
 
 ## 0.1.5 — 2026-12-24 (preview)
 

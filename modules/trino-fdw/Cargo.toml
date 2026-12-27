@@ -14,15 +14,15 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.5.0", path = "../../crates/sql" }
 nucleus-sql-fdw = { version = "0.1.0", path = "../sql-fdw" }
-nucleus-client = { version = "0.4.0", path = "../../crates/client" }
+nucleus-client = { version = "0.5.0", path = "../../crates/client" }
 
 [dev-dependencies]
-nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
-nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
-nucleus-testkit = { version = "0.4.0", path = "../../crates/testkit" }
-nucleus-tls-client = { version = "0.1.1", path = "../tls-client" }
+nucleus-kv = { version = "0.5.0", path = "../../crates/kv" }
+nucleus-platform = { version = "0.5.0", path = "../../crates/platform" }
+nucleus-testkit = { version = "0.5.0", path = "../../crates/testkit" }
+nucleus-tls-client = { version = "0.2.0", path = "../tls-client" }
 
 [lints.rust]
 unsafe_code = "forbid"

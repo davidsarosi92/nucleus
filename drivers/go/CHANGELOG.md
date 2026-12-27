@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-27 (preview)
+
 - The Go driver (nucleus PLAN.md §M30 B2): nucleus's protocol (version 17;
   servers down to version 7) in Go, no dependencies outside the standard
   library.

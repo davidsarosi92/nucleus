@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-27 (preview)
+
 - AWS-LC's cryptography (aws-lc-rs) in place of ring's (§M30 A13).
 
 ## 0.1.3 — 2026-12-21 (preview)

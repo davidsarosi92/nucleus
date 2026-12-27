@@ -9,29 +9,36 @@ Which versions of nucleus's parts work together, in this tree (PLAN.md
 drivers of each release tested against the oldest and the newest server
 they claim (CI).
 
-## The server — 0.4.9
+## The server — 0.5.0
 
 |  | version |
 |---|---|
-| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.9 |
+| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.5.0 |
 | The client protocol (ncp; `crates/wire`) | speaks 1–18 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
 | A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29) | opens 1–2, a new one at 1 |
-| A cluster's level (the same file; what its nodes alone write) | reads up to 2, a new one at 2 |
+| A cluster's level (the same file; what its nodes alone write) | reads up to 3, a new one at 3 |
 
 A database keeps its level: the newest formats it may be written in.  Each
 new version of a format, a Raft command or a message between nodes is
 behind a gate, written only once the level reaches it — raised by
-finalization, until when the release before still opens the database:
+finalization, or, for a gate above the level of a new database, when
+what it guards is first made (from 0.5.0: a view, schema, domain,
+composite type, function, trigger or schedule, a deferrable or unvalidated
+foreign key, a role's setting, a token held to databases, a second
+database); until then the release before still opens the database:
 
-No gate yet: level 1 is the first release's formats; level 2 is a server's that made a second database (`CREATE DATABASE`, 0.5.0), which a release before refuses.
+| gate | level | kind | formats |
+|---|---|---|---|
+| `sql-objects` | 2 | persisted | tables, tokens |
 
 A cluster has a level of its own, raised once every node runs a release
 that reads it; its nodes' databases stay at theirs:
 
 | gate | level | kind | formats |
 |---|---|---|---|
+| `cluster-sql-objects` | 3 | persisted | tables, tokens |
 | `cluster-collect` | 2 | persisted | range state |
 
 Each format a database or its WAL keeps (`disk`) or a cluster's nodes
@@ -97,44 +104,44 @@ extension API it is written for.
 | module | version | extension API | with this server |
 |---|---|---|---|
 | `announce` | 0.1.0 | 1 | yes |
-| `aws` | 0.1.3 | 1 | yes |
-| `aws-kms` | 0.1.3 | 1 | yes |
-| `azure-kv` | 0.1.3 | 1 | yes |
+| `aws` | 0.1.4 | 1 | yes |
+| `aws-kms` | 0.1.4 | 1 | yes |
+| `azure-kv` | 0.1.4 | 1 | yes |
 | `clickhouse-fdw` | 0.1.0 | 1 | yes |
-| `confidential` | 0.1.2 | 1 | yes |
-| `console` | 0.1.5 | 1 | yes |
-| `embeddings` | 0.1.3 | 1 | yes |
-| `files` | 0.1.3 | 1 | yes |
-| `gcp-kms` | 0.1.3 | 1 | yes |
-| `graphql` | 0.1.3 | 1 | yes |
-| `grpc` | 0.1.3 | 1 | yes |
-| `http` | 0.1.2 | 1 | yes |
-| `http-serve` | 0.1.4 | 1 | yes |
-| `ldap` | 0.1.4 | 1 | yes |
-| `local-models` | 0.1.3 | 1 | yes |
-| `mcp` | 0.1.3 | 1 | yes |
-| `mongo-compat` | 0.1.5 | 1 | yes |
+| `confidential` | 0.1.3 | 1 | yes |
+| `console` | 0.1.6 | 1 | yes |
+| `embeddings` | 0.1.4 | 1 | yes |
+| `files` | 0.1.4 | 1 | yes |
+| `gcp-kms` | 0.1.4 | 1 | yes |
+| `graphql` | 0.1.4 | 1 | yes |
+| `grpc` | 0.1.4 | 1 | yes |
+| `http` | 0.1.3 | 1 | yes |
+| `http-serve` | 0.1.5 | 1 | yes |
+| `ldap` | 0.1.5 | 1 | yes |
+| `local-models` | 0.1.4 | 1 | yes |
+| `mcp` | 0.1.4 | 1 | yes |
+| `mongo-compat` | 0.1.6 | 1 | yes |
 | `mysql-fdw` | 0.1.0 | 1 | yes |
-| `ncp-fdw` | 0.1.2 | 1 | yes |
-| `ndjson` | 0.1.4 | 1 | yes |
+| `ncp-fdw` | 0.2.0 | 1 | yes |
+| `ndjson` | 0.1.5 | 1 | yes |
 | `odbc-fdw` | 0.1.0 | 1 | yes |
-| `oidc` | 0.1.3 | 1 | yes |
-| `otlp` | 0.1.3 | 1 | yes |
-| `pg-compat` | 0.1.6 | 1 | yes |
-| `pg-fdw` | 0.1.2 | 1 | yes |
-| `pkcs11` | 0.1.3 | 1 | yes |
-| `prometheus` | 0.1.3 | 1 | yes |
-| `rest` | 0.1.3 | 1 | yes |
-| `s3` | 0.1.3 | 1 | yes |
-| `service` | 0.1.0 | 1 | yes |
-| `signals` | 0.1.1 | 1 | yes |
+| `oidc` | 0.1.4 | 1 | yes |
+| `otlp` | 0.1.4 | 1 | yes |
+| `pg-compat` | 0.1.7 | 1 | yes |
+| `pg-fdw` | 0.2.0 | 1 | yes |
+| `pkcs11` | 0.1.4 | 1 | yes |
+| `prometheus` | 0.1.4 | 1 | yes |
+| `rest` | 0.1.4 | 1 | yes |
+| `s3` | 0.1.4 | 1 | yes |
+| `service` | 0.1.1 | 1 | yes |
+| `signals` | 0.1.2 | 1 | yes |
 | `sql-fdw` | 0.1.0 | 1 | yes |
 | `sqlserver-fdw` | 0.1.0 | 1 | yes |
-| `tls` | 0.1.6 | 1 | yes |
-| `tls-client` | 0.1.1 | 1 | yes |
+| `tls` | 0.2.0 | 1 | yes |
+| `tls-client` | 0.2.0 | 1 | yes |
 | `trino-fdw` | 0.1.0 | 1 | yes |
-| `vault-transit` | 0.1.3 | 1 | yes |
-| `web` | 0.1.5 | 1 | yes |
+| `vault-transit` | 0.1.4 | 1 | yes |
+| `web` | 0.1.6 | 1 | yes |
 
 ## Drivers
 
@@ -143,17 +150,17 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.4.9 | 18 | protocol 18 | — |
-| Python | 0.3.3 | 17 | protocol 17 | this release's (store 1–4) |
-| Django backend | 0.2.3 | 17 | protocol 17 | — |
-| JavaScript / TypeScript | 0.1.5 | 17 | protocol 17 | this release's (store 1–4) |
-| Java | 0.2.3 | 17 | protocol 17 | — |
-| Hibernate dialect | 0.1.3 | 17 | protocol 17 | — |
-| Android | 0.2.3 | 17 | protocol 17 | this release's (store 1–4) |
-| C | 0.1.2 | 17 | protocol 17 | — |
-| C++ | 0.1.2 | 17 | protocol 17 | — |
-| Swift | 0.1.3 | 17 | protocol 17 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.3 | 17 | protocol 17 | — |
+| Rust (`nucleus-client`) | 0.5.0 | 18 | protocol 18 | — |
+| Python | 0.3.4 | 17 | protocol 17 | this release's (store 1–4) |
+| Django backend | 0.2.4 | 17 | protocol 17 | — |
+| JavaScript / TypeScript | 0.1.6 | 17 | protocol 17 | this release's (store 1–4) |
+| Java | 0.2.4 | 17 | protocol 17 | — |
+| Hibernate dialect | 0.1.4 | 17 | protocol 17 | — |
+| Android | 0.2.4 | 17 | protocol 17 | this release's (store 1–4) |
+| C | 0.2.0 | 17 | protocol 17 | — |
+| C++ | 0.1.3 | 17 | protocol 17 | — |
+| Swift | 0.2.0 | 17 | protocol 17 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.4 | 17 | protocol 17 | — |
 | .NET | 0.1.0 | 17 | protocol 17 | — |
 | Go | 0.1.0 | 17 | protocol 17 | — |
 

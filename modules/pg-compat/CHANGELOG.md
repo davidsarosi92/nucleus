@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.7 — 2026-12-27 (preview)
+
 - `jsonb[]`, `uuid[]` and the arrays of the other registered types, by
   PostgreSQL's oids, in text and in binary; `json[]` taken as `jsonb[]`.
 - `pg_index.indpred` and `pg_get_indexdef` show a partial index's

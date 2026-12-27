@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-27 (preview)
+
+- Built against nucleus 0.5.0 (its crates' requirements raised).
+
 ## 0.1.2 — 2026-12-21 (preview)
 
 - A test fixed: the CMS envelope's tampering check changed the content's

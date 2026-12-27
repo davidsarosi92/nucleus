@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.6 — 2026-12-27 (preview)
+
+- Built against nucleus 0.5.0 (its crates' requirements raised).
+
 ## 0.1.5 — 2026-12-24 (preview)
 
 - A statement over the WebSocket `/ncp` is stopped when its client is

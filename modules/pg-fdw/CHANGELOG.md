@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-27 (preview)
+
 - `UPDATE … SET n = n + 1` and `SET a = b`, computed there; `RETURNING`.
 - `IMPORT FOREIGN SCHEMA` of a schema that is not there: `3F000`.
 - `uuid[]`, `json[]` and `jsonb[]` columns come as arrays (they came as

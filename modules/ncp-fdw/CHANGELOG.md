@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-27 (preview)
+
 - `IMPORT FOREIGN SCHEMA` of any schema of a server of 0.5.0 on, not
   `public` alone (§M30 A3).
 - `IMPORT FOREIGN SCHEMA` imports views too (§M30 A9).

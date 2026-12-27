@@ -48,7 +48,7 @@ In Xcode: *File › Add Package Dependencies…*, with
 `https://github.com/davidsarosi92/nucleus-swift`.  In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/davidsarosi92/nucleus-swift", from: "0.1.3")
+.package(url: "https://github.com/davidsarosi92/nucleus-swift", from: "0.2.0")
 // …and in the target's dependencies, one or both:
 .product(name: "Nucleus", package: "nucleus-swift"),
 .product(name: "NucleusEmbedded", package: "nucleus-swift"),

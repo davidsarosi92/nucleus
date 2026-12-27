@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-tls-client"
 description = "TLS for nucleus's Rust client, over rustls (MIT, as the client is)"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -15,7 +15,7 @@ extension-api = 1
 
 # The client alone: no crate of the database's.
 [dependencies]
-nucleus-client = { version = "0.4.0", path = "../../crates/client" }
+nucleus-client = { version = "0.5.0", path = "../../crates/client" }
 # TLS 1.2 and 1.3, with AWS-LC's cryptography: post-quantum key agreement
 # (X25519MLKEM768), a C compiler for the target, no OpenSSL.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.6 — 2026-12-27 (preview)
+
 - Tables in another schema than `public` are listed with it (§M30 A3).
 - Views are listed beside the tables (§M30 A9).
 

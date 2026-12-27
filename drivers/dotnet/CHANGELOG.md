@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-27 (preview)
+
 - 0.1.0, the first version: an ADO.NET provider for nucleus over its own
   protocol (version 17; servers that speak version 12 or later), for
   .NET 8 and later, without dependencies.

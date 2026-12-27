@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-27 (preview)
+
+- The engine is nucleus 0.5.0: schemas, views, functions, triggers, row locks,
+  composite types, domains and ranges (the repository's CHANGELOG).
+
 ## 0.4.9 — 2026-12-24 (preview)
 
 - An idle session ended from another by `nc_end_session` goes at once,

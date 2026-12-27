@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-27 (preview)
+
 - `Kept`: requests on a connection the caller made, one after another
   (`Stream::again`) — for the connectors of other systems (§M30 A15).
 - Post-quantum key agreement (X25519MLKEM768) with whoever has it, X25519

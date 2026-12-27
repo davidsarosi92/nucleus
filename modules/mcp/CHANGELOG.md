@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-27 (preview)
+
 - Tables in another schema than `public` are listed, described, sampled
   and summarized as `schema.table` (§M30 A3).
 - Views (§M30 A9): `list_tables` has `views`, `describe_table` describes

@@ -14,12 +14,12 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.5.0", path = "../../crates/sql" }
 # The `Tls` trait, how a certificate is checked, a connection's steps: TLS
 # itself is a module's (`nucleus-tls-client`).
-nucleus-client = { version = "0.4.0", path = "../../crates/client" }
+nucleus-client = { version = "0.5.0", path = "../../crates/client" }
 # The address guard (`is_public`).
-nucleus-http = { version = "0.1.0", path = "../http" }
+nucleus-http = { version = "0.1.3", path = "../http" }
 
 [lints.rust]
 unsafe_code = "forbid"

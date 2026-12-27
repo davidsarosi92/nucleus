@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.6 — 2026-12-27 (preview)
+
 - Collections are those of schema `public`, whatever schemas there are
   (§M30 A3).
 

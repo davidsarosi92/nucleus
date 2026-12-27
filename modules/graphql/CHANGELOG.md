@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-27 (preview)
+
 - Serves the tables of `public`: a table in another schema (§M30 A3) is
   not in the GraphQL schema.
 - The row a foreign key not validated (`NOT VALID`, §M30 A4) leads to may
