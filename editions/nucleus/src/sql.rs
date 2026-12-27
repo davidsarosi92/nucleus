@@ -1615,6 +1615,10 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             encryption.clone(),
         )))
         .expect("the clickhouse-fdw module registers");
+        r.add_connector(std::sync::Arc::new(nucleus_odbc_fdw::connector(
+            encryption.clone(),
+        )))
+        .expect("the odbc-fdw module registers");
         r.add_connector(std::sync::Arc::new(nucleus_sqlserver_fdw::connector(
             encryption.clone(),
         )))

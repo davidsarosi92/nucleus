@@ -62,6 +62,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - SQL Server's tables as foreign tables (§M30 A15): the foreign data wrapper
   `sqlserver` (2019 or later), read and written in one transaction with the
   local one's, encrypted from the first byte where the server can.
+- Whatever has an ODBC driver as foreign tables (§M30 A15): the foreign data
+  wrapper `odbc`, through the bridge `nucleus-odbc`, a program of its own
+  with an archive of its own, which loads the drivers and opens only the
+  sources its configuration names.
 - How links to other systems are secured is one option, `tls` = `verify`
   (the default), `unverified` or `off`, the last two an administrator's;
   `foreign_tls` = `any`, `encrypted` or `verified` is the least the server

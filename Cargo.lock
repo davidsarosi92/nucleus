@@ -930,6 +930,7 @@ dependencies = [
  "nucleus-mysql-fdw",
  "nucleus-ncp-fdw",
  "nucleus-ndjson",
+ "nucleus-odbc-fdw",
  "nucleus-oidc",
  "nucleus-otlp",
  "nucleus-pg-compat",
@@ -1249,6 +1250,35 @@ dependencies = [
  "nucleus-platform",
  "nucleus-server",
  "nucleus-sql",
+]
+
+[[package]]
+name = "nucleus-odbc"
+version = "0.4.9"
+dependencies = [
+ "nucleus-client",
+ "nucleus-kv",
+ "nucleus-odbc-fdw",
+ "nucleus-platform",
+ "nucleus-server",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls",
+ "rcgen",
+]
+
+[[package]]
+name = "nucleus-odbc-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-sql",
+ "nucleus-sql-fdw",
+ "nucleus-testkit",
+ "nucleus-tls-client",
 ]
 
 [[package]]

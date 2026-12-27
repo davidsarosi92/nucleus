@@ -58,6 +58,7 @@ nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.1.0", path = "modules/pg-fdw" }
 nucleus-ncp-fdw = { version = "0.1.0", path = "modules/ncp-fdw" }
 nucleus-sqlserver-fdw = { version = "0.1.0", path = "modules/sqlserver-fdw" }
+nucleus-odbc-fdw = { version = "0.1.0", path = "modules/odbc-fdw" }
 nucleus-sql-fdw = { version = "0.1.0", path = "modules/sql-fdw" }
 nucleus-clickhouse-fdw = { version = "0.1.0", path = "modules/clickhouse-fdw" }
 nucleus-trino-fdw = { version = "0.1.0", path = "modules/trino-fdw" }

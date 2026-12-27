@@ -780,7 +780,9 @@ jobs:
       - name: Foreign tables of other systems' servers (§M30 A15)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         timeout-minutes: 25
-        run: scripts/foreign-test.sh -- --target ${{ matrix.target }}
+        run: |
+          sudo apt-get install -y unixodbc odbc-postgresql libsqliteodbc
+          scripts/foreign-test.sh mysql clickhouse trino odbc -- --target ${{ matrix.target }}
       - uses: actions/setup-node@v5
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
@@ -803,6 +805,7 @@ jobs:
           printf '%s\n' "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
           "$USERPROFILE/.dotnet/tools/wix" extension add --global WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Package, unpack, run
+        timeout-minutes: 45
         if: matrix.test
         run: |
           # The SELinux policy (gh #52): its module built against RHEL 8's
@@ -827,7 +830,15 @@ jobs:
             esac
             ls -R unpacked | head -20
             top=$(ls unpacked)
-            [ "$top" = "nucleus-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" ] || { echo "bad top directory: $top"; exit 1; }
+            v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            # The bridge to ODBC drivers, an archive of its own.
+            case $f in
+              dist/nucleus-odbc-*)
+                [ "$top" = "nucleus-odbc-$v" ] || { echo "bad top directory: $top"; exit 1; }
+                "unpacked/$top/bin/nucleus-odbc" --check "unpacked/$top/nucleus-odbc.conf" | grep -q '^source erp'
+                continue ;;
+            esac
+            [ "$top" = "nucleus-$v" ] || { echo "bad top directory: $top"; exit 1; }
             case $f in
               *-d-os-*)
                 grep -q '^link=bin/nucleus /bin/nucleus' "unpacked/$top/.dos-app"
@@ -847,6 +858,7 @@ jobs:
       # §M14.17 E1: installed from the packages as a user would — the
       # install scripts against the sums, the .deb, the .rpm, the image.
       - name: Install from the packages
+        timeout-minutes: 45
         if: matrix.test && (contains(matrix.target, 'x86_64-unknown-linux-musl') || contains(matrix.target, 'aarch64-unknown-linux-musl') || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc')
         run: |
           (cd dist && if command -v sha256sum >/dev/null; then sha256sum *; else shasum -a 256 *; fi > SHA256SUMS && cat SHA256SUMS)
@@ -906,5 +918,5 @@ jobs:
             # removal, the dialog's settings.
             *-windows-*)
               scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus.exe"
-              scripts/msi-test.sh "$(ls dist/*.msi)" "$(ls dist/*-windows-*.zip)" ;;
+              scripts/msi-test.sh "$(ls dist/*.msi)" "$(ls dist/nucleus-[0-9]*-windows-*.zip)" ;;
           esac

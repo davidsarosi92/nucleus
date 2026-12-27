@@ -6,8 +6,11 @@
 # Docker on free ports of this machine, one system after the other, each
 # removed at its end.
 #
-#   scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [-- cargo test's arguments]
+#   scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [odbc] [-- cargo test's arguments]
 #
+# ODBC (the bridge, and PostgreSQL's and SQLite's drivers) runs only when
+# named: it needs unixODBC and the two on this machine (Debian: unixodbc
+# odbc-postgresql libsqliteodbc; Homebrew: unixodbc psqlodbc sqliteodbc).
 # SQL Server runs only when named, and only for who has read Microsoft's
 # terms for its image and says so: ACCEPT_EULA=Y (the free Developer
 # edition, for development and tests).
@@ -143,13 +146,39 @@ CONF
   done
 }
 
+# library NAME…: the first of these files among the system's libraries.
+library() {
+  for n in "$@"; do
+    for d in /usr/lib/*/odbc /usr/lib64 /usr/lib /opt/homebrew/lib /usr/local/lib; do
+      if [ -e "$d/$n" ]; then
+        echo "$d/$n"
+        return
+      fi
+    done
+  done
+  echo "no ODBC driver $1 on this machine" >&2
+  return 1
+}
+
+odbc() {
+  pg=$(library psqlodbcw.so) || exit 1
+  lite=$(library libsqlite3odbc.dylib libsqlite3odbc.so) || exit 1
+  start postgres "${POSTGRES_IMAGE:-postgres:17}" --tmpfs /var/lib/postgresql/data \
+    -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=$password
+  ready "$name" docker exec "$name" psql -h 127.0.0.1 -U postgres -c 'SELECT 1'
+  at=$(port "$name" 5432)
+  NUCLEUS_ODBC="postgres|postgres|$password|DRIVER=$pg;SERVER=127.0.0.1;PORT=${at##*:};DATABASE=postgres
+sqlite|x|x|DRIVER=$lite;Database=$work/odbc.sqlite" \
+    cargo test -p nucleus-odbc "$@"
+}
+
 systems=""
 while [ $# -gt 0 ]; do
   case $1 in
-    mysql | clickhouse | trino | sqlserver) systems="$systems $1" ;;
+    mysql | clickhouse | trino | sqlserver | odbc) systems="$systems $1" ;;
     --) shift && break ;;
     *)
-      echo "usage: scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [-- arguments]" >&2
+      echo "usage: scripts/foreign-test.sh [mysql] [clickhouse] [trino] [sqlserver] [odbc] [-- arguments]" >&2
       exit 2
       ;;
   esac

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Dávid Sárosi
 # SPDX-License-Identifier: AGPL-3.0-only
 """What nucleus's packages are built from (PLAN.md §M28): the crates
-compiled into what is shipped — `nucleus` and `ncsql` (nucleus-cli),
+compiled into what is shipped — `nucleus` and `ncsql` (nucleus-cli), `nucleus-odbc`,
 the embedded library (nucleus-embedded), d-os's `nucleus-settings` —
 on every target, their licences' texts, a bill of materials, and a
 check of every dependency's licence.
@@ -29,7 +29,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SHIPPED = ["nucleus-cli", "nucleus-embedded", "nucleus-dos-settings"]
+SHIPPED = ["nucleus-cli", "nucleus-embedded", "nucleus-dos-settings", "nucleus-odbc"]
 # Licences a dependency may be under (an expression's OR needs one of
 # them, AND all): permissive, compatible with AGPL-3.0-only and with the
 # drivers' MIT (CLAUDE.md: MIT, BSD, Apache-2.0, zlib, ISC), and these

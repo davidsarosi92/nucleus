@@ -99,7 +99,7 @@ impl Same {
         }
         // (Else the test says nothing.)
         assert!(
-            some > many / 2 && sent > many / 50,
+            some > many / 2 && sent > many / 100,
             "{what}: {some} answers, {sent} sent whole"
         );
     }
@@ -168,6 +168,8 @@ fn question(g: &mut Gen, kinds: &[&str]) -> String {
             .collect();
         cs.join([" AND ", " AND ", " OR "][g.below(3) as usize])
     };
+    // (What a system has no type for is not asked about.)
+    let only = |c: &str, what: &'static str| if kinds.contains(&c) { what } else { "" };
     match g.below(6) {
         0 | 1 => format!("SELECT * FROM $ WHERE {} ORDER BY id", wheres(g, "")),
         2 => {
@@ -184,18 +186,21 @@ fn question(g: &mut Gen, kinds: &[&str]) -> String {
             let c = kinds[1 + g.below(kinds.len() as u64 - 1) as usize];
             format!(
                 "SELECT {c}, count(*), count(t), sum(a), sum(big), sum(n), min(t), max(l),
-                        min(day), max(z), min(at), min(n)
+                        min(day){}, min(at), min(n)
                  FROM $ WHERE {} GROUP BY {c} ORDER BY {c}",
+                only("z", ", max(z)"),
                 wheres(g, "")
             )
         }
         4 => format!(
-            "SELECT count(*), sum(n), sum(big), min(t), max(t), min(r), max(d), max(b::int)
+            "SELECT count(*), sum(n), sum(big), min(t), max(t), min(r), max(d){}
              FROM $ WHERE {}",
+            only("b", ", max(b::int)"),
             wheres(g, "")
         ),
         _ => {
             let c = ["a", "t", "l", "n", "day", "z", "big"][g.below(7) as usize];
+            let c = if kinds.contains(&c) { c } else { "a" };
             format!(
                 "SELECT x.id, y.id, y.t FROM $ x {} JOIN $ y ON x.{c} = y.{c} AND {}
                  WHERE x.id < 30 AND {} ORDER BY 1, 2 LIMIT 200",

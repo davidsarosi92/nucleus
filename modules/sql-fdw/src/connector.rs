@@ -122,7 +122,11 @@ impl<D: Dialect> Connector for Sql<D> {
     }
 
     fn secured(&self, o: &Options) -> Option<&'static str> {
-        Some(link::secured(o))
+        Some(match link::secured(o) {
+            // (How it goes on from there is not known here.)
+            "verified" | "pinned" | "local" if self.dialect.beyond() => "bridged",
+            how => how,
+        })
     }
 
     fn server_options(&self) -> &[&str] {
@@ -171,7 +175,10 @@ impl<D: Dialect> Connector for Sql<D> {
         let name = |i: usize| self.dialect.ident(&cols[i].name);
         match dialect::condition(&self.dialect, c, cols, &name) {
             Some(_) => Support::Exact,
-            None => Support::No,
+            None => match dialect::narrowed(&self.dialect, c, cols, &name) {
+                Some(_) => Support::Inexact,
+                None => Support::No,
+            },
         }
     }
 

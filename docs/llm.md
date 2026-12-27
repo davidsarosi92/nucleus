@@ -450,7 +450,7 @@ a schema's table, not a database's.
 A role's sessions begin with `ALTER ROLE r [IN DATABASE d] SET name =
 value`; a token is held to a database by `CREATE TOKEN … IN DATABASE d`.
 **Another server's database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
-nucleus | postgres | mysql | sqlserver | clickhouse | trino OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
+nucleus | postgres | mysql | sqlserver | clickhouse | trino | odbc OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
 r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
 FROM SERVER s INTO local`.  The link is encrypted and the certificate
 checked; for one of your own making give `tls_ca '<PEM>'` or `tls_pin

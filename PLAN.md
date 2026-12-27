@@ -23654,12 +23654,23 @@ has the feature), DOCS, changelog.
     ends the whole transaction, so the column's type is asked for as the
     statement is compiled; one column twice in `ORDER BY` is refused.  Not
     done: Windows's and Entra's logins, `LIKE` sent, bulk loads;
-  - *Oracle, DB2 and whatever else has an ODBC driver:* a program of its
-    own, the bridge, which loads the vendor's driver, installed by whoever
-    uses it.  A driver that fails takes the bridge with it, not the
-    database, and the engine keeps `unsafe_code = "forbid"`.  Which drivers
-    and sources it opens is an administrator's to say.  How the driver
-    secures its own link the bridge cannot see: `secured` says so.
+  - *Oracle, DB2 and whatever else has an ODBC driver:* ✅ 2026-12-27, but
+    for Oracle's and DB2's own servers, not tried yet (their licences are
+    the owner's to accept).  `editions/odbc` (`nucleus-odbc`), the bridge, a
+    program of its own that loads the vendor's driver, and
+    `modules/odbc-fdw`, its client.  One process for each connection: a
+    driver that falls takes that alone with it (PostgreSQL's processes, for
+    the same reason), and the engine keeps `unsafe_code = "forbid"`; the
+    bridge has it in one file.  Which sources it opens is an
+    administrator's to say; how a driver secures its own link nobody here
+    sees: `secured` is `bridged`, `foreign_tls` refuses it.  A statement goes
+    to the bridge with names and constants in marks: the first quoted as the
+    source says, the others bound as parameters.  Tried through unixODBC
+    with PostgreSQL's driver (600 random questions, no answer different) and
+    SQLite's.  What was learnt: PostgreSQL's driver takes the braces around
+    a user for a part of the name, so a `;` in a password is refused unless
+    the administrator says the driver knows braces.  Not done: rows fetched
+    in blocks, many rows in one `INSERT`, sums sent;
   *Later, not in 0.5.0:* DuckDB's own file format.  It has no server;
   Parquet files go both ways today.
 

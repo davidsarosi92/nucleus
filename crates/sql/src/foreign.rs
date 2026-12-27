@@ -1625,10 +1625,15 @@ fn secured_enough(txn: &dyn KvTxn, how: Option<&str>, to: &str) -> Result<()> {
         "the link to {to} is not secured enough: {whose} setting {LEAST} is {}",
         if least == 2 { "verified" } else { "encrypted" }
     ))
-    .with_hint(
-        "ALTER SERVER … OPTIONS (SET tls 'verify'), with tls_ca or tls_pin for a certificate of \
-         your own.",
-    ))
+    .with_hint(match how {
+        Some("bridged") => {
+            "A driver makes its own link beyond the bridge: how it is secured is not known here."
+        }
+        _ => {
+            "ALTER SERVER … OPTIONS (SET tls 'verify'), with tls_ca or tls_pin for a certificate \
+             of your own."
+        }
+    }))
 }
 
 /// The servers beyond this machine whose link is encrypted for whoever

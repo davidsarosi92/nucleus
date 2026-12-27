@@ -98,6 +98,20 @@ pub trait Dialect: Send + Sync + 'static {
         one_of(&self.exact(column, t), literals)
     }
 
+    /// A condition true of every row whose column is one of `values`, for a
+    /// type it does not [`shares`](Self::shares): rows are skipped by it
+    /// there, and tested here.
+    fn narrowed(&self, column: &str, values: &[Value], t: DataType) -> Option<String> {
+        let _ = (column, values, t);
+        None
+    }
+
+    /// Whether what is reached passes data on, over links not seen here (a
+    /// bridge).
+    fn beyond(&self) -> bool {
+        false
+    }
+
     /// `column op literal`, but for `=`.
     fn compare(&self, column: &str, op: Op, literal: &str, t: DataType) -> String {
         format!("{} {} {literal}", self.exact(column, t), op.sql())
@@ -290,6 +304,24 @@ pub fn condition<D: Dialect>(
     })
 }
 
+/// A condition that skips rows `c` is false of, which it does not decide.
+pub fn narrowed<D: Dialect>(
+    d: &D,
+    c: &Conjunct,
+    cols: &[SourceColumn],
+    name: &dyn Fn(usize) -> String,
+) -> Option<String> {
+    let t = cols.get(c.column())?.ty;
+    let values = match c {
+        Conjunct::Compare {
+            op: Op::Eq, value, ..
+        } => std::slice::from_ref(value),
+        Conjunct::In { values, .. } if !values.is_empty() => &values[..],
+        _ => return None,
+    };
+    d.narrowed(&name(c.column()), values, t)
+}
+
 /// An `ORDER BY` key; `None`: not ordered there as here.
 pub fn order<D: Dialect>(
     d: &D,
@@ -321,7 +353,11 @@ fn wheres<D: Dialect>(
     name: &dyn Fn(usize) -> String,
 ) -> Result<Vec<String>> {
     cs.iter()
-        .map(|c| condition(d, c, cols, name).ok_or_else(|| unwritten(c)))
+        .map(|c| {
+            condition(d, c, cols, name)
+                .or_else(|| narrowed(d, c, cols, name))
+                .ok_or_else(|| unwritten(c))
+        })
         .collect()
 }
 

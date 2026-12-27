@@ -20,6 +20,9 @@
 # scripts/selinux-policy.sh, its package beside the .rpm (every .rpm
 # recommends it where SELinux's targeted policy is installed):
 #                  nucleus-selinux-<version>-1.noarch.rpm
+# Linux (glibc), macOS and Windows: also the bridge to ODBC drivers
+# (editions/odbc; it loads them, which a static program cannot):
+#                  nucleus-odbc-<version>-<os>-<arch>.tar.gz or .zip
 # Every archive has one top directory, nucleus-<version>/, with bin/ inside.
 set -euo pipefail
 
@@ -35,6 +38,7 @@ cargo build --release --locked --target "$target" --bin nucleus --bin ncsql --ma
 case "$target" in
   *-linux-musl) # the d-os settings service ships in the d-os archive
     cargo build --release --locked --target "$target" --bin nucleus-settings --manifest-path "$root/Cargo.toml" ;;
+  *) cargo build --release --locked --target "$target" --bin nucleus-odbc --manifest-path "$root/Cargo.toml" ;;
 esac
 
 arch=${target%%-*}
@@ -49,9 +53,9 @@ case "$target" in
     elif [ ! -s "$NUCLEUS_SELINUX_PP" ]; then
       echo "package.sh: NUCLEUS_SELINUX_PP=$NUCLEUS_SELINUX_PP: no such module" >&2; exit 1
     fi ;;
-  *-linux-gnu)    kinds="linux" ;;
-  *-apple-darwin) kinds="macos" ;;
-  *-windows-*)    kinds="windows"; exe=nucleus.exe; shell=ncsql.exe ;;
+  *-linux-gnu)    kinds="linux odbc" ;;
+  *-apple-darwin) kinds="macos odbc" ;;
+  *-windows-*)    kinds="windows odbc"; exe=nucleus.exe; shell=ncsql.exe ;;
   *) echo "package.sh: no packaging rule for $target" >&2; exit 1 ;;
 esac
 bin="$tdir/$target/release/$exe"
@@ -260,6 +264,27 @@ SPEC
         echo "$out/nucleus-selinux-$version-1.noarch.rpm"
       fi
       rm -rf "$stage"; continue ;;
+    odbc)
+      case "$target" in *-windows-*) os=windows ;; *-apple-*) os=macos ;; *) os=linux ;; esac
+      top="nucleus-odbc-$version"
+      mkdir -p "$stage/$top/bin"
+      cp "$tdir/$target/release/nucleus-odbc${exe#nucleus}" "$stage/$top/bin/"
+      cp "$root/packaging/odbc/nucleus-odbc.conf" "$root/LICENSE" "$root/COPYRIGHT" \
+        "$root/THIRD_PARTY.md" "$root/AUTHORS" "$stage/$top/"
+      cp "$root/editions/odbc/README.md" "$crates" "$stage/$top/"
+      if [ $os = windows ]; then
+        if LC_ALL=C grep -a -q -i -E "(vcruntime|msvcp)[0-9_]*\.dll" "$stage/$top/bin/nucleus-odbc.exe"; then
+          echo "package.sh: nucleus-odbc.exe imports the Visual C++ runtime" >&2; exit 1
+        fi
+        file="$top-windows-$arch.zip"
+        (cd "$stage" && powershell -NoProfile -Command "Compress-Archive -Path '$top' -DestinationPath '$file'")
+        mv "$stage/$file" "$out/"
+      else
+        all_readable "$stage/$top"
+        file="$top-$os-$arch.tar.gz"
+        tar -C "$stage" -czf "$out/$file" "$top"
+      fi
+      rm -rf "$stage"; echo "$out/$file"; continue ;;
   esac
   mkdir -p "$stage/$name/bin"
   cp "$bin" "$tdir/$target/release/$shell" "$stage/$name/bin/"

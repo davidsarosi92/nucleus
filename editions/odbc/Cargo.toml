@@ -1,0 +1,34 @@
+[package]
+name = "nucleus-odbc"
+description = "nucleus's bridge to ODBC drivers: a program that opens the sources an administrator names, one process for each connection"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "nucleus-odbc"
+path = "src/main.rs"
+
+[dependencies]
+nucleus-odbc-fdw.workspace = true
+nucleus-server.workspace = true
+nucleus-tls.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+nucleus-client.workspace = true
+nucleus-kv.workspace = true
+nucleus-sql-fdw.workspace = true
+nucleus-platform.workspace = true
+nucleus-sql.workspace = true
+nucleus-testkit.workspace = true
+
+# (One file of it calls C, `odbc.rs`: allowed there alone.)
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

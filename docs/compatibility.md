@@ -116,6 +116,7 @@ extension API it is written for.
 | `mysql-fdw` | 0.1.0 | 1 | yes |
 | `ncp-fdw` | 0.1.2 | 1 | yes |
 | `ndjson` | 0.1.4 | 1 | yes |
+| `odbc-fdw` | 0.1.0 | 1 | yes |
 | `oidc` | 0.1.3 | 1 | yes |
 | `otlp` | 0.1.3 | 1 | yes |
 | `pg-compat` | 0.1.6 | 1 | yes |

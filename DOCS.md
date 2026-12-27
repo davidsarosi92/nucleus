@@ -67,6 +67,7 @@
 | `modules/aws-kms` | `nucleus-aws-kms` | the keyring's root key in AWS KMS (`--root-kms aws-kms:<key>`): data keys wrapped by `Encrypt`, unwrapped by `Decrypt`; a stand-in KMS for tests (`mock`) | §M14.30 |
 | `editions/nucleus` | `nucleus-cli` (binaries `nucleus`, `ncsql`) | the full edition: `nucleus kv`, `nucleus sql` / `ncsql`, `nucleus server` with every front end, `nucleus mcp` | §M6, §M12, §M14.6 ✅ |
 | `editions/embedded` | `nucleus-embedded` (a `cdylib`, `staticlib` and `rlib`) | the embedded edition: a database in memory or in a directory inside the application, its sessions over the nucleus protocol through a pipe in the process, behind a C API (`include/nucleus_embedded.h`) that Python and Node load (§11, *In the process*); for `wasm32-wasip1` the browser's, its sessions stepped (§11, *In the browser*) | §M14.23 |
+| `editions/odbc` | `nucleus-odbc` | the bridge to ODBC drivers (§8, foreign tables: the wrapper `odbc`): a program that loads a vendor's driver, a process for each connection; `unsafe` in `src/odbc.rs` alone | §M30 A15 |
 | `integrations/d-os` | `nucleus-dos-settings` (binary `nucleus-settings`) | the d-os settings service and app manifest | §M6, §M6.5 ◐ |
 | `drivers` | — | drivers for C, C++, Python, JS/TS, Java, Swift (§11); Python's platform wheel (`build_wheel.py`) and JavaScript's Node-API addon (`native/`) for the embedded edition; JavaScript's browser entry (`src/browser.ts`, the engine in WebAssembly, `wasm/build.sh`); iOS — the Swift package's `NucleusEmbedded` over `NucleusEmbedded.xcframework` (`swift/build-xcframework.sh`) — and Android, a Kotlin library (`android/`, an AAR) | §M14.8 ✅, §M14.23 |
 | `examples` | `nucleus-example` (Rust) | the quickstart in every driver's language | §M14.8 ✅ |
@@ -90,10 +91,12 @@ module from its packaged form alone (§2).
 
 Workspace-wide: Rust edition 2024, toolchain pinned in `rust-toolchain.toml`
 (rustup installs it on first use), `unsafe_code` forbidden, `missing_docs`
-warned, clippy warnings are errors in CI.  One exception to the first:
+warned, clippy warnings are errors in CI.  Two exceptions to the first:
 `nucleus-kernels` denies unsafe code instead and allows it in its
 `kernel!` macro alone, to call a kernel's copy compiled for a CPU feature
-once the CPU was found to have it (§8.5).
+once the CPU was found to have it (§8.5); and the bridge to ODBC drivers, a
+program the database is no part of, allows it in the one file that calls
+them (`editions/odbc/src/odbc.rs`).
 
 ## 2. Building and testing
 
@@ -2014,6 +2017,8 @@ PLAN.md "Packaging and install": `nucleus-<v>-linux-<arch>.tar.gz` (gnu),
 (`<arch>` `x86_64`, `aarch64`, `i386`).  Every archive has one top directory
 `nucleus-<v>/` with `bin/` (`nucleus` and `ncsql`), `LICENSE`, `COPYRIGHT`,
 `THIRD_PARTY.md`, `THIRD_PARTY_CRATES.md`, `AUTHORS`, `README.md`;
+the bridge to ODBC drivers is an archive of its own for Linux with glibc,
+macOS and Windows, `nucleus-odbc-<v>-<os>-<arch>` (§8, foreign tables);
 the d-os one adds the `.dos-app` manifest from `integrations/d-os/` (linking
 `/bin/nucleus`, `/bin/ncsql`, `/bin/nucleus-settings`).  CI packages every
 tested target, unpacks it and runs `nucleus --version` and `ncsql --help`.  `.github/workflows/
@@ -13129,6 +13134,58 @@ login's own unless given), `schema_name` a schema in it.
   only until the server restarts.
 
 > **New in 0.5.0.** The foreign data wrapper `sqlserver`.
+
+**Whatever has an ODBC driver** — Oracle, DB2, others — through a bridge:
+`nucleus-odbc`, a program with an archive of its own in each release (Linux
+with glibc, macOS, Windows).  It loads the vendor's driver, which you
+install under the vendor's terms; the database never does.  Each connection
+is a process of the bridge's: a driver that falls takes that connection with
+it and nothing else.
+
+```
+# nucleus-odbc.conf          nucleus-odbc --check FILE; nucleus-odbc FILE
+listen = 127.0.0.1:20050
+[erp]
+connection = DRIVER={Oracle 23 ODBC driver};DBQ=//db.internal:1521/ERP
+```
+
+```sql
+CREATE SERVER erp FOREIGN DATA WRAPPER odbc OPTIONS (host '127.0.0.1', dbname 'erp');
+CREATE USER MAPPING FOR reporting SERVER erp OPTIONS (user 'READER', secret 'erp_pw');
+IMPORT FOREIGN SCHEMA "SALES" FROM SERVER erp INTO public;
+```
+
+`host`, `port` (20050) and the `tls` options are the bridge's; `dbname` is
+its name for the source (required); `user` and `secret` are the source's own
+login.
+
+- *What may be opened* is whose the configuration is: the sources named
+  there, no others; a connection string never comes from the database.  A
+  password there is refused.  A user or password with a `;` or a brace is
+  refused (`28P01`) unless the source says `braces = yes`: a driver that
+  does not know braces would read options out of it.
+- *Beyond this machine* the bridge listens only with a certificate
+  (`tls-cert`, `tls-key`), and takes only encrypted links.
+- *Who hangs up*, or cancels, ends the connection's process at once; the
+  source notices as it does of any client gone.
+- *How a driver secures its own link* is not known here: `secured` is
+  `bridged`, and `foreign_tls` = `encrypted` or `verified` refuses it
+  (`42501`).  Put the bridge on the source's machine, or set the driver's own
+  encryption in its connection string.
+- *Types* are those the driver reports.  Oracle's `DATE` has a time, and is a
+  `timestamp`; what ODBC has no type for is `text`.
+- *Sent*: comparisons, `IN`, `IS [NOT] NULL`, `ORDER BY`, `GROUP BY`, `min`,
+  `max` and joins of numbers, dates and time stamps; `count`; `LIMIT`.  Texts
+  are compared here: an equality is sent only to skip rows by, and tested
+  again.  Sums are worked out here.
+- *Constants are bound* as parameters, never part of the statement's text.
+- *Transactions*: one there for the local one, at the source's own isolation
+  level (no snapshot of several reads is promised), with savepoints where it
+  has them.  A source without transactions is only read (`0A000`).  An
+  `INSERT` goes a row at a time.
+
+> **New in 0.5.0.** The foreign data wrapper `odbc`, and the program
+> `nucleus-odbc`.
 
 **How the links to other systems are secured.**  One option for all of
 them, `tls` (PostgreSQL's servers take it too, in place of `sslmode`):
