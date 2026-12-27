@@ -33,18 +33,25 @@ pf=$(cygpath -u "$(ps '$env:ProgramFiles')")
 pd=$(cygpath -u "$(ps '$env:ProgramData')")
 bin="$pf/nucleus/bin/nucleus.exe"
 
-# msiexec, waited for, its log kept (and shown when it fails).
+# msiexec, waited for (ten minutes at most), its log kept (and shown when
+# it fails).
 msiexec_() { # <log name> <msiexec arguments…>
   local name=$1; shift
   local log list="" a code
   log=$(cygpath -w "$work/$name.log")
   # A PowerShell array of the arguments ('' for a quote; one with a space
-  # in double quotes, as msiexec reads it).
+  # in double quotes, as msiexec reads it: a property's value alone,
+  # NAME="a b" — "NAME=a b" it answers with a window of its usage, /qn or
+  # not, and waits for a click).
   for a in "$@" /qn '/l*v' "$log"; do
-    case $a in *" "*) a="\"$a\"" ;; esac
+    case $a in
+      [A-Z]*=*" "*) a="${a%%=*}=\"${a#*=}\"" ;;
+      *" "*) a="\"$a\"" ;;
+    esac
     list="$list,'${a//\'/\'\'}'"
   done
-  code=$(ps "(Start-Process msiexec.exe -ArgumentList @(${list#,}) -Wait -PassThru).ExitCode")
+  code=$(ps "\$p = Start-Process msiexec.exe -ArgumentList @(${list#,}) -PassThru; \$null = \$p.Handle
+    if (\$p.WaitForExit(600000)) { \$p.ExitCode } else { \$p.Kill(); 'no code: not done in ten minutes' }")
   if [ "$code" != 0 ]; then
     echo "msi-test: msiexec $* exited $code" >&2
     { iconv -f UTF-16LE -t UTF-8 "$work/$name.log" 2>/dev/null || cat "$work/$name.log"; } |
