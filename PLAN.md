@@ -23687,6 +23687,16 @@ has the feature), DOCS, changelog.
   after the other; `RETURNING` from PostgreSQL.  Found: `OWNER TO
   CURRENT_USER` was resolved when the text was read, before the session's
   role is known; it is now when it runs (`schemas::SELF`).
+- **A17 — going back from 0.5.0.**  ✅ 2026-12-27.  The release check
+  asked for a gate above level 1 for the formats `tables` 37 and `tokens`
+  3.  Tried with 0.4.8 on a database 0.5.0 had written: it refused the
+  table with a deferrable foreign key, as meant, but wrote one that has a
+  trigger without running it.  So the gate is for all that a release before
+  would miss (`compat::SQL_OBJECTS`), and opened when the first of it is
+  made, as `CREATE DATABASE`'s, not at every database's open: one that uses
+  none of it is neither backed up nor kept from 0.4.9.  Not a backup at
+  that moment: a `CREATE VIEW` should not copy a database; the
+  documentation says to make one before.
 
 **B — drivers and distribution.**
 

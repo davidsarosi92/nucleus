@@ -4657,7 +4657,8 @@ dropping one or changing its type is refused while a column has the type
 (`0A000`), and renaming or dropping one that a check, a default, an index
 or a policy names (`2BP01`).  `nc_catalog.composites` lists the types.
 Not supported: `INSERT INTO t (home.street)`, a table's name as a type.  A
-release before 0.5.0 refuses a table that has a column of one.
+release before 0.5.0 refuses a database that has had one (its level is 2,
+§6.3).
 
 **Range types** (`rangetypes.rs`), PostgreSQL's: `int4range`, `int8range`,
 `numrange`, `daterange`, `tsrange`, `tstzrange`.
@@ -4731,8 +4732,8 @@ as `type` and the domain as `domain`.  To make one a role needs `CREATE`
 on the schema, to use one in a table or a domain `USAGE` on it, which
 everyone has until it is revoked.  A condition reads no table (`0A000`).
 Not supported: arrays of a domain, and a domain as the type of a column
-that `AS t (c type)` declares.  A release before 0.5.0 refuses a
-table that has a column of one.
+that `AS t (c type)` declares.  A release before 0.5.0 refuses
+a database that has had one (its level is 2, §6.3).
 
 **`time`**: input as `HH:MM[:SS[.f]]`, `HHMM`, `HHMMSS`, with `AM` /
 `PM`, or `allballs` (a zone after it is ignored, as PostgreSQL's `time`
@@ -7297,10 +7298,8 @@ taken away again in one transaction, is refused at the commit if an older
 row has the same broken key.
 
 > A table with a deferrable foreign key or an unvalidated constraint is
-> not readable by a release before 0.5.0, nor is a table it references
-> writable there ("unknown table definition version"): it would lose what
-> the constraint says.  Validate it, and make the key `NOT DEFERRABLE`,
-> to go back.
+> not readable by a release before 0.5.0, which refuses its database (level 2, §6.3): it would lose what
+> the constraint says.
 
 ### 8.11 System catalogs (`ncatalog`; `modules/pg-compat`)
 
@@ -13462,10 +13461,8 @@ graph is in it.
 `public`'s — so nothing stored before schemas changes by a byte — and
 `app`, U+001F, `orders` for another's; no name may contain U+001F
 (`42602`).  A schema's record is `00 2B <name>`: its owner.  A release
-before 0.5.0 opens such a database, reads and writes `public`'s tables as
-ever, and sees the others under names that hold that character, which no
-statement of its can write by accident; its checks (a foreign key from
-one of them) hold.  It knows no `USAGE`, and lists no made schema.
+before 0.5.0 refuses a database in which a schema was made (its level is
+2, §6.3).
 
 ### 8.55 Views (`views`, `binder/view_write`, §M30 A9)
 
@@ -13550,10 +13547,8 @@ tables without a key.
 
 **How it is kept.**  A view's record is `00 2C <name>`: its owner, options,
 columns, its query as written, and what each name in it stands for, which
-is all a rename changes.  A release before 0.5.0 opens such a database and
-works on its tables; it does not know the views (`42P01`), so it lets a
-table or a column they read be dropped.  Such a view fails with `42P01` or
-`42703` when it is read, is still listed, and can be dropped or replaced.
+is all a rename changes.  A release before 0.5.0 refuses
+a database in which a view was made (its level is 2, §6.3).
 
 ### 8.56 Stored functions and procedures (`routines`, §M30 A8)
 

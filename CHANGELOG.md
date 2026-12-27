@@ -34,8 +34,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `current_schema()`, `current_schemas()`, `USAGE` and `CREATE` on a
   schema, `GRANT … ON ALL TABLES | SEQUENCES IN SCHEMA`, default
   privileges per schema.  `schema_name` in the views of `nc_catalog`,
-  `nc_catalog.schemas.owner`.  A release before 0.5.0 opens such a
-  database and works on `public`'s tables; `ncsql`'s `\d`, `\dt`, `\dn`,
+  `nc_catalog.schemas.owner`.  `ncsql`'s `\d`, `\dt`, `\dn`,
   `\di` and `\fks` name the schema.  A sync shape may read a table of any
   schema.
 - The last administrator who can log in can no longer be dropped,
@@ -56,9 +55,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - `ALTER TABLE … ADD CONSTRAINT … NOT VALID` for foreign keys and checks,
   and `VALIDATE CONSTRAINT`, which holds up no writer.
   `nc_catalog.constraints` and `foreign_keys` have `is_validated`,
-  `is_deferrable`, `is_deferred`.  A release before 0.5.0 refuses a table
-  that has such a constraint, and writes to the tables it references; the
-  others it opens as before.
+  `is_deferrable`, `is_deferred`.
 - MySQL's and MariaDB's tables as foreign tables (§M30 A15): the foreign
   data wrapper `mysql`, read and written in one transaction with the local
   one's; conditions, joins, aggregates sent, texts compared as here
@@ -140,8 +137,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `UPDATE` and `DELETE` through a simple view; `nc_catalog.views` and
   `view_columns`, `ncsql`'s `\dv`, PostgreSQL's catalogs, the metadata of
   the JDBC, .NET and Django drivers, GraphQL, REST, gRPC, MCP and
-  `codegen`.  A release before 0.5.0 opens such a database, without the
-  views.
+  `codegen`.
 - Set-returning functions in the select list (§M30 A9): `SELECT id,
   unnest(tags) FROM t`, `generate_series`, `json_array_elements`, …, with
   PostgreSQL's meaning: side by side, after grouping, before `DISTINCT`.
@@ -154,8 +150,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Domains (§M30 A6): `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`,
   `COMMENT ON DOMAIN`: a type with `NOT NULL`, `DEFAULT` and `CHECK`
   conditions, held by every write and cast; `nc_catalog.domains`,
-  `nc_catalog.columns.domain`, `information_schema.domains`.  A release
-  before 0.5.0 refuses a table that has a column of one.
+  `nc_catalog.columns.domain`, `information_schema.domains`.
 - `PREPARE`, `EXECUTE`, `DEALLOCATE` (§M30 A7), `EXPLAIN EXECUTE`,
   `nc_catalog.prepared_statements`.
 - Advisory locks (§M30 A7): `nc_advisory_lock` and its family (`_shared`,
@@ -225,8 +220,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Composite types (§M30 A6): `CREATE TYPE … AS (…)`, `(value).field`,
   `(value).*`, `SET column.field = …`, `ALTER TYPE … ADD | DROP | ALTER |
   RENAME ATTRIBUTE`, arrays of them, JSON objects of their fields;
-  `nc_catalog.composites`.  A release before 0.5.0 refuses a table that has
-  a column of one.
+  `nc_catalog.composites`.
 - `ALTER TYPE … RENAME TO | SET SCHEMA | OWNER TO`, of enums too, and
   `ALTER SCHEMA … RENAME` with types in it.
 - Fixed: `SET column[i] = …` in `ON CONFLICT DO UPDATE` and `UPDATE …
@@ -267,8 +261,7 @@ release's notes list what changed in them (`scripts/compat.py release`).
   ALL`: what a role's sessions begin with; `nc_catalog.role_settings`,
   `pg_db_role_setting`, `pg_roles.rolconfig`.
 - `CREATE TOKEN … IN DATABASE d[, …]`: a token enters and reads those
-  alone; `nc_catalog.tokens.databases`.  A release before 0.5.0 refuses
-  every token of a server that has such a one.
+  alone; `nc_catalog.tokens.databases`.
 - Security: a role renamed kept its memberships without their `WHEN`
   conditions, so that they held for every connection.  Now with them.  It
   concerns every release with `GRANT … WHEN`: look at
