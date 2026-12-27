@@ -164,12 +164,12 @@ pub fn password_method(config: &Config, kv: &dyn Kv, user: &str) -> &'static str
 
 /// The name a client gives for the database: `nucleus` (or `main`, or
 /// none) the main one, another a database of the server (PLAN.md §M30
-/// A11) or a branch of the main one (§M14.13) — `3D000` when there is
-/// neither.
+/// A11), a branch of the main one (§M14.13), or `shop@dev`, branch `dev` of
+/// database `shop` — `3D000` when there is none.
 pub const DATABASE_NAME: &str = "nucleus";
 
 /// The database a client names ([`DATABASE_NAME`]): `kv`, the server's
-/// main one, itself, another of the server's, or a branch of `kv`.
+/// main one, itself, another of the server's, or a branch of either.
 /// Whether the client may enter it, its login asks.
 pub fn branch_of(kv: &Arc<dyn Kv>, name: &str) -> nucleus_sql::Result<Arc<dyn Kv>> {
     if name.is_empty() || name == DATABASE_NAME || name == nucleus_kv::MAIN_BRANCH {
@@ -178,8 +178,19 @@ pub fn branch_of(kv: &Arc<dyn Kv>, name: &str) -> nucleus_sql::Result<Arc<dyn Kv
     if let Some(other) = nucleus_sql::databases::named(kv, name)? {
         return Ok(other);
     }
-    kv.branch(name)
-        .map_err(|_| nucleus_sql::databases::unknown(name))
+    // (Neither a database's name nor a branch's has an `@`.)
+    let (of, branch) = match name.split_once('@') {
+        None => (Some(Arc::clone(kv)), name),
+        Some((DATABASE_NAME, branch)) => (Some(Arc::clone(kv)), branch),
+        Some((database, branch)) => (nucleus_sql::databases::named(kv, database)?, branch),
+    };
+    match of {
+        Some(db) if branch == nucleus_kv::MAIN_BRANCH => Ok(db),
+        Some(db) => db
+            .branch(branch)
+            .map_err(|_| nucleus_sql::databases::unknown(name)),
+        None => Err(nucleus_sql::databases::unknown(name)),
+    }
 }
 
 /// Whether the server takes one more session for `session`'s user: not

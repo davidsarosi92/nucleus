@@ -3302,6 +3302,58 @@ DELETE FROM t;
         !ok && out.contains("3D000") && !out.contains("DELETE"),
         "{out}"
     );
+    // A branch of either, by both names.
+    for (database, text) in [
+        (
+            "shop",
+            "CREATE BRANCH dev; CREATE ROLE bob LOGIN PASSWORD 'pw'",
+        ),
+        ("shop@dev", "UPDATE t SET x = 'Szigliget'"),
+        ("nucleus", "CREATE BRANCH trial"),
+    ] {
+        let (ok, out) = sql(database, text);
+        assert!(ok, "{out}");
+    }
+    let place = "SELECT x || ' in ' || current_database() FROM t";
+    for (database, want) in [
+        ("shop", "Tihanyi in shop"),
+        ("shop@main", "Tihanyi in shop"),
+        ("shop@dev", "Szigliget in shop"),
+        ("nucleus@trial", "here in nucleus"),
+        ("trial", "here in nucleus"),
+    ] {
+        let (ok, out) = sql(database, place);
+        assert!(ok && out.contains(want), "{database}: {out}");
+    }
+    // (Not by its own name alone, and none in place of one missing.)
+    for database in [
+        "dev",
+        "shop@trial",
+        "nucleus@dev",
+        "nope@dev",
+        "shop@dev@x",
+        "@",
+        "shop@",
+    ] {
+        let (ok, out) = sql(database, "SELECT 1");
+        assert!(!ok && out.contains("3D000"), "{database}: {out}");
+    }
+    let (ok, out) = shell("\\c shop@dev\nSELECT x FROM t;\n\\c shop\nDROP BRANCH dev;\n");
+    assert!(ok && out.contains("Szigliget"), "{out}");
+    let (ok, out) = sql("shop", "CREATE BRANCH dev");
+    assert!(ok, "{out}");
+    // One who may not enter the database is told the same of a branch that
+    // is there and of one that is not.
+    let bob = |database: &str| {
+        let host = ["sql", "-h", &addr, "-U", "bob", "--password", "pw"];
+        let (ok, out) = nucleus(
+            &[&host[..], &["-d", database, "-c", "SELECT 1"]].concat(),
+            "",
+        );
+        assert!(!ok && out.contains("3D000"), "{out}");
+        out.replace(database, "…")
+    };
+    assert_eq!(bob("shop@dev"), bob("shop@nope"));
     // Each told apart in the metrics.
     let (_, m) = http_get(metrics, "/metrics", None);
     for d in ["nucleus", "shop"] {

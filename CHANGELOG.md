@@ -307,6 +307,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
   message `i`, `nucleus identify <host[:port]> …`,
   `nucleus_client::identify`: that it is nucleus, the versions it speaks,
   whether it speaks TLS; its release only with the setting `show_release`.
+- A branch of any of a server's databases is entered by both names:
+  `shop@dev` (`nucleus sql -d`, `\c`, every driver's `database`).
 
 ## 0.4.9 — 2026-12-24 (preview)
 

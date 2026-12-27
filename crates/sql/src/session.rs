@@ -764,7 +764,7 @@ impl Session {
                 0 => Error::insufficient_privilege(
                     "permission denied: the token is held to other databases",
                 ),
-                _ => crate::databases::unknown(&crate::databases::here(&*txn)?),
+                _ => crate::databases::unknown_here(&*self.kv, &crate::databases::here(&*txn)?),
             });
         }
         // CONNECT on the database (PUBLIC has it unless revoked).
@@ -781,7 +781,7 @@ impl Session {
         .map_err(|e| match e.code {
             // Closed to the role: as if it were not there.
             "42501" if database != crate::privileges::DATABASE => {
-                crate::databases::unknown(&database)
+                crate::databases::unknown_here(&*self.kv, &database)
             }
             _ => e,
         })?;
@@ -2989,7 +2989,10 @@ impl Session {
         let who = crate::access::current();
         let mut attributes = vec![
             ("db.system.name", Attr::Text("nucleus".into())),
-            ("db.namespace", Attr::Text(self.kv.branch_name())),
+            (
+                "db.namespace",
+                Attr::Text(crate::databases::as_named(&*self.kv)),
+            ),
             ("db.operation.name", Attr::Text(name.clone())),
             ("db.user", Attr::Text(who.user.clone())),
             (

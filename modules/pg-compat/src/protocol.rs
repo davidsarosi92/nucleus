@@ -771,13 +771,14 @@ fn serve(
     // any other name — a PostgreSQL client's default is the user's, or
     // `postgres` — the main database, as before both.  Where there are
     // several, only those defaults: another name said there would tell
-    // whether a database it may not enter is there.
+    // whether a database it may not enter is there.  `shop@dev` names a
+    // branch: never the main one in its place.
     let named = params.get("database").map(String::as_str).unwrap_or("");
     let data = match nucleus_server::branch_of(&kv, named) {
         Ok(data) => Ok(data),
         Err(e)
             if e.code == "3D000"
-                && nucleus_sql::ext::databases::several(&kv)
+                && (named.contains('@') || nucleus_sql::ext::databases::several(&kv))
                 && named != user
                 && named != "postgres" =>
         {

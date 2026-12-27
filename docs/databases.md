@@ -234,6 +234,23 @@ A session is in one database from its login to its end.  A script whose
 `\c` fails stops there, rather than go on in the database it meant to
 leave.
 
+### A branch of one
+
+> **New in 0.5.0.** `shop@dev` at the login: branch `dev` of database `shop`.
+
+```
+nucleus sql -h host -d shop -c "CREATE BRANCH dev"
+nucleus sql -h host -d shop@dev
+jdbc:nucleus://host/shop@dev
+```
+
+`CREATE BRANCH`, `DROP BRANCH` and `nc_catalog.branches` are of the database
+they are said in, and need an administrator.  Two databases may each have a
+`dev`.  A branch of the main database keeps its short name, `dev`, and is
+`nucleus@dev` too.  Who may enter `shop` may enter its branches; to anyone
+else, one that is there and one that is not are the same (`3D000`).  The
+roles are the server's on a branch of `shop` as in `shop` itself.
+
 ## Changing and removing
 
 ```sql

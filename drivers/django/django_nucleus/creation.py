@@ -28,7 +28,8 @@ class DatabaseCreation(BaseDatabaseCreation):
         name = self.connection.settings_dict["NAME"] or "nucleus"
         if is_embedded(name):
             return ":memory:test_" + self.connection.alias
-        return "test_" + name
+        # (A branch of another database, `shop@dev`: a name has no `@`.)
+        return "test_" + name.replace("@", "_")
 
     def _create_test_db(self, verbosity, autoclobber, keepdb=False):
         name = self._get_test_db_name()

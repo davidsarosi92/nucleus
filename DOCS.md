@@ -10366,8 +10366,9 @@ one with branches of its own (`2BP01`), nor the session's own (`55006`).
 **`nc_catalog.ranges`**: the ranges the database is cut into (§6.6).
 A client names a branch as its database: the nucleus protocol's Hello
 (`nucleus` — a driver's default —, `main` or nothing: the main one;
-another unknown: `3D000`, after the login), PostgreSQL's `database`
-parameter (a name that is not a branch: the main one, as a PostgreSQL
+another unknown: `3D000`, after the login; `shop@dev`: branch `dev` of
+database `shop`, §M30 A11, `nucleus@dev` the same as `dev`), PostgreSQL's
+`database` parameter (a name that is not a branch, and has no `@`: the main one, as a PostgreSQL
 client's default is the user's name), `nucleus sql <dir> -d`.  The login
 is the main database's (passwords, throttling, the audit of refusals);
 the role then must exist in the branch, whose privileges apply — a
@@ -10780,7 +10781,9 @@ when sending works; TLS to anything but loopback.
 `<endpoint>/v1/traces` (batched every 5 s, at most 2048 waiting — more
 are dropped and the drop logged): server kind, named by the statement's
 first word (`SELECT`, `INSERT`), with the database semantic conventions'
-attributes — `db.system.name` (`nucleus`), `db.namespace` (the branch),
+attributes — `db.system.name` (`nucleus`), `db.namespace` (the branch of the main
+database, `main`; another database's name, `shop`; a branch of it,
+`shop@dev`),
 `db.operation.name`, `db.query.text` (normalized: constants are `$n`, as
 in `nc_catalog.statements`, so no value leaves in a trace), `db.user`,
 `db.response.returned_rows`, `nucleus.rows_read`, `nucleus.front_end`,
@@ -15722,7 +15725,7 @@ header bytes not included; at most 1 GiB), then the body.
 
 | Kind | Direction | Body |
 |------|-----------|------|
-| `H` Hello | client → server, first | `u16` version (18; 1–17 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
+| `H` Hello | client → server, first | `u16` version (18; 1–17 still accepted), string user, string database (`nucleus` the main one, another of the server's, a branch of the main one, §8.32, or `shop@dev`: a branch of another), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
 | `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`; over TLS 1.3 `SCRAM-SHA-256-EXPORTER` too), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
 | `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness); from version 17 the session's secret, 16 bytes, for a cancellation |

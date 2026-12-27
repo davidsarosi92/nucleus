@@ -726,6 +726,26 @@ pub(crate) fn current_name() -> Result<String> {
     name_of(crate::datetime::current_kv().map_or(0, |kv| kv.instance()))
 }
 
+/// `kv` as a client names it, for a trace: the main database by its branch
+/// (`main`), another `shop`, a branch of that `shop@dev`.
+pub(crate) fn as_named(kv: &dyn Kv) -> String {
+    let branch = kv.branch_name();
+    match place_of(kv.instance()).map(|_| name_of(kv.instance())) {
+        Some(Ok(d)) if branch == nucleus_kv::MAIN_BRANCH => d,
+        Some(Ok(d)) => format!("{d}@{branch}"),
+        _ => branch,
+    }
+}
+
+/// [`unknown`] of the database `kv` is, or is a branch of, as a client named
+/// it: what is refused is told no differently from what is not there.
+pub(crate) fn unknown_here(kv: &dyn Kv, database: &str) -> Error {
+    match kv.branch_name() {
+        b if b == nucleus_kv::MAIN_BRANCH => unknown(database),
+        b => unknown(&format!("{database}@{b}")),
+    }
+}
+
 /// Why a login names no database it may enter: the same whether there is
 /// none or it is closed to the role, so a name is not given away.
 pub fn unknown(name: &str) -> Error {
@@ -757,7 +777,7 @@ pub(crate) fn still_there(kv: &Arc<dyn Kv>) -> Result<()> {
         .find(|d| d.id == place.id);
     match found {
         Some(d) if d.state == State::Ready => Ok(()),
-        Some(d) => Err(unknown(&d.name)),
+        Some(d) => Err(unknown_here(&**kv, &d.name)),
         None => Err(Error::undefined_database("this database was dropped")),
     }
 }
@@ -1077,6 +1097,7 @@ mod tests {
         write(&home, |t| roles::put(t, &Role::new("ann")).unwrap());
         let branch = other.create_branch("trial").unwrap();
         enter(&branch);
+        assert_eq!(as_named(&*home), nucleus_kv::MAIN_BRANCH);
         assert!(reads(&branch, "ann"));
     }
 
