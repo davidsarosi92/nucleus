@@ -234,7 +234,12 @@ fn as_deep_as_it_may() {
             &mut s,
             "CREATE FUNCTION down(n integer) RETURNS integer LANGUAGE sql AS 'SELECT 0'",
         );
-        let high = if cfg!(target_os = "wasi") { 40 } else { 400 };
+        // (Half of it on 32 bits, as the stack is.)
+        let high = match () {
+            () if cfg!(target_os = "wasi") => 40,
+            () if cfg!(target_pointer_width = "32") => 200,
+            () => 400,
+        };
         let nested = "(".repeat(high) + "down(n - 1)" + &" + 0)".repeat(high);
         run(
             &mut s,
