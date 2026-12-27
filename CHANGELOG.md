@@ -314,6 +314,17 @@ release's notes list what changed in them (`scripts/compat.py release`).
   where it failed (name, network, TLS, protocol, login).
   `nc_try_address('host:port')`, an administrator's, asks any address what
   it is.
+- `docs/cluster.md`: a cluster started, an existing database moved into it,
+  what its progress shows.
+- `nc_catalog.replication.seeded_bytes`: how much of a new replica's
+  content its primary sent.
+- Fixed: `ATTACH SERVER … OPTIONS (schema '…')` was refused for another
+  nucleus (`22023`).
+- A replica and a cluster's node log in to the others with their own
+  `--user` and password unless `--replica-user` and
+  `NUCLEUS_REPLICA_PASSWORD` are given; before, as `nucleus` / `nucleus`,
+  so a cluster started with `NUCLEUS_PASSWORD` did not come together.  A
+  node refused by another says so in its log.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

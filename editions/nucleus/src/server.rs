@@ -120,7 +120,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut node_dead_after = None::<u64>;
     let mut node_history = None::<u64>;
     let mut cluster_sql = None::<String>;
-    let mut replica_user = DEFAULT_USER.to_string();
+    let mut replica_user = None;
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty());
@@ -381,7 +381,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 replica_slot = rest.next().ok_or("--replica-slot needs a name")?.clone()
             }
             "--replica-user" => {
-                replica_user = rest.next().ok_or("--replica-user needs a name")?.clone()
+                replica_user = Some(rest.next().ok_or("--replica-user needs a name")?.clone())
             }
             "--replica-password" => {
                 replica_password = Some(
@@ -554,6 +554,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Some(Arc::new(t))
         }
     };
+    // Servers of one system are started alike: the login of this one is
+    // the others' too, unless told.
+    let replica_user = replica_user.unwrap_or_else(|| user.clone());
+    let replica_password = replica_password
+        .or_else(|| password.clone())
+        .or_else(|| Some(DEFAULT_PASSWORD.to_string()));
     // Between servers nothing goes in the clear beyond this machine
     // (§M30 A13), unless the owner says --insecure.
     let peer_strict = peer_tls.is_some() || !insecure;
@@ -829,9 +835,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 host: host.to_string(),
                 port,
                 user: replica_user.clone(),
-                password: replica_password
-                    .clone()
-                    .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+                password: replica_password.clone(),
                 client_name: "nucleus cluster".into(),
                 connect_timeout: lease / 2,
                 read_timeout: Some(lease),
@@ -869,9 +873,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     host,
                     port,
                     user: replica_user.clone(),
-                    password: replica_password
-                        .clone()
-                        .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+                    password: replica_password.clone(),
                     client_name: "nucleus replica".into(),
                     read_timeout: Some(replication_timeout),
                     tls: peer_tls.clone(),
@@ -978,9 +980,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| format!("127.0.0.1:{}", nucleus_server::DEFAULT_PORT));
         let peer = nucleus_client::Config {
             user: replica_user.clone(),
-            password: replica_password
-                .clone()
-                .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+            password: replica_password.clone(),
             tls: peer_tls.clone(),
             strict: peer_strict,
             ..Default::default()

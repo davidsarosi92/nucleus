@@ -287,6 +287,9 @@ struct Slots {
     /// when — the oldest its replica has not said it applied is how far
     /// behind it is in time.
     marks: BTreeMap<String, std::collections::VecDeque<(u64, Instant)>>,
+    /// Per slot whose replica is being seeded, the bytes of keys and
+    /// values sent, until it says that it has them all.
+    seeding: BTreeMap<String, u64>,
 }
 
 /// The most of lag marks kept (per slot, on a replica): past it the
@@ -885,6 +888,8 @@ impl Primary {
                 m.pop_front();
             }
         }
+        // (It says so of a seed once it is installed.)
+        slots.seeding.remove(name);
         let Some(s) = slots.by_name.get_mut(name) else {
             return;
         };
@@ -932,6 +937,7 @@ impl Primary {
 
     fn release(&self, name: &str) {
         let mut slots = lock(&self.slots);
+        slots.seeding.remove(name);
         if slots.lost.contains_key(name) {
             slots.marks.remove(name);
             if let Some(s) = slots.by_name.remove(name) {
@@ -1080,6 +1086,7 @@ impl Primary {
                     let mut slots = lock(&self.slots);
                     // Seeded again: no longer lost.
                     slots.lost.remove(name);
+                    slots.seeding.insert(name.to_string(), 0);
                     // Its place where it was until it says it has the
                     // seed (gh #48: taken for the seed's own as it began, a
                     // synchronous commit in the seed was answered while
@@ -1090,7 +1097,7 @@ impl Primary {
                     }
                     self.save(&mut slots)?;
                 }
-                self.seed(s, l, epoch_of(&ours), version, out)?;
+                self.seed(name, s, l, epoch_of(&ours), version, out)?;
                 last_sent = s.into();
                 engine.read_commits(l, s)
             }
@@ -1458,6 +1465,7 @@ impl Primary {
     /// The snapshot of `s` as a seed (`Y`, `y`…, `Z`).
     fn seed<W: Write>(
         &self,
+        name: &str,
         s: Timestamp,
         l: u64,
         epoch: u64,
@@ -1480,6 +1488,11 @@ impl Primary {
             out.write_all(&frame(k, &b))?;
         }
         let txn = engine.begin_seed(s).map_err(to_io)?;
+        let sent = |bytes: usize| {
+            if let Some(n) = lock(&self.slots).seeding.get_mut(name) {
+                *n += bytes as u64;
+            }
+        };
         let mut pairs = Vec::new();
         let mut bytes = 0;
         for e in txn
@@ -1492,12 +1505,13 @@ impl Primary {
             if bytes >= SEED_BYTES {
                 let (kind, b) = wire::encode(&Message::SeedKeys(std::mem::take(&mut pairs)));
                 out.write_all(&frame(kind, &b))?;
-                bytes = 0;
+                sent(std::mem::take(&mut bytes));
             }
         }
         if !pairs.is_empty() {
             let (kind, b) = wire::encode(&Message::SeedKeys(pairs));
             out.write_all(&frame(kind, &b))?;
+            sent(bytes);
         }
         let (kind, b) = wire::encode(&Message::SeedEnd);
         out.write_all(&frame(kind, &b))?;
@@ -2615,6 +2629,8 @@ pub struct Link {
     pub restart_lsn: Option<u64>,
     /// How much of the log the slot holds, in bytes (a slot's).
     pub retained_bytes: Option<u64>,
+    /// On a primary, while it seeds the slot's replica: the bytes sent.
+    pub seeded_bytes: Option<u64>,
     /// When the other end was last heard (µs since the Unix epoch).
     pub heard_at: Option<u64>,
     /// Why the replica is not following, if it is not.
@@ -2702,6 +2718,7 @@ fn branch_links(
                 } else {
                     end.saturating_sub(s.restart)
                 }),
+                seeded_bytes: slots.seeding.get(&s.name).copied(),
                 heard_at: s.acked_at.map(micros),
                 error: lost,
                 epoch,
@@ -2733,6 +2750,7 @@ fn branch_links(
             lag_seconds: lag,
             restart_lsn: None,
             retained_bytes: None,
+            seeded_bytes: None,
             heard_at: s.heard_at,
             error: s.error,
             epoch: epochs(&r.db).ok().map(|e| epoch_of(&e)),
@@ -2960,6 +2978,7 @@ impl nucleus_sql::ext::CatalogView for View {
             ("epoch", T::BigInt),
             ("retained_bytes", T::BigInt),
             ("branch", T::Text),
+            ("seeded_bytes", T::BigInt),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -3000,6 +3019,7 @@ impl nucleus_sql::ext::CatalogView for View {
                     opt(l.epoch),
                     opt(l.retained_bytes),
                     V::Text(l.branch),
+                    opt(l.seeded_bytes),
                 ]
             })
             .collect())

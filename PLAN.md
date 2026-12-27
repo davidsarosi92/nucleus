@@ -23446,14 +23446,24 @@ has the feature), DOCS, changelog.
     server (§M24) answers, in how long, or why not — the network, TLS,
     the login, the release told apart — with the mapping of the role that
     asks.  An address that is no foreign server's: an administrator's
-    alone, or a role could search the server's network through it;
+    alone, or a role could search the server's network through it.
+    ✅ 2026-12-27: `nc_try_server('hq')`, `nc_try_address('host:port')`;
+    where it failed is the step the client says it was at, not guessed
+    from the error;
   - *a database that is there into a cluster:* today by `nucleus dump`
     and loading it into the new one, if that is so: to be tried on a real
     cluster and documented.  Turning its directory into a node's is not
-    planned here;
+    planned here.  ✅ 2026-12-27, not quite so: `nucleus dump` writes the
+    schema alone, and a backup is a server's, not a cluster's.  The rows
+    are read by the cluster from the old server as a foreign one
+    (`docs/cluster.md`, tried on three nodes, every value compared; a test
+    in `cluster_nodes.rs`).  Found on the way and mended: `ATTACH …
+    OPTIONS (schema …)` was refused for another nucleus; nodes started
+    with a password of their own never came together, and none said why;
   - *progress as rows:* a decommission's is in `nc_catalog.nodes` already
     (the node's `voters` falling to none), to be said in its
-    documentation; a replica's seeding to be looked at.
+    documentation; a replica's seeding to be looked at.  ✅ 2026-12-27:
+    documented, and `nc_catalog.replication.seeded_bytes`.
   The workbench's suggestions (issue 72, 2026-12-27) weighed: the search,
   the trial, the announcement and the progress taken as above.  A
   short-lived code for joining, in place of a superuser's password,

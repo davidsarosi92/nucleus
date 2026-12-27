@@ -710,3 +710,102 @@ fn a_cluster_of_servers_through_failures() {
     drop(servers);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A server's database moved into a cluster as docs/cluster.md says: its
+/// schema as SQL, its rows read from it as a foreign server.
+#[test]
+fn a_database_moved_in() {
+    let root = std::env::temp_dir().join(format!("nucleus-cluster-move-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let [old, node, sql] = ports::spare_ports(3)[..] else {
+        unreachable!()
+    };
+    let at = |port: u16| format!("127.0.0.1:{port}");
+    let dir = |name: &str| root.join(name).to_str().unwrap().to_string();
+    let (ok, out) = nucleus(&["cluster", "init", &dir("n"), "--address", &at(node)]);
+    assert!(ok, "{out}");
+    let mut servers = [
+        vec!["server".into(), dir("old"), "--listen".into(), at(old)],
+        vec![
+            "server".into(),
+            dir("n"),
+            "--listen".into(),
+            at(node),
+            "--cluster-sql".into(),
+            at(sql),
+        ],
+    ]
+    .map(|args| Server {
+        child: None,
+        log: root.join(format!(
+            "{}.log",
+            args[1].rsplit(['/', '\\']).next().unwrap()
+        )),
+        args,
+    });
+    for s in &mut servers {
+        s.start();
+    }
+    for port in [old, sql] {
+        until("a server to answer", Duration::from_secs(30), &mut || {
+            nucleus(&["sql", "-h", &at(port), "-c", "SELECT 1"]).0
+        });
+    }
+    let run = |port: u16, q: &str| {
+        let (ok, out) = nucleus(&["sql", "-h", &at(port), "-c", q]);
+        assert!(ok, "{q}: {out}");
+        out
+    };
+    run(
+        old,
+        "CREATE SCHEMA app; CREATE TYPE mood AS ENUM ('sad', 'ok');
+         CREATE TABLE app.customer (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             name text NOT NULL, m mood, up text GENERATED ALWAYS AS (upper(name)) STORED);
+         CREATE TABLE app.orders (id bigserial PRIMARY KEY,
+             customer integer REFERENCES app.customer (id), total numeric(10,2), tags text[]);
+         CREATE TABLE app.log (what text);
+         CREATE FUNCTION app.noted() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN INSERT INTO app.log VALUES ('row ' || NEW.id); RETURN NEW; END $$;
+         CREATE TRIGGER t AFTER INSERT ON app.customer FOR EACH ROW EXECUTE FUNCTION app.noted();
+         INSERT INTO app.customer (name, m) SELECT 'név ' || g, 'ok' FROM generate_series(1, 20) g;
+         INSERT INTO app.orders (customer, total, tags)
+             SELECT 1 + g % 20, g / 10.0, ARRAY['x', NULL] FROM generate_series(1, 300) g",
+    );
+    let (ok, schema) = nucleus(&["dump", "--schema", "-h", &at(old)]);
+    assert!(ok, "{schema}");
+    run(sql, &schema);
+    run(
+        sql,
+        &format!(
+            "CREATE SECRET old_pw VALUE 'nucleus';
+             CREATE SERVER old FOREIGN DATA WRAPPER nucleus
+                 OPTIONS (host '127.0.0.1', port '{old}', tls 'off');
+             CREATE USER MAPPING FOR PUBLIC SERVER old
+                 OPTIONS (user 'nucleus', secret 'old_pw');
+             ATTACH SERVER old AS old_app OPTIONS (schema 'app');
+             ALTER TABLE app.customer DISABLE TRIGGER USER;
+             INSERT INTO app.customer (id, name, m) OVERRIDING SYSTEM VALUE
+                 SELECT id, name, m FROM old_app.customer;
+             ALTER TABLE app.customer ENABLE TRIGGER USER;
+             INSERT INTO app.log SELECT * FROM old_app.log;
+             INSERT INTO app.orders SELECT * FROM old_app.orders WHERE id < 100;
+             INSERT INTO app.orders SELECT * FROM old_app.orders WHERE id >= 100;
+             SELECT setval('app.customer_id_seq', max(id)) FROM app.customer;
+             SELECT setval('app.orders_id_seq', max(id)) FROM app.orders;
+             DETACH old_app; DROP SERVER old CASCADE; DROP SECRET old_pw"
+        ),
+    );
+    for q in [
+        "SELECT md5(string_agg(c::text, ',' ORDER BY id)) FROM app.customer c",
+        "SELECT md5(string_agg(o::text, ',' ORDER BY id)) FROM app.orders o",
+        "SELECT count(*), min(what) FROM app.log",
+        "INSERT INTO app.customer (name) VALUES ('new') RETURNING id, up",
+        "INSERT INTO app.orders (customer) VALUES (21) RETURNING id",
+    ] {
+        let (there, here) = (run(old, q), run(sql, q));
+        assert_eq!(there, here, "{q}");
+    }
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&root);
+}

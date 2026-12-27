@@ -308,7 +308,7 @@ usage:
                                     read-only replica of that primary:
                                     a new directory seeded from its
                                     snapshot, then following its commits
-                                    as --replica-user (default nucleus)
+                                    as --replica-user (default: --user)
                                     in --replica-slot (default replica);
                                     --join makes it a node of the cluster's
                                     ranges, joining by those (a directory

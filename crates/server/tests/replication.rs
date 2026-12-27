@@ -975,12 +975,18 @@ fn a_commit_waits_for_its_replicas_seed_to_be_installed() {
         })
     };
     let started = Instant::now();
+    // How far the seed is, as `nc_catalog.replication` has it.
+    let seeded = || nucleus_server::replication::links(Some(&p), None)[0].seeded_bytes;
+    let mut seen = Vec::new();
     while !writer.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(60),
             "{:?}",
             p.slots()
         );
+        if p.slots().iter().any(|s| s.name == "r1") {
+            seen.extend(seeded());
+        }
         // The slot's place looked at again while the seed goes on.
         p.set_sync_replicas(1);
         std::thread::sleep(Duration::from_millis(1));
@@ -992,6 +998,9 @@ fn a_commit_waits_for_its_replicas_seed_to_be_installed() {
         "commit {first} answered, its only replica at {installed} ({:?})",
         p.slots()
     );
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert!(seen.last().is_some_and(|n| *n > 40_000_000), "{seen:?}");
+    assert_eq!(seeded(), None);
     let (r, follower) = starting.join().unwrap();
     r.stop();
     let _ = follower.join();

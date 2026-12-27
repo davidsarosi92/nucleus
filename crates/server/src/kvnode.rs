@@ -1252,6 +1252,7 @@ fn send_to(
 ) {
     let mut client: Option<nucleus_client::Client> = None;
     let mut down_until: Option<Instant> = None;
+    let mut told = false;
     while let Ok(first) = rx.recv() {
         let mut frames = vec![first];
         while frames.len() < 256 {
@@ -1265,8 +1266,24 @@ fn send_to(
         }
         if client.is_none() {
             match nucleus_client::Client::connect(config.clone()) {
-                Ok(c) => client = Some(c),
+                Ok(c) => {
+                    client = Some(c);
+                    told = false;
+                }
                 Err(e) => {
+                    // There, and it does not let this node in: that does
+                    // not pass by itself.  Said once.
+                    if !told && !matches!(&e, nucleus_client::Error::Io(_)) {
+                        told = true;
+                        crate::log!(
+                            "nucleus: node at {}:{} does not take this one's connection (user {}): \
+                             {e}; every node needs the same --replica-user and \
+                             NUCLEUS_REPLICA_PASSWORD, or --user and NUCLEUS_PASSWORD",
+                            config.host,
+                            config.port,
+                            config.user
+                        );
+                    }
                     // Refused — or, through a proxy or load balancer
                     // whose backend refused, the connection accepted and
                     // then reset or closed before the handshake: no

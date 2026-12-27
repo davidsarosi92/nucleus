@@ -1932,7 +1932,12 @@ pub fn attach(
     }
     check_written(&*txn, options)?;
     let c = connector(&s.wrapper)?;
-    let o = layered(&*txn, &*c, &s, &[], options, Some(&access::current().user))?;
+    // (`schema`, which remote schema it is, is the attachment's own.)
+    let rest: Vec<(String, String)> = (options.iter())
+        .filter(|(k, _)| k != "schema")
+        .cloned()
+        .collect();
+    let o = layered(&*txn, &*c, &s, &[], &rest, Some(&access::current().user))?;
     c.check(&o)?;
     let a = Attached {
         name: name.to_string(),

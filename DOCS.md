@@ -3679,7 +3679,8 @@ result a client to answer a command sent again — so a range keeps hosts
 them — its node's directory, not asked of the driver:
 - **`nc_catalog.nodes`**: `node_id`, `address`, `locality`, `state`
   (`active`, `decommissioning`, `gone`), `self`, `driver` (runs the
-  driver, as last heard), `voters` (the ranges it is a voter of),
+  driver, as last heard), `voters` (the ranges it is a voter of: a
+  decommission's progress, falling to 0 before `gone`),
   `leaders` (those it leads), `silent_ms` (since this node last had a
   packet from it; null: never — nodes that share no range need not
   talk), `release` (its build's, as it said; null: not yet),
@@ -3961,6 +3962,9 @@ a single server sweeps its tables (§5).
 > **New in 0.4.8.** Ended transactions' records are removed with them; before, a cluster kept every one.
 
 > **Changed in 0.4.8.** On a cluster, `AS OF SYSTEM TIME` further back than `--node-history` may fail with `72000`, and a transaction open for longer with `40001`; before, both went on, every version being kept.
+
+(The guide — started, a database moved into it, what goes on:
+`docs/cluster.md`.)
 
 **SQL on the cluster** (`nucleus_server::clusterkv`, §M21 T7).  `nucleus
 server <dir> --join … --cluster-sql <host:port>` serves SQL there on the
@@ -15138,12 +15142,15 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   its replica is connected; PostgreSQL's `pg_drop_replication_slot`).
 - **Being a replica.** `nucleus server <dir> --replica-of <host:port>
   [--replica-slot <name>] [--replica-user <name>] [--replica-password
-  <pw>]` (or `NUCLEUS_REPLICA_PASSWORD`; the user and password default to
-  `nucleus`) makes the server a replica. A new, empty directory is
+  <pw>]` (or `NUCLEUS_REPLICA_PASSWORD`; not given: this server's own
+  `--user` and password) makes the server a replica. A new, empty directory is
   seeded first, before the server listens: the primary's snapshot,
   written as one commit at the snapshot's timestamp. Then it follows the
   primary on a thread of its own, reconnecting after a failure (waiting
   longer each time, up to 5 s).
+
+  > **Changed in 0.5.0.** `--replica-user` and its password default to this server's `--user` and password; before, to `nucleus` / `nucleus`.
+
 - **A silent peer** (§M17.5 R6c). A stream silent for
   `--replication-timeout <s>` (default 60, PostgreSQL's
   `wal_sender_timeout` and `wal_receiver_timeout`) is cut on either
@@ -15244,7 +15251,9 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   applied, the last commit, the lag in commits and in seconds, the restart LSN, when it was
   last heard from, the error that stopped it (a slot dropped for the
   cap, too), the epoch, and the bytes of the log a slot holds
-  (`retained_bytes`), and the branch (`branch`: `main`, or another's).
+  (`retained_bytes`), the branch (`branch`: `main`, or another's), and,
+  while the primary seeds the slot's replica, about how many bytes of keys
+  and values it sent (`seeded_bytes`; `NULL` once the replica has them all).
 - **The lag in seconds** (§M17.5 R7). On a primary, per slot: since
   the oldest commit its replica lacks was here — the primary notes its
   last commit at each heartbeat it sends, and when (PostgreSQL's
