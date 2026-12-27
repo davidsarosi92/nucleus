@@ -1658,11 +1658,13 @@ fn a_schedule_runs_on_one_server_at_a_time() {
     wait("three more without one server", || one(done) >= so_far + 3);
     run(&mut a, "ALTER SCHEDULE q DISABLE");
     drop(runners);
-    // Each run one time due, and one row.
+    // Each run one time due, and one row; but for a run its server's stop
+    // cut off, which is recorded so and leaves nothing.
     assert_eq!(
         one(
             "SELECT count(*) FROM nc_catalog.schedule_runs WHERE status <> 'succeeded'
-             AND status <> 'skipped'"
+             AND status <> 'skipped'
+             AND NOT (status = 'failed' AND error_code IS NOT DISTINCT FROM '57P01')"
         ),
         0
     );
