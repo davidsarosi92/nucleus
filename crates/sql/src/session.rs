@@ -3897,8 +3897,7 @@ impl Session {
                 if crate::foreign_write::target(txn, stmt)?.is_some() =>
             {
                 let t = crate::foreign_write::target(txn, stmt)?.expect("checked");
-                crate::foreign_write::describe(binder, &t, stmt)?;
-                None
+                crate::foreign_write::describe(binder, &t, stmt)?.map(columns_of)
             }
             Statement::Insert {
                 table,
@@ -5137,6 +5136,7 @@ pub(crate) fn execute_statement(
             name,
             columns,
             constraints,
+            like,
             if_not_exists,
             options,
             partition_by,
@@ -5151,6 +5151,11 @@ pub(crate) fn execute_statement(
                 )));
             }
             let opts = TableOptions::defaults()?.with(options)?;
+            let taken = crate::like::take(&*txn, name, like, columns, constraints)?;
+            let (columns, constraints) = match &taken {
+                Some(t) => (&t.columns, &t.constraints),
+                None => (columns, constraints),
+            };
             create_table(
                 txn,
                 reg,
@@ -5165,6 +5170,12 @@ pub(crate) fn execute_statement(
             }
             let owner = crate::access::current().user.clone();
             crate::privileges::on_create_table(txn, name, &owner)?;
+            if let Some(t) = taken {
+                crate::like::finish(txn, name, &t.comments)?;
+                for s in &t.after {
+                    execute_statement(txn, reg, s, params, sink)?;
+                }
+            }
             Output::Command("CREATE TABLE".into())
         }
         Statement::CreateTableAs {

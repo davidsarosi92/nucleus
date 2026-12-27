@@ -3554,6 +3554,7 @@ impl<'a> Parser<'a> {
         self.expect_op("(")?;
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
+        let mut like = Vec::new();
         loop {
             if self.peek_kw("primary")
                 || self.peek_kw("unique")
@@ -3562,6 +3563,29 @@ impl<'a> Parser<'a> {
                 || self.peek_kw("foreign")
             {
                 constraints.push(self.table_constraint()?);
+            } else if self.eat_kw("like") {
+                let source = self.relation()?;
+                let mut parts = 0;
+                loop {
+                    let including = self.eat_kw("including");
+                    if !including && !self.eat_kw("excluding") {
+                        break;
+                    }
+                    let word = self.ident_or_all()?;
+                    let part = crate::like::part(&word).ok_or_else(|| {
+                        Error::syntax(format!("LIKE has no option {}", word.to_uppercase()))
+                    })?;
+                    parts = if including {
+                        parts | part
+                    } else {
+                        parts & !part
+                    };
+                }
+                like.push(crate::ast::Like {
+                    at: columns.len(),
+                    source,
+                    parts,
+                });
             } else {
                 columns.push(self.column_spec()?);
             }
@@ -3597,11 +3621,20 @@ impl<'a> Parser<'a> {
             name,
             columns,
             constraints,
+            like,
             if_not_exists,
             options,
             partition_by,
             every,
         })
+    }
+
+    /// A word of `INCLUDING …`: `ALL` is a reserved one.
+    fn ident_or_all(&mut self) -> Result<String> {
+        match self.eat_kw("all") {
+            true => Ok("all".into()),
+            false => self.ident(),
+        }
     }
 
     /// `[WITH (name = value, …)]`.
@@ -4224,12 +4257,7 @@ impl<'a> Parser<'a> {
             Some(self.ident()?)
         };
         let owner = if self.eat_kw("authorization") {
-            Some(match self.ident()? {
-                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
-                    crate::access::current().user.clone()
-                }
-                r => r,
-            })
+            Some(self.role_or_self()?)
         } else {
             None
         };
@@ -5290,7 +5318,7 @@ impl<'a> Parser<'a> {
     fn role_or_self(&mut self) -> Result<String> {
         Ok(match self.ident()? {
             r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
-                crate::access::current().user.clone()
+                crate::schemas::SELF.to_string()
             }
             r => r,
         })
@@ -5401,12 +5429,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("owner")?;
             self.expect_kw("to")?;
-            let owner = match self.ident()? {
-                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
-                    crate::access::current().user.clone()
-                }
-                r => r,
-            };
+            let owner = self.role_or_self()?;
             return Ok(Statement::SchemaOwner { name, owner });
         }
         if self.eat_kw("server") {
@@ -5678,6 +5701,12 @@ impl<'a> Parser<'a> {
                 }
             };
             return Ok(Statement::AlterTable { table, change });
+        }
+        if self.eat_kws(&["owner", "to"]) {
+            return Ok(Statement::AlterTable {
+                table,
+                change: TableChange::Owner(self.role_or_self()?),
+            });
         }
         if self.eat_kws(&["set", "schema"]) {
             return Ok(Statement::AlterTable {
@@ -7189,7 +7218,12 @@ impl<'a> Parser<'a> {
             }
             self.expect_op(")")?;
         }
-        let mut items = self.select_items()?;
+        // (`SELECT FROM t`: rows of no columns, for `EXISTS`.)
+        let none = !distinct && distinct_on.is_empty() && self.at_select_end();
+        let mut items = match none {
+            true => Vec::new(),
+            false => self.select_items()?,
+        };
         self.select_into()?;
         let from = if self.eat_kw("from") {
             self.table_refs()?
@@ -7374,6 +7408,30 @@ impl<'a> Parser<'a> {
             Some(Token::Word(w)) => {
                 ["is", "in", "and", "or", "between", "not", "as"].contains(&w.as_str())
             }
+            _ => false,
+        }
+    }
+
+    /// Whether a select list ends before it began.
+    fn at_select_end(&self) -> bool {
+        match self.peek() {
+            None => true,
+            Some(Token::Op(o)) => matches!(*o, ")" | ";"),
+            Some(Token::Word(w)) => [
+                "from",
+                "where",
+                "group",
+                "having",
+                "window",
+                "union",
+                "except",
+                "intersect",
+                "order",
+                "limit",
+                "offset",
+                "fetch",
+            ]
+            .contains(&w.as_str()),
             _ => false,
         }
     }

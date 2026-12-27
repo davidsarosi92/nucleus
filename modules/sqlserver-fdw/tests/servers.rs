@@ -355,6 +355,10 @@ fn writes_and_transactions() {
                 ("UPDATE t SET n = 2", 2),
                 ("DELETE FROM t WHERE v = 'nothing'", 0),
                 ("DELETE FROM t WHERE id = 5", 1),
+                // Computed there, from the row as it was (§M30).
+                ("UPDATE t SET n = n + 40", 1),
+                ("UPDATE t SET n = n * 2, id = n", 1),
+                ("UPDATE t SET n = n - 82, id = 0", 1),
             ] {
                 match s.execute(sql).unwrap().pop() {
                     Some(Output::Command(c)) => {
@@ -363,7 +367,14 @@ fn writes_and_transactions() {
                     o => panic!("{sql}: {o:?}"),
                 }
             }
+            assert_eq!(one(&mut s, "SELECT id, n FROM t"), "0|2");
             for (sql, code) in [
+                ("UPDATE t SET n = n + 2147483647", "22003"),
+                ("DELETE FROM t RETURNING id", "0A000"),
+                (
+                    "IMPORT FOREIGN SCHEMA nowhere FROM SERVER there INTO public",
+                    "3F000",
+                ),
                 ("INSERT INTO t (id, n) VALUES (7, 100)", "23514"),
                 ("INSERT INTO t (id, v) VALUES (7, repeat('x', 21))", "22001"),
                 ("INSERT INTO big VALUES (NULL, 'x')", "23502"),

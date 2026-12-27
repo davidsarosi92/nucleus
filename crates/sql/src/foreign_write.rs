@@ -5,29 +5,33 @@
 //! here and sent; `UPDATE` and `DELETE` sent whole — every condition one
 //! the connector decides exactly, the values set constants — so the
 //! source changes the rows it holds, in the remote transaction the local
-//! one holds ([`crate::foreign::Held`]).  Not taken: `RETURNING`,
-//! `ON CONFLICT`, a value computed from the row (`SET n = n + 1`), a
-//! condition the source cannot decide (`0A000`, nothing written).
+//! one holds ([`crate::foreign::Held`]).  A value computed from the row is
+//! sent where it is a column, or one plus, minus or times a value (`SET n
+//! = n + 1`), and `RETURNING` where the source has it
+//! ([`crate::foreign::More`], §M30).  Not taken: `ON CONFLICT`, any other
+//! value computed, a condition the source cannot decide (`0A000`, nothing
+//! written).
 
 use nucleus_kv::KvTxn;
 
-use crate::ast::Statement;
+use crate::ast::{BinaryOp, SelectItem, Statement};
 use crate::binder::{Binder, GivenCte, Scope, ScopeCol};
 use crate::error::{Error, Result};
 use crate::expr::{Ctx, Expr};
 use crate::ext::{CallContext, Registry};
-use crate::foreign::{Change, Conjunct, ForeignTable, Source, Support};
+use crate::foreign::{Arith, Change, Computed, Conjunct, ForeignTable, More, Source, Support};
 use crate::privileges::{self, Kind};
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 /// The scope of a foreign table's columns.
-pub(crate) fn scope(t: &ForeignTable) -> Scope {
+pub(crate) fn scope(t: &ForeignTable, alias: Option<&str>) -> Scope {
+    let table = alias.unwrap_or(&t.name);
     Scope {
         cols: t
             .columns
             .iter()
             .map(|c| ScopeCol {
-                table: Some(t.name.clone()),
+                table: Some(table.to_string()),
                 name: c.name.clone(),
                 ty: Some(c.ty),
                 hidden: false,
@@ -159,15 +163,32 @@ pub(crate) fn modify(
         Statement::Delete { using, .. } => refuse(!using.is_empty(), "DELETE … USING")?,
         _ => {}
     }
+    // `RETURNING`, bound before anything is sent.
+    let (alias, items) = returned(stmt);
+    let mut more = More::default();
+    let ret = match items.is_empty() {
+        true => None,
+        false => {
+            let mut binder = Binder::new(ro, reg).checked();
+            let ret = returning(&mut binder, &t, alias, items)?;
+            let mut read = vec![false; t.columns.len()];
+            for (e, _, _) in &ret {
+                reads(e, &mut read)?;
+            }
+            if read.contains(&true) {
+                require(ro, &t, privileges::SELECT)?;
+            }
+            more.returning = Some((0..read.len()).filter(|&c| read[c]).collect());
+            Some(ret)
+        }
+    };
     let change = match stmt {
         Statement::Insert {
             columns,
             source,
             on_conflict,
-            returning,
             ..
         } => {
-            refuse(!returning.is_empty(), "RETURNING")?;
             refuse(on_conflict.is_some(), "ON CONFLICT")?;
             require(ro, &t, privileges::INSERT)?;
             let targets: Vec<usize> = match columns {
@@ -216,25 +237,35 @@ pub(crate) fn modify(
         Statement::Update {
             assignments,
             filter,
-            returning,
+            alias,
             ..
         } => {
-            refuse(!returning.is_empty(), "RETURNING")?;
             require(ro, &t, privileges::UPDATE)?;
             if filter.is_some() {
                 require(ro, &t, privileges::SELECT)?;
             }
-            let sc = scope(&t);
+            let sc = scope(&t, alias.as_deref());
             let mut set = Vec::with_capacity(assignments.len());
             for (name, e) in assignments {
                 let c = column(&t, name)?;
+                if set.iter().any(|(s, _)| *s == c) || more.computed.iter().any(|x| x.target == c) {
+                    return Err(Error::syntax(format!(
+                        "multiple assignments to same column \"{name}\""
+                    )));
+                }
                 let mut binder = Binder::new(ro, reg).checked();
                 let (bound, _) = binder.expr(e, &sc)?;
                 let bound = constant_folded(ro, bound, params);
                 let Expr::Literal(v) = bound else {
-                    return Err(Error::feature(format!(
-                        "SET {name} on a foreign table takes a value, not one computed from its rows"
-                    )));
+                    let Some(x) = computed(&t, c, &bound) else {
+                        return Err(Error::feature(format!(
+                            "SET {name} on a foreign table takes a value, a column of its type, or a \
+                             whole number or numeric column of it plus, minus or times a value"
+                        )));
+                    };
+                    require(ro, &t, privileges::SELECT)?;
+                    more.computed.push(x);
+                    continue;
                 };
                 let ty = t.columns[c].ty;
                 let v = if matches!(v, Value::Null) || v.data_type() == Some(ty) {
@@ -246,30 +277,161 @@ pub(crate) fn modify(
             }
             Change::Update {
                 set,
-                conjuncts: conditions(ro, reg, &t, filter.as_ref(), params)?,
+                conjuncts: conditions(ro, reg, &t, &sc, filter.as_ref(), params)?,
             }
         }
-        Statement::Delete {
-            filter, returning, ..
-        } => {
-            refuse(!returning.is_empty(), "RETURNING")?;
+        Statement::Delete { filter, alias, .. } => {
             require(ro, &t, privileges::DELETE)?;
             if filter.is_some() {
                 require(ro, &t, privileges::SELECT)?;
             }
             Change::Delete {
-                conjuncts: conditions(ro, reg, &t, filter.as_ref(), params)?,
+                conjuncts: conditions(
+                    ro,
+                    reg,
+                    &t,
+                    &scope(&t, alias.as_deref()),
+                    filter.as_ref(),
+                    params,
+                )?,
             }
         }
         _ => return Ok(None),
     };
     let source = Source::of_table(ro, &t)?;
     let call = CallContext::new(ro, reg);
-    let count = source.modify(&call, &change)?;
-    Ok(Some(crate::dml::Written {
-        count,
-        returning: None,
-    }))
+    let (count, rows) = source.modify(&call, &change, &more)?;
+    let returning = match ret {
+        None => None,
+        Some(ret) => {
+            let ctx = Ctx::new(ro, reg, params);
+            let (exprs, cols): (Vec<Expr>, _) =
+                ret.into_iter().map(|(e, n, t)| (e, (n, t))).unzip();
+            let rows = rows.iter().map(|r| crate::dml::project(&exprs, r, &ctx));
+            Some((cols, rows.collect::<Result<_>>()?))
+        }
+    };
+    Ok(Some(crate::dml::Written { count, returning }))
+}
+
+/// The alias and the `RETURNING` of a write.
+fn returned(stmt: &Statement) -> (Option<&str>, &[SelectItem]) {
+    match stmt {
+        Statement::Insert {
+            alias, returning, ..
+        }
+        | Statement::Update {
+            alias, returning, ..
+        }
+        | Statement::Delete {
+            alias, returning, ..
+        } => (alias.as_deref(), returning),
+        _ => (None, &[]),
+    }
+}
+
+/// A `RETURNING` list's values over a row, their names and types.
+type Returning = Vec<(Expr, String, Option<DataType>)>;
+
+fn returning(
+    binder: &mut Binder,
+    t: &ForeignTable,
+    alias: Option<&str>,
+    items: &[SelectItem],
+) -> Result<Returning> {
+    let sc = scope(t, alias);
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                let (e, ty) = binder.expr(expr, &sc)?;
+                let name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::binder::default_name(expr));
+                out.push((e, name, ty));
+            }
+            SelectItem::Fields(e) => {
+                let fields = binder.fields_of(e, |b, e| b.expr(e, &sc))?;
+                out.extend(fields.into_iter().map(|(e, n, t)| (e, n, Some(t))));
+            }
+            SelectItem::QualifiedWildcard(of) if !sc.has_table(of) => {
+                return Err(Error::undefined_table(format!(
+                    "missing FROM-clause entry for table \"{of}\""
+                )));
+            }
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                let all = t.columns.iter().enumerate();
+                out.extend(all.map(|(i, c)| (Expr::Column(i), c.name.clone(), Some(c.ty))));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Notes the columns `e` reads.
+fn reads(e: &Expr, read: &mut [bool]) -> Result<()> {
+    let mut inner = false;
+    e.walk(&mut |x| match x {
+        Expr::Column(c) => read[*c] = true,
+        Expr::Subquery(_) => inner = true,
+        _ => {}
+    });
+    // (A subquery may read the row too: every column is asked for.)
+    if inner {
+        read.fill(true);
+    }
+    Ok(())
+}
+
+/// `e` as what column `target` of `t` is computed by at the source, where
+/// it is a column of its type, or one plus, minus or times a value of it.
+fn computed(t: &ForeignTable, target: usize, e: &Expr) -> Option<Computed> {
+    let ty = t.columns[target].ty;
+    let column = |e: &Expr| match e {
+        Expr::Column(c) if t.columns[*c].ty == ty => Some(*c),
+        _ => None,
+    };
+    if let Some(column) = column(e) {
+        return Some(Computed {
+            target,
+            column,
+            then: None,
+        });
+    }
+    // (The number a whole one is checked to fit its type.)
+    let e = match e {
+        // (A smallint's is an integer.)
+        Expr::Cast(e, to) if to.is_integer() && ty.is_integer() => e,
+        e => e,
+    };
+    let Expr::Binary(op, l, r) = e else {
+        return None;
+    };
+    let op = match op {
+        BinaryOp::Add => Arith::Add,
+        BinaryOp::Sub => Arith::Sub,
+        BinaryOp::Mul => Arith::Mul,
+        _ => return None,
+    };
+    let value = |e: &Expr| match e {
+        Expr::Literal(v @ Value::Int(i)) if ty.is_integer() => {
+            let (least, most) = ty.int_range()?;
+            (least..=most).contains(i).then(|| v.clone())
+        }
+        Expr::Literal(v @ Value::Int(_)) if ty == DataType::Numeric => v.clone().cast(ty).ok(),
+        Expr::Literal(v @ Value::Numeric(_)) if ty == DataType::Numeric => Some(v.clone()),
+        _ => None,
+    };
+    let (column, value) = match (column(l), value(r)) {
+        (Some(c), Some(v)) => (c, v),
+        _ if op != Arith::Sub => (column(r)?, value(l)?),
+        _ => return None,
+    };
+    Some(Computed {
+        target,
+        column,
+        then: Some((op, value)),
+    })
 }
 
 /// `filter` as conjuncts the table's connector decides exactly — else
@@ -278,6 +440,7 @@ fn conditions(
     txn: &dyn KvTxn,
     reg: &Registry,
     t: &ForeignTable,
+    sc: &Scope,
     filter: Option<&crate::ast::Expr>,
     params: &[Value],
 ) -> Result<Vec<Conjunct>> {
@@ -285,7 +448,7 @@ fn conditions(
         return Ok(Vec::new());
     };
     let mut binder = Binder::new(txn, reg).checked();
-    let e = constant_folded(txn, binder.condition(f, &scope(t))?, params);
+    let e = constant_folded(txn, binder.condition(f, sc)?, params);
     let mut parts = Vec::new();
     crate::binder::conjuncts(e, &mut parts);
     let source = Source::of_table(txn, t)?;
@@ -314,10 +477,16 @@ fn conditions(
 }
 
 /// A prepared `INSERT`, `UPDATE` or `DELETE` on a foreign table: its
-/// parameters' types (from the columns they meet), no result columns.
-pub(crate) fn describe(binder: &mut Binder, t: &ForeignTable, stmt: &Statement) -> Result<()> {
+/// parameters' types (from the columns they meet) and its `RETURNING`'s
+/// columns.
+pub(crate) fn describe(
+    binder: &mut Binder,
+    t: &ForeignTable,
+    stmt: &Statement,
+) -> Result<Option<Vec<(String, Option<DataType>)>>> {
     not_in_a_routine(t)?;
-    let sc = scope(t);
+    let (alias, items) = returned(stmt);
+    let sc = scope(t, alias);
     match stmt {
         Statement::Insert {
             columns, source, ..
@@ -361,5 +530,9 @@ pub(crate) fn describe(binder: &mut Binder, t: &ForeignTable, stmt: &Statement) 
         }
         _ => {}
     }
-    Ok(())
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let ret = returning(binder, t, alias, items)?;
+    Ok(Some(ret.into_iter().map(|(_, n, ty)| (n, ty)).collect()))
 }

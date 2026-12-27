@@ -778,7 +778,7 @@ fn table_changes(
 
 /// Every option of sequence `s` but its type, as `ALTER SEQUENCE` takes
 /// them (so whatever they were, they are these after).
-fn sequence_options(s: &Sequence) -> String {
+pub(crate) fn sequence_options(s: &Sequence) -> String {
     sequence_option_list(s).join(" ")
 }
 

@@ -252,6 +252,61 @@ fn answers_are_as_here() {
     }
 }
 
+/// What `UPDATE` computes there (§M30): from the row as it was, though
+/// MySQL sets one column after the other.
+#[test]
+fn computed_there() {
+    for at in servers() {
+        there(
+            &at,
+            &[
+                "DROP DATABASE IF EXISTS n_sums",
+                "CREATE DATABASE n_sums",
+                "CREATE TABLE n_sums.t (id INT PRIMARY KEY, a INT, b INT, c INT, s SMALLINT,
+                    big BIGINT, n DECIMAL(12,2))",
+                "INSERT INTO n_sums.t VALUES (1, 1, 2, 3, 4, 9007199254740993, 10.50),
+                    (2, 2147483647, 5, 6, 32767, 9223372036854775807, 9999999999.99)",
+            ],
+        );
+        let mut s = session(&at, "n_sums");
+        run(
+            &mut s,
+            "IMPORT FOREIGN SCHEMA n_sums FROM SERVER there INTO public",
+        );
+        // `b` reads `a`, set before it; a constant set is read by none.
+        run(
+            &mut s,
+            "UPDATE t SET a = a + 1, b = a, c = 100, s = s * 2, big = big + 1, n = n * 1.1 WHERE id = 1",
+        );
+        assert_eq!(
+            one(&mut s, "SELECT * FROM t WHERE id = 1"),
+            "1|2|1|100|8|9007199254740994|11.55"
+        );
+        run(&mut s, "UPDATE t SET c = 7, b = c, a = b - 1 WHERE id = 1");
+        assert_eq!(one(&mut s, "SELECT a, b, c FROM t WHERE id = 1"), "0|100|7");
+        assert_eq!(fails(&mut s, "UPDATE t SET a = b, b = a").code, "0A000");
+        for q in ["a = a + 1", "s = s + 1", "big = big + 1", "n = n + 0.01"] {
+            let e = fails(&mut s, &format!("UPDATE t SET {q} WHERE id = 2"));
+            assert_eq!(e.code, "22003", "{q}: {e}");
+        }
+        assert_eq!(
+            one(&mut s, "SELECT * FROM t WHERE id = 2"),
+            "2|2147483647|5|6|32767|9223372036854775807|9999999999.99"
+        );
+        assert_eq!(fails(&mut s, "DELETE FROM t RETURNING id").code, "0A000");
+        assert_eq!(one(&mut s, "SELECT count(*) FROM t"), "2");
+        assert_eq!(
+            fails(
+                &mut s,
+                "IMPORT FOREIGN SCHEMA n_nowhere FROM SERVER there INTO public"
+            )
+            .code,
+            "3F000"
+        );
+        there(&at, &["DROP DATABASE n_sums"]);
+    }
+}
+
 /// What is written there, and with what transaction.
 #[test]
 fn writes_and_transactions() {

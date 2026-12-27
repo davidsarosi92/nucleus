@@ -486,6 +486,13 @@ impl Dialect for ClickHouse {
         }))
     }
 
+    fn schema_query(&self, schema: &str) -> Option<String> {
+        Some(format!(
+            "SELECT name FROM system.databases WHERE name = {}",
+            text(schema)
+        ))
+    }
+
     fn columns_query(&self, schema: Option<&str>, table: Option<&str>) -> String {
         let of = match table {
             Some(t) => format!(" AND table = {}", text(t)),

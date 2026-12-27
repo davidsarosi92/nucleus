@@ -689,11 +689,9 @@ pub fn alter(
             moved(txn, v, &to)
         }
         ViewChange::Owner(to) => {
-            let to = match to {
-                Some(r) => r.clone(),
-                None => crate::access::current().user.clone(),
-            };
-            crate::schemas::may_be_owner(&*txn, &to)?;
+            let to = to.as_deref().unwrap_or(crate::schemas::SELF);
+            let to = crate::schemas::may_be_owner(&*txn, to)?;
+            crate::privileges::new_owner(txn, crate::privileges::Kind::Table, name, &v.owner, &to)?;
             v.owner = to;
             put(txn, &v)
         }

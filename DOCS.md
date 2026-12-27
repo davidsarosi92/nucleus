@@ -37,6 +37,8 @@
 | `crates/wire` | `nucleus-wire` | the nucleus protocol's wire format, for both ends: versions, message kinds, value tags, frames, values, the columnar layout (§10) | §M14.20 W8 |
 | `crates/server` | `nucleus-server` | front ends (the nucleus protocol), authentication | §M12, §M14.7, §M14.19 |
 | `crates/client` | `nucleus-client` | the Rust driver | §M14.6–§M14.8 ✅ |
+| `crates/crypto` | `nucleus-crypto` | cryptographic primitives without dependencies: SHA-256, HMAC, PBKDF2, SCRAM verifiers, ChaCha20-Poly1305, a misuse-resistant AEAD, wrapped keys — MIT, as the client is | §M14.7, §M14.30 |
+| `crates/raft` | `nucleus-raft` | Raft: elections, the log, snapshots, membership changes, leases — a state machine without I/O (§6.7) | §M19 |
 | `crates/testkit` | `nucleus-testkit` | the sqllogictest runner and the SQL layer's scripts, for the core, front ends and modules | §M14.19 |
 | `modules/pg-compat` | `nucleus-pg-compat` | PostgreSQL compatibility: the protocol, `pg_catalog`, `information_schema`, the `pg_*` functions (its own README) | §M12, §M14.5, §M14.19 |
 | `modules/mongo-compat` | `nucleus-mongo-compat` | MongoDB compatibility: the wire protocol's CRUD and queries over collections, BSON as Extended JSON (§8.42; its own README) | §M16 Q5 |
@@ -59,6 +61,18 @@
 | `modules/files` | `nucleus-files` | federation's files: a Parquet reader of its own (Thrift, Snappy, LZ4, inflate, Zstandard; a streamed `.zst` file by `ruzstd`), the `csv`, `ndjson`, `json` and `parquet` connectors over local files, HTTP(S) and S3, `http_json` for paged JSON APIs (§8.53) | §M24 |
 | `modules/pg-fdw` | `nucleus-pg-fdw` | federation with PostgreSQL: a client of its protocol v3 (TLS through `nucleus-tls`, trust / password / MD5 / SCRAM logins, a pinned session, simple and extended queries, rows in batches from a portal, `COPY … TO STDOUT` streamed, exported snapshots, cancel requests, every wait bounded) and its text values read as nucleus's by type OID (its own README) | §M24 |
 | `modules/ncp-fdw` | `nucleus-ncp-fdw` | federation with another nucleus: the `nucleus` connector, a remote table read over `ncp` with `nucleus-client` (every condition and limit sent with bound parameters, one snapshot a read, values crossing as themselves; its own README) | §M24 |
+| `modules/sql-fdw` | `nucleus-sql-fdw` | what the connectors to other SQL systems share: conditions, aggregates and writes as a dialect's SQL, the options, the link's encryption | §M30 A15 |
+| `modules/mysql-fdw` | `nucleus-mysql-fdw` | MySQL's and MariaDB's tables, by their protocol | §M30 A15 |
+| `modules/sqlserver-fdw` | `nucleus-sqlserver-fdw` | SQL Server's tables, by its protocol (TDS) | §M30 A15 |
+| `modules/clickhouse-fdw` | `nucleus-clickhouse-fdw` | ClickHouse's tables, by its HTTP interface | §M30 A15 |
+| `modules/trino-fdw` | `nucleus-trino-fdw` | Trino's tables, by its client protocol | §M30 A15 |
+| `modules/odbc-fdw` | `nucleus-odbc-fdw` | the tables of whatever has an ODBC driver, through the bridge `nucleus-odbc` | §M30 A15 |
+| `modules/http-serve` | `nucleus-http-serve` | the HTTP the web front ends share (its own README) | §M16.6b |
+| `modules/web` | `nucleus-web` | `ncp` over WebSocket and HTTP, for browsers (its own README) | §M16.6b |
+| `modules/graphql` | `nucleus-graphql` | GraphQL over the tables, live queries as subscriptions (its own README) | §M16.6b |
+| `modules/rest` | `nucleus-rest` | REST over the tables, with an OpenAPI document (its own README) | §M16.6b |
+| `modules/grpc` | `nucleus-grpc` | gRPC: `ncp`'s statements and a service per table (its own README) | §M16.6b |
+| `modules/service` | `nucleus-service` | nucleus as a Windows service: run under the Service Control Manager, installed and removed (`nucleus service`; its own README) | §M14.35 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
 | `modules/confidential` | `nucleus-confidential` | the keyring's root released only to an attested TEE (`--root-kms attested-aws-kms:…`, `attested-azure-kv:…`, `attested-kbs:…`): a key made in the TEE bound into its evidence (configfs-tsm for SEV-SNP and TDX, the Nitro Secure Module), the secret wrapped to it by AWS KMS for a recipient, Key Vault's release after Azure Attestation, or a Trustee key broker; `confidential()` for `nucleus server --confidential`; stand-ins (`mock`) | §M26 A2 |
@@ -69,7 +83,7 @@
 | `editions/embedded` | `nucleus-embedded` (a `cdylib`, `staticlib` and `rlib`) | the embedded edition: a database in memory or in a directory inside the application, its sessions over the nucleus protocol through a pipe in the process, behind a C API (`include/nucleus_embedded.h`) that Python and Node load (§11, *In the process*); for `wasm32-wasip1` the browser's, its sessions stepped (§11, *In the browser*) | §M14.23 |
 | `editions/odbc` | `nucleus-odbc` | the bridge to ODBC drivers (§8, foreign tables: the wrapper `odbc`): a program that loads a vendor's driver, a process for each connection; `unsafe` in `src/odbc.rs` alone | §M30 A15 |
 | `integrations/d-os` | `nucleus-dos-settings` (binary `nucleus-settings`) | the d-os settings service and app manifest | §M6, §M6.5 ◐ |
-| `drivers` | — | drivers for C, C++, Python, JS/TS, Java, Swift (§11); Python's platform wheel (`build_wheel.py`) and JavaScript's Node-API addon (`native/`) for the embedded edition; JavaScript's browser entry (`src/browser.ts`, the engine in WebAssembly, `wasm/build.sh`); iOS — the Swift package's `NucleusEmbedded` over `NucleusEmbedded.xcframework` (`swift/build-xcframework.sh`) — and Android, a Kotlin library (`android/`, an AAR) | §M14.8 ✅, §M14.23 |
+| `drivers` | — | drivers for C, C++, Python, JS/TS, Java, Go, .NET, Swift and Dart/Flutter, the Android library, Django's backend and Hibernate's dialect (§11); Python's platform wheel (`build_wheel.py`) and JavaScript's Node-API addon (`native/`) for the embedded edition; JavaScript's browser entry (`src/browser.ts`, the engine in WebAssembly, `wasm/build.sh`); iOS — the Swift package's `NucleusEmbedded` over `NucleusEmbedded.xcframework` (`swift/build-xcframework.sh`) — and Android, a Kotlin library (`android/`, an AAR) | §M14.8 ✅, §M14.23 |
 | `examples` | `nucleus-example` (Rust) | the quickstart in every driver's language | §M14.8 ✅ |
 | `playground` | — | the console's page on the browser edition, the tutorial as its tour; `build.sh` (a static site), `test.mjs` (headless Chrome) | §M14.17 |
 | `examples/extension` | `nucleus-example-extension` (binary `geo-demo`) | the sample module `geo`: a type, a function, a catalog view; the guide for writing a module (its README) | §M14.19 ✅ |
@@ -4538,7 +4552,11 @@ first), key tag `0C` (its bytes escaped as text's), row tag `15`.  `||`,
 characters, as PostgreSQL's) and `decode`, `sha224`, `sha256`, `sha384`,
 `sha512` and `sha1` (bytea; `sha1` is nucleus's, PostgreSQL has it in
 `pgcrypto`'s `digest`) and `md5` (text or bytea, a hex text) — the
-digests built in, without a dependency.
+digests built in, without a dependency.  `convert_to(text, encoding)` and
+`convert_from(b, encoding)` go between a text and its bytes in `UTF8` or
+`LATIN1` (`22P05` for a character it lacks, `22021` for bytes that are no
+text); `to_hex(n)` is a whole number's hex digits, a negative one's as its
+type's two's complement.
 
 > **New in 0.4.0.** `sha1`, `sha224`, `sha384` and `sha512`.  `crates/testkit/slt/25_bytea.slt` came from PostgreSQL 18.
 
@@ -5017,6 +5035,32 @@ deepest statement allowed fits in (about 6 MB measured).
 
 > **Changed in 0.5.0.** In WebAssembly a statement nests 450 levels deep at
 > most; before, 500.
+
+**A table like another** (`like.rs`, PLAN.md §M30), as PostgreSQL's:
+
+```sql
+CREATE TABLE orders_new (LIKE orders INCLUDING ALL);
+CREATE TABLE audit (at timestamptz DEFAULT now(), LIKE orders, who text);
+```
+
+> **New in 0.5.0.** `LIKE` in `CREATE TABLE`; `ALTER TABLE … OWNER TO`;
+> `SELECT` without a list; `to_hex`, `convert_to`, `convert_from`.
+
+`LIKE source` takes the columns of a table, a view or a foreign table in
+its place: names, types, `NOT NULL`.  `INCLUDING` takes more: `DEFAULTS`,
+`CONSTRAINTS` (the checks), `INDEXES` (the primary key and `UNIQUE` too,
+their names made anew), `GENERATED`, `IDENTITY` (a sequence of its own),
+`COMMENTS` (the columns'), `STATISTICS`, `ALL`; `EXCLUDING` leaves one out
+again.  `STORAGE` and `COMPRESSION` are read and do nothing.  A `serial`
+column's default calls the source's sequence still, as PostgreSQL's does.
+Foreign keys, triggers, policies and privileges are not taken.  It needs
+`SELECT` on the source, and once made the table is its own.
+
+`ALTER TABLE t OWNER TO role` gives away a table, with the sequences its
+columns own, a view or a foreign table: its owner's or an administrator's
+to say, the new owner a role they are a member of.  What the old owner had
+as such is gone.  `SELECT FROM t` gives rows of no columns, for `EXISTS
+(SELECT FROM t WHERE …)`.
 
 Statements: `CREATE TABLE [IF NOT EXISTS]` (column constraints `PRIMARY
 KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `REFERENCES`; table
@@ -11738,6 +11782,8 @@ UNSUBSCRIBE open_tasks;          -- or UNSUBSCRIBE ALL
 
 **What is refused.**
 
+- Foreign tables, and another database's (`0A000`): what is committed
+  there wakes nothing here.
 - Functions whose answer changes without a commit (`0A000`): volatile
   ones (`random()`, `clock_timestamp()`, `nextval`) and the time ones
   (`now()`, `current_date`, `current_timestamp`, `localtime`,
@@ -12841,7 +12887,8 @@ SELECT number, title FROM issues WHERE owner = 'rust-lang' AND repo = 'rust' LIM
 `host`, `port`, `dbname`, `sslmode` (below), `tls_ca`, `tls_pin`,
 `connect_timeout`,
 `fetch_size` (10000); `user` and `secret`; `schema_name` and
-`table_name` (or `table 'schema.name'`).  `IMPORT FOREIGN SCHEMA` reads
+`table_name` (or `table 'schema.name'`).  `IMPORT FOREIGN SCHEMA` (of a
+schema that is not there: `3F000`) reads
 the remote catalog (tables, views, materialized views, foreign and
 partitioned tables).  A remote `REPEATABLE READ`
 transaction is held for the local one (`Context::transaction`, one per
@@ -12898,9 +12945,14 @@ PostgreSQL's (`pg_drop_replication_slot`).
 Writes: `INSERT` (its rows made here — `VALUES` or a query, a column not
 named the remote default — sent 500 rows a statement), `UPDATE … SET
 column = value` and `DELETE`, their `WHERE` sent whole: every condition
-one the connector decides exactly (as a read's), the values set constants
-(parameters taken in), else `0A000` and nothing written —
-`RETURNING`, `ON CONFLICT` and `SET n = n + 1` too.  They need `INSERT`,
+one the connector decides exactly (as a read's), else `0A000` and nothing
+written; `ON CONFLICT` too.  A value set is a constant (parameters taken
+in), a column of the same type (`SET a = b`), or a whole number or
+`numeric` column of it plus, minus or times a constant (`SET n = n + 1`):
+computed there, from the row as it was, so that two who count up at once
+both count.  Past the type's end it is `22003`.  `RETURNING` takes any
+expression over the row as PostgreSQL gives it back, its defaults and
+triggers applied; one that fails here undoes the write there.  They need `INSERT`,
 `UPDATE`, `DELETE` (and `SELECT` for a `WHERE`) on the foreign table; the
 remote errors keep their SQLSTATE (`23505`).  A value of a type both read
 alike is written typed, any other as text its column's type reads (uuid,
@@ -13037,6 +13089,15 @@ CREATE SECRET shop_pw VALUE '…';
 CREATE USER MAPPING FOR reporting SERVER shop OPTIONS (user 'reader', secret 'shop_pw');
 IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public;   -- a database there is a schema
 ```
+
+What `UPDATE` computes (`SET n = n + 1`) is computed there as on a
+`postgres` table, on MySQL, MariaDB and SQL Server (there no `numeric`
+times a value: it may round) and, whole numbers but `smallint`, on Trino;
+ClickHouse's tables take `INSERT` alone, and over ODBC a value set is a
+constant.  MySQL sets one column after the other, each from what was set
+before: nucleus orders them so that each reads the row as it was, and
+refuses two columns that take each other's value (`0A000`).  None of these
+has `RETURNING`.
 
 Options: `host`, `port` (3306), `dbname`, `tls`, `tls_ca`, `tls_pin`
 (below), `connect_timeout` (10); `user`, `secret`; `schema_name` (the

@@ -19,6 +19,8 @@ IMPORT FOREIGN SCHEMA sales FROM SERVER lake INTO public;
   `table_name`, or `table 'schema.name'`.
 - **Written** as the catalog's connector allows, outside transaction
   blocks: each statement stays there as it is made.
+  `UPDATE … SET n = n + 1` is computed there for
+  `integer` and `bigint`; no `RETURNING`.
 - The pages of an answer are asked of the server connected to, whatever
   host they name: the login goes nowhere else.
 

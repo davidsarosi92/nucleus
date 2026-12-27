@@ -215,6 +215,17 @@ impl Dialect for MySql {
         format!("INSERT INTO {table} () VALUES ()")
     }
 
+    fn sets_in_turn(&self) -> bool {
+        true
+    }
+
+    fn schema_query(&self, schema: &str) -> Option<String> {
+        Some(format!(
+            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = {}",
+            quoted(schema)
+        ))
+    }
+
     fn columns_query(&self, schema: Option<&str>, table: Option<&str>) -> String {
         let of = match table {
             Some(t) => format!(" AND c.TABLE_NAME = {}", quoted(t)),

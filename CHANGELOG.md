@@ -94,6 +94,19 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - A server given an empty `NUCLEUS_PASSWORD` and `--insecure` beyond
   loopback does not start on an unclaimed database; its password was the
   default one.
+- `CREATE TABLE t (LIKE source INCLUDING …)`, `ALTER TABLE … OWNER TO` (a
+  table, a view, a foreign table), `SELECT FROM t`, `to_hex`, `convert_to`
+  and `convert_from`; a scalar subquery's column is named as its value is
+  (`?column?` before).
+- Foreign tables: `UPDATE … SET n = n + 1` and `SET a = b`, computed by the
+  source; `RETURNING` from PostgreSQL's.  `IMPORT FOREIGN SCHEMA` of a
+  schema that is not there fails (`3F000`; it made nothing and said so by
+  nothing), and a live query over a foreign table is refused (it was
+  answered once and never again).
+- `OWNER TO CURRENT_USER` and `AUTHORIZATION CURRENT_USER` mean who runs
+  the statement, after a `SET ROLE` too; `CREATE USER MAPPING FOR
+  CURRENT_USER` works before the database has an administrator of its own;
+  a view given away keeps nothing for its old owner.
 - In WebAssembly a statement nests 450 levels deep at most, 500 before: the
   deepest came within 6 % of the stack a browser gives.
 - A Helm chart (`packaging/helm/nucleus`, §M30 B4): a single server or a

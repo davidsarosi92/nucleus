@@ -674,6 +674,19 @@ fn as_column(e: &ast::Expr) -> &ast::Expr {
     }
 }
 
+/// The name of a scalar subquery's column, its value's as PostgreSQL's.
+fn first_name(body: &ast::SetExpr) -> String {
+    match body {
+        ast::SetExpr::Select(s) => match s.items.first() {
+            Some(ast::SelectItem::Expr { alias: Some(a), .. }) => a.clone(),
+            Some(ast::SelectItem::Expr { expr, .. }) => default_name(expr),
+            _ => "?column?".into(),
+        },
+        ast::SetExpr::Values(_) => "column1".into(),
+        ast::SetExpr::SetOp { left, .. } => first_name(left),
+    }
+}
+
 /// The output name of a select-list expression without an alias.
 pub(crate) fn default_name(e: &ast::Expr) -> String {
     match e {
@@ -688,6 +701,7 @@ pub(crate) fn default_name(e: &ast::Expr) -> String {
         ast::Expr::Case { .. } => "case".into(),
         ast::Expr::Exists { .. } => "exists".into(),
         ast::Expr::Array(_) | ast::Expr::ArraySubquery(_) => "array".into(),
+        ast::Expr::Subquery(q) => first_name(&q.body),
         ast::Expr::Subscript { expr, .. } | ast::Expr::Slice { expr, .. } => default_name(expr),
         _ => "?column?".into(),
     }

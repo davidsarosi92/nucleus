@@ -25,6 +25,8 @@ IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public;
 - **Writes**: `INSERT`, `UPDATE`, `DELETE`, in one transaction there for the
   local one.  A table of an engine without transactions (MyISAM) undoes
   nothing.
+  `UPDATE … SET n = n + 1` is computed there, each column from
+  the row as it was; no `RETURNING`.
 
 Tests against real servers: `scripts/foreign-test.sh mysql` (Docker).
 AGPL-3.0-only.

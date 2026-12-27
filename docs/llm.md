@@ -21,7 +21,8 @@ what to use instead.  For people the full reference is DOCS.md §8.
   from `nucleus server --metrics`), `nucleus status` for a summary;
   `SET traceparent = '00-…'` puts the session's statements in the
   caller's OpenTelemetry trace (with `nucleus server --otlp`).
-- **Drivers:** Rust, Python, JavaScript, Java, C, C++, Swift over nucleus's protocol
+- **Drivers:** Rust, Python, JavaScript, Java, C, C++, Go, .NET, Swift,
+  Dart/Flutter over nucleus's protocol
   `ncp` (port 20035); PostgreSQL clients through the pg-compat front end
   (`nucleus server --pg-compat`, port 5432).  Large results: a cursor
   (`conn.stream(sql)` in Python and JavaScript, `cursor` elsewhere) reads
@@ -102,7 +103,9 @@ outputs take): `json_matches_schema(doc, schema)` (true or false; in a
 `'[0.1, 0.2, …]'` (or a driver's float array as a parameter); distances
 `<->` (Euclidean), `<=>` (cosine), `<#>` (negative inner product), `<+>`
 (taxicab); the nearest rows: `SELECT id FROM docs WHERE tenant = $2
-ORDER BY embedding <=> $1 LIMIT 10` (exact, no index yet); `+ - *` and
+ORDER BY embedding <=> $1 LIMIT 10` (exact; approximate and fast with
+`CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops)` — the class
+of the operator used: `vector_l2_ops`, `vector_ip_ops`, `vector_l1_ops`); `+ - *` and
 `||` component-wise, `vector_dims`, `vector_norm`, `l2_normalize`,
 `subvector`, `avg(embedding)` (a centroid); components by position as
 arrays' elements: `embedding[1]` (a `real`), `embedding[1:256]` (a
@@ -125,6 +128,11 @@ keeps them in the database (BERT-family encoders: bge, e5 — its
 `multilingual-e5-small` reads Hungarian —, MiniLM, GTE; give e5
 `query_prefix = 'query: ', document_prefix = 'passage: '`).  Use the
 model's own name, and `'query'` for what is searched for.
+
+**Text search:** `CREATE INDEX ON docs USING text (body)`, then `SELECT id
+FROM docs WHERE body @@ $1 ORDER BY score(body @@ $1) DESC LIMIT 10`
+(BM25; Lucene's query syntax: `'+fox -lazy'`); fused with vectors: `ORDER BY
+rrf(score(body @@ $2), embedding <=> $3) DESC`.
 
 **Columns that keep themselves current:** `total numeric GENERATED
 ALWAYS AS (price * qty) STORED` (computed on every write; never given),
@@ -151,6 +159,15 @@ or `'markdown'`; overlap 20; without a model, sizes are words);
 EMBEDDING (chunk) USING e5` — every write to `docs` updates `parts` in
 the same transaction (unchanged chunks keep their vectors); search
 `SELECT id, chunk FROM parts ORDER BY v <=> embed($1) LIMIT 10`.
+
+**Queues and streams:** `CREATE QUEUE jobs (kind text NOT NULL, payload
+json)`, `INSERT INTO jobs …`, `TAKE kind, payload FROM jobs LIMIT 10` (gives
+`id`, `attempt` too), then in the transaction of the work `FINISH TASK 1 OF
+jobs ATTEMPT 1`, or `FAIL TASK 1 OF jobs ATTEMPT 1 ERROR '…'` (retried, then
+in `jobs_dead`).  `CREATE STREAM events (…)`, `CONSUME … FROM events GROUP
+billing LIMIT 100` moves the group's position in the transaction.  A
+query's result as it changes: `SUBSCRIBE name AS SELECT …`, then `CHANGES
+name WAIT 1000`.
 
 **Memory for a model:** `CREATE MEMORY STORE notes USING e5` makes a
 table `notes` (`id uuid`, `subject`, `kind`, `content`, `embedding`,
@@ -224,7 +241,7 @@ INDEX`, `DROP TABLE [IF EXISTS] t [CASCADE]`.  `ALTER TABLE t ADD [COLUMN]
 …`, `ADD CONSTRAINT …`, `DROP CONSTRAINT …`, `ALTER COLUMN c TYPE …`,
 `RENAME TO u`, `RENAME [COLUMN] a TO b`, `RENAME CONSTRAINT a TO b`,
 `DROP [COLUMN] [IF EXISTS] c [CASCADE]` (its indexes and checks go with
-it), `ALTER [COLUMN] c SET DEFAULT … | DROP DEFAULT | SET NOT NULL | DROP
+it), `OWNER TO role`, `ALTER [COLUMN] c SET DEFAULT … | DROP DEFAULT | SET NOT NULL | DROP
 NOT NULL`; `ALTER INDEX i RENAME TO j`.  A rename keeps what names the
 table or column (foreign keys, checks, generated columns, index
 expressions, policies, grants).  A foreign key `DEFERRABLE INITIALLY
@@ -232,6 +249,9 @@ DEFERRED` is checked at `COMMIT` (rows in any order; the error, `23503`,
 comes from `COMMIT`), a `DEFERRABLE` one after `SET CONSTRAINTS ALL
 DEFERRED`.  On a large table: `ADD CONSTRAINT … NOT VALID` (new writes
 checked at once, old rows not), then `VALIDATE CONSTRAINT name`.
+
+A table like another (from 0.5.0): `CREATE TABLE u (LIKE t INCLUDING ALL)`
+— without `INCLUDING`, the columns and `NOT NULL` alone.
 
 **Schemas:** `CREATE SCHEMA app`; then `app.orders` in any statement, or
 `SET search_path TO app, public` for names without one.  `ALTER TABLE t
@@ -322,7 +342,7 @@ sign mod sqrt power now current_date clock_timestamp extract date_part
 date_trunc make_date make_time age to_timestamp justify_days
 array_length array_append array_prepend array_cat array_position
 array_remove array_replace string_to_array array_to_string cardinality gen_random_uuid
-uuidv7 encode decode sha256 md5 host network masklen current_user
+uuidv7 encode decode to_hex convert_to convert_from sha256 md5 host network masklen current_user
 current_setting`; aggregates `count sum avg min max string_agg array_agg
 bool_and bool_or` (with `DISTINCT`, and `ORDER BY` inside the call:
 `string_agg(x, ',' ORDER BY x)`, and `FILTER`: `count(*) FILTER (WHERE
@@ -452,7 +472,9 @@ value`; a token is held to a database by `CREATE TOKEN … IN DATABASE d`.
 **Another server's database** is read through `CREATE SERVER s FOREIGN DATA WRAPPER
 nucleus | postgres | mysql | sqlserver | clickhouse | trino | odbc OPTIONS (host '…', dbname '…')`, `CREATE USER MAPPING FOR
 r SERVER s OPTIONS (user '…', secret '…')`, `IMPORT FOREIGN SCHEMA public
-FROM SERVER s INTO local`.  The link is encrypted and the certificate
+FROM SERVER s INTO local`.  All but `nucleus` are written too: `INSERT`,
+and, not on ClickHouse, `UPDATE` (constants, `n = n + 1`; over ODBC
+constants alone) and `DELETE`; `RETURNING` on `postgres` alone.  The link is encrypted and the certificate
 checked; for one of your own making give `tls_ca '<PEM>'` or `tls_pin
 '<SHA-256>'` — never turn it off (`tls 'off'`, `sslmode 'disable'`) to get
 past an error.  `host`, `port` and the TLS options are the server's alone

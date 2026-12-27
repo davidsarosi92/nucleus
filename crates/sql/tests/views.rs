@@ -640,3 +640,113 @@ fn a_view_of_a_set() {
         ["v"]
     );
 }
+
+/// `ALTER TABLE … OWNER TO` (§M30): with the table its sequences, and
+/// nothing left to the one it was taken from; of a view too.
+#[test]
+fn a_table_changes_hands() {
+    let mut s = people();
+    for sql in [
+        "CREATE TABLE o (id int GENERATED ALWAYS AS IDENTITY, n serial, a text)",
+        "ALTER TABLE o OWNER TO ann",
+        "SET ROLE ann",
+        "GRANT SELECT ON o TO bob",
+        "INSERT INTO o (a) VALUES ('hers')",
+        "ALTER TABLE o ADD COLUMN more int",
+        "ALTER TABLE o OWNER TO CURRENT_USER",
+    ] {
+        run(&mut s, sql);
+    }
+    // To a role she is no member of, and of a table that is not hers.
+    assert_eq!(code(&mut s, "ALTER TABLE o OWNER TO bob"), "42501");
+    assert_eq!(code(&mut s, "ALTER TABLE t OWNER TO ann"), "42501");
+    run(&mut s, "RESET ROLE");
+    assert_eq!(code(&mut s, "ALTER TABLE o OWNER TO nobody"), "42704");
+    assert_eq!(code(&mut s, "ALTER TABLE nothing OWNER TO bob"), "42P01");
+    run(&mut s, "ALTER TABLE o OWNER TO bob");
+    run(&mut s, "SET ROLE ann");
+    for sql in [
+        "SELECT * FROM o",
+        "INSERT INTO o (a) VALUES ('no longer')",
+        "SELECT nextval('o_n_seq')",
+        "DROP TABLE o",
+    ] {
+        assert_eq!(code(&mut s, sql), "42501", "{sql}");
+    }
+    run(&mut s, "RESET ROLE");
+    run(&mut s, "SET ROLE bob");
+    run(&mut s, "INSERT INTO o (a) VALUES ('his')");
+    assert_eq!(
+        rows(&mut s, "SELECT id, n, a FROM o"),
+        ["1 1 hers", "2 2 his"]
+    );
+    // A view given away keeps nothing for who had it.
+    run(&mut s, "RESET ROLE");
+    for sql in [
+        "CREATE VIEW v AS SELECT id FROM t",
+        "GRANT SELECT ON t TO ann, bob",
+        "ALTER TABLE v OWNER TO ann",
+        "SET ROLE ann",
+        "GRANT SELECT ON v TO PUBLIC",
+        "REVOKE SELECT ON v FROM PUBLIC",
+        "RESET ROLE",
+        "ALTER VIEW v OWNER TO bob",
+        "SET ROLE ann",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(code(&mut s, "SELECT * FROM v"), "42501");
+}
+
+/// `LIKE` reads a table's definition: who may not read it takes none.
+#[test]
+fn like_needs_select() {
+    let mut s = people();
+    run(&mut s, "GRANT CREATE ON SCHEMA public TO bob; SET ROLE bob");
+    assert_eq!(code(&mut s, "CREATE TABLE mine (LIKE t)"), "42501");
+    run(&mut s, "RESET ROLE; GRANT SELECT ON t TO bob; SET ROLE bob");
+    run(&mut s, "CREATE TABLE mine (LIKE t INCLUDING ALL)");
+    run(&mut s, "INSERT INTO mine VALUES (1, 'x', 1)");
+}
+
+/// `CURRENT_USER` is who runs a statement, not who was there when its
+/// text was read.
+#[test]
+fn current_user_is_who_runs_it() {
+    let mut s = people();
+    for sql in [
+        "CREATE ROLE eve SUPERUSER",
+        "CREATE SCHEMA own",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE ty AS ENUM ('a')",
+        "CREATE DOMAIN dom AS int",
+        "CREATE VIEW v AS SELECT 1 AS n",
+    ] {
+        run(&mut s, sql);
+    }
+    let give = "ALTER TABLE t OWNER TO CURRENT_USER; ALTER VIEW v OWNER TO CURRENT_USER;
+         ALTER SCHEMA own OWNER TO CURRENT_USER; ALTER FUNCTION f() OWNER TO CURRENT_USER;
+         ALTER TYPE ty OWNER TO CURRENT_USER; ALTER DOMAIN dom OWNER TO CURRENT_USER";
+    // (The same texts, by two roles.)
+    run(&mut s, give);
+    run(&mut s, "SET ROLE eve");
+    run(&mut s, give);
+    run(&mut s, "CREATE SCHEMA AUTHORIZATION CURRENT_USER");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name, owner FROM nc_catalog.schemas WHERE name IN ('own', 'eve') ORDER BY 1"
+        ),
+        ["eve eve", "own eve"]
+    );
+    run(&mut s, "ALTER ROLE eve NOSUPERUSER");
+    for sql in [
+        "ALTER TABLE t ADD COLUMN more int",
+        "ALTER VIEW v RENAME TO w",
+        "ALTER FUNCTION f() RENAME TO g",
+        "ALTER TYPE ty RENAME TO tz",
+        "ALTER DOMAIN dom RENAME TO dam",
+    ] {
+        run(&mut s, sql);
+    }
+}

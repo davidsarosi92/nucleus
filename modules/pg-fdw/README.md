@@ -77,11 +77,27 @@ while let Some(batch) = rows.next_batch()? {
   `date`, `time`, `timestamp`, `timestamptz`, `interval`, `inet`, `cidr`,
   `uuid`, `json`, `jsonb` and one-dimensional arrays of the scalar ones —
   read by nucleus-sql's own input functions (`Value::from_text`); other
-  types (and arrays of `uuid` or `json`) as text.  A value nucleus cannot
+  types as text.  A value nucleus cannot
   hold (`'infinity'::date`, `'NaN'::numeric`, a multidimensional array)
   is an error, not a wrong value.
 - **Quoting** (`quote`): `quote_ident`, `quote_qualified`,
   `quote_literal`, `quote_nullable`.
+
+## As foreign tables
+
+The connector `postgres` (`Postgres`) reads and writes PostgreSQL's tables
+from SQL, every read and write of a local transaction in one there:
+
+```sql
+CREATE SERVER sales FOREIGN DATA WRAPPER postgres OPTIONS (host 'db.internal', dbname 'sales');
+CREATE USER MAPPING FOR reporting SERVER sales OPTIONS (user 'reader', secret 'sales_pw');
+IMPORT FOREIGN SCHEMA public FROM SERVER sales INTO public;
+UPDATE stock SET n = n - 1 WHERE id = 7 RETURNING n;
+```
+
+`UPDATE` sets constants, another column, or a column plus, minus or times
+a constant, computed there; `RETURNING` works on all three writes; `ON
+CONFLICT` does not (`0A000`).
 
 ## Tests
 

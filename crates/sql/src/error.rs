@@ -210,6 +210,7 @@ codes! {
     cannot_coerce => "42846",
     invalid_text => "22P02",
     untranslatable => "22P05",
+    not_in_repertoire => "22021",
     datetime_format => "22007",
     datetime_overflow => "22008",
     out_of_range => "22003",

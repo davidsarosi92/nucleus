@@ -561,7 +561,7 @@ impl Change {
             }),
             Change::Owner(name, to) => change(&home, |txn| {
                 let mut d = owned(&*txn, name)?;
-                crate::schemas::may_be_owner(&*txn, to)?;
+                let to = &crate::schemas::may_be_owner(&*txn, to)?;
                 let from = std::mem::replace(&mut d.owner, to.clone());
                 put(txn, &d)?;
                 let kind = crate::privileges::Kind::Database;
@@ -623,9 +623,10 @@ fn create(
             return Ok(false);
         }
         nameable(&*txn, home, name)?;
-        if let Some(o) = owner {
-            crate::schemas::may_be_owner(&*txn, o)?;
-        }
+        let owner = match owner {
+            Some(o) => crate::schemas::may_be_owner(&*txn, o)?,
+            None => who.user.clone(),
+        };
         // What one dropped of the name let in is not let into this one.
         crate::privileges::forget(txn, Kind::Database, name)?;
         put(
@@ -633,7 +634,7 @@ fn create(
             &Database {
                 id,
                 name: name.to_string(),
-                owner: owner.unwrap_or(&who.user).to_string(),
+                owner,
                 state: State::Making,
                 connection_limit: limit,
                 comment: None,

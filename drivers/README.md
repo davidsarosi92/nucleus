@@ -104,7 +104,7 @@ server on a free port and runs every driver's tests and example against it
 
 Each driver also has a repository of its own — `nucleus-android`,
 `nucleus-c`, `nucleus-cpp`, `nucleus-dotnet`, `nucleus-go`, `nucleus-java`, `nucleus-js`,
-`nucleus-python`, `nucleus-swift`, `nucleus-hibernate`,
+`nucleus-python`, `nucleus-swift`, `nucleus-dart`, `nucleus-hibernate`,
 `nucleus-django` — mirrored from this folder, read-only,
 by `scripts/drivers-mirror.py` (DOCS.md, *The drivers' own
 repositories*): changes and issues come here, where the drivers are

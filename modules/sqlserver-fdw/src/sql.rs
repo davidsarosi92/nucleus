@@ -12,7 +12,7 @@
 //! as 1, 1, and 1 as 1, 2, which keeps the order.  There is no `true` to select, no `NULLS FIRST`, no
 //! `NaN`.
 
-use nucleus_sql::ext::foreign::{AggFunc, Change, Options, SourceColumn};
+use nucleus_sql::ext::foreign::{AggFunc, Arith, Change, Options, SourceColumn};
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 use nucleus_sql_fdw::dialect::{Dialect, one_of};
 use nucleus_sql_fdw::link::{Link, Target};
@@ -395,6 +395,20 @@ impl Dialect for SqlServer {
             }
         }
         Ok(None)
+    }
+
+    /// (A product of decimals is rounded there when its digits, by the
+    /// columns' declared precision, may be more than 38.)
+    fn computes(&self, t: DataType, op: Arith) -> bool {
+        t.is_integer() || (t == DataType::Numeric && op != Arith::Mul)
+    }
+
+    fn schema_query(&self, schema: &str) -> Option<String> {
+        Some(format!(
+            "SELECT {} FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = {}",
+            bytes("SCHEMA_NAME"),
+            text(schema)
+        ))
     }
 
     fn columns_query(&self, schema: Option<&str>, table: Option<&str>) -> String {

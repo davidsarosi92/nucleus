@@ -8,7 +8,7 @@
 //! compares texts, so those are compared here: an equality is sent to skip
 //! rows by, and tested again on what comes.
 
-use nucleus_sql::ext::foreign::{AggFunc, Options};
+use nucleus_sql::ext::foreign::{AggFunc, Arith, Options};
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 use nucleus_sql_fdw::dialect::{Dialect, one_of};
 use nucleus_sql_fdw::link::Target;
@@ -184,6 +184,12 @@ impl Dialect for Odbc {
             }
             v => wire::constant(Kind::Text, &v.render()),
         })
+    }
+
+    /// (What a system behind a driver computes past a type's end is not
+    /// known: SQLite goes on in floating point.)
+    fn computes(&self, _: DataType, _: Arith) -> bool {
+        false
     }
 
     fn columns_query(&self, schema: Option<&str>, table: Option<&str>) -> String {

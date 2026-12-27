@@ -65,6 +65,8 @@ pub enum Statement {
         columns: Vec<ColumnSpec>,
         /// Table constraints.
         constraints: Vec<TableConstraint>,
+        /// `LIKE source …`, each.
+        like: Vec<Like>,
         /// `IF NOT EXISTS`.
         if_not_exists: bool,
         /// `WITH (name = value, …)`.
@@ -1420,6 +1422,18 @@ pub enum AlterStream {
     },
     /// `DROP GROUP g`: the group forgotten.
     DropGroup(String),
+}
+
+/// `LIKE source [INCLUDING | EXCLUDING part …]` among a new table's
+/// columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Like {
+    /// How many of the columns written stand before it.
+    pub at: usize,
+    /// The table, view or foreign table whose columns are taken.
+    pub source: String,
+    /// What is taken with them ([`crate::like`]'s bits).
+    pub parts: u32,
 }
 
 /// What `ALTER COLLECTION` changes.
@@ -2945,6 +2959,8 @@ pub enum TableChange {
     /// `SET SCHEMA s`: the table, its indexes and the sequences its
     /// columns own.
     SetSchema(String),
+    /// `OWNER TO role`: the table and the sequences its columns own.
+    Owner(String),
     /// `VALIDATE CONSTRAINT name`.
     ValidateConstraint(String),
     /// `ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY …]`.

@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use nucleus_client::{Progress, Step};
 use nucleus_sql::ext::foreign::{
-    Aggregation, Attempt, Change, Conjunct, Connector, Context, Join, Location, Options, Order,
-    RemoteTable, Request, Rows, SourceColumn, Support,
+    Aggregation, Attempt, Change, Conjunct, Connector, Context, Join, Location, More, Options,
+    Order, RemoteTable, Request, Rows, SourceColumn, Support,
 };
-use nucleus_sql::ext::{DataType, Error, Result, Value};
+use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
 use crate::dialect::{self, Dialect};
 use crate::held::{Kept, Shared};
@@ -217,7 +217,25 @@ impl<D: Dialect> Connector for Sql<D> {
         cols: &[SourceColumn],
         change: &Change,
     ) -> Result<u64> {
+        let (n, _) = self.modify_more(cx, o, cols, change, &More::default())?;
+        Ok(n)
+    }
+
+    fn modify_more(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        change: &Change,
+        more: &More,
+    ) -> Result<(u64, Vec<Row>)> {
         let d = &self.dialect;
+        if more.returning.is_some() {
+            return Err(Error::feature(format!(
+                "RETURNING is not supported on a foreign table of {}",
+                d.title()
+            )));
+        }
         if !d.writes(!matches!(change, Change::Insert { .. })) {
             return Err(Error::feature(format!(
                 "{} is not written so by a foreign table",
@@ -227,7 +245,7 @@ impl<D: Dialect> Connector for Sql<D> {
         let run = |l: &mut D::Link| {
             let other = d.prepared(l, o, cols, change)?;
             let change = other.as_ref().unwrap_or(change);
-            let statements = dialect::change(d, o, cols, change)?;
+            let statements = dialect::change(d, o, cols, change, &more.computed)?;
             let mut n = 0;
             for (i, s) in statements.iter().enumerate() {
                 n += match (l.execute(s), &statements[..]) {
@@ -235,7 +253,7 @@ impl<D: Dialect> Connector for Sql<D> {
                     // (One alone: nothing was done yet.)
                     (Err(e), [_]) => {
                         let d = d.instead(&e).ok_or(e)?;
-                        l.execute(&dialect::change(&d, o, cols, change)?[i])?
+                        l.execute(&dialect::change(&d, o, cols, change, &more.computed)?[i])?
                     }
                     (Err(e), _) => return Err(e),
                 };
@@ -247,7 +265,7 @@ impl<D: Dialect> Connector for Sql<D> {
         };
         if let Some(held) = self.held(cx, o)? {
             held.writes();
-            return held.with(run);
+            return Ok((held.with(run)?, Vec::new()));
         }
         if !d.transactions() {
             cx.beyond_recall(d.title())?;
@@ -257,7 +275,7 @@ impl<D: Dialect> Connector for Sql<D> {
         // (An error drops the connection, and the transaction with it.)
         let n = run(&mut l)?;
         l.commit()?;
-        Ok(n)
+        Ok((n, Vec::new()))
     }
 
     fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
@@ -277,7 +295,19 @@ impl<D: Dialect> Connector for Sql<D> {
     }
 
     fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
-        self.described(cx, o, Some(schema), None)
+        let found = self.described(cx, o, Some(schema), None)?;
+        if found.is_empty()
+            && let Some(q) = self.dialect.schema_query(schema)
+        {
+            let mut l = self.connect(cx, o)?;
+            l.query(&q)?;
+            if l.row(&[DataType::Text])?.is_none() {
+                return Err(Error::invalid_schema(format!(
+                    "schema \"{schema}\" does not exist on the remote server"
+                )));
+            }
+        }
+        Ok(found)
     }
 
     fn scan(

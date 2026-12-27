@@ -22,8 +22,9 @@ inside a program, a browser page or a phone app.
 ## Highlights
 
 - **SQL with a cost-based optimizer**: a PostgreSQL-like dialect with
-  joins, CTEs and recursive queries, window functions, upserts, foreign
-  keys and SQL/PGQ property graphs.  Row or column storage per table, and
+  joins, CTEs and recursive queries, window functions, upserts and
+  `MERGE`, views, schemas, foreign keys, ranges, composite types and
+  SQL/PGQ property graphs.  Row or column storage per table, and
   a B+tree or an LSM tree per table.
 - **Analytics**: vectorized kernels compiled per CPU (AVX2, AVX-512, NEON)
   running on every core.  Exact statistics, quantiles and sketches give
@@ -49,8 +50,11 @@ inside a program, a browser page or a phone app.
 - **Several databases in one server**, each closed until its owner lets
   a role in, and read together in one query (`shop.public.orders`).  See
   [`docs/databases.md`](docs/databases.md).
-- **Other systems' tables**: another nucleus, PostgreSQL, Parquet, CSV and
-  JSON files or addresses, queried as one's own.
+- **Other systems' tables**, queried as one's own: another nucleus,
+  PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, whatever has
+  an ODBC driver (through a bridge), and Parquet, CSV and JSON files or
+  addresses.  PostgreSQL's, MySQL's, MariaDB's and SQL Server's are
+  written too, in the local transaction.
 - **Time and branches**: reading the whole database as of a past time,
   and copy-on-write branches made in constant time.
 - **Operations**: online schema changes, migrations, incremental and
@@ -100,7 +104,7 @@ checkout, `cargo build --release -p nucleus-cli` gives you
 ```sh
 curl -fsSL https://download.nucleusdb.org/install.sh | sh   # Linux, macOS
 irm https://download.nucleusdb.org/install.ps1 | iex        # Windows
-docker run --rm -it ghcr.io/davidsarosi92/nucleus sql :memory:                                     # a container
+docker run --rm -it ghcr.io/davidsarosi92/nucleus sql :memory:   # a container
 ```
 
 On Windows the release's `.msi`, on macOS its `.pkg`, on Linux its `.deb`

@@ -196,6 +196,39 @@ enum F {
     GetByte,
     SetByte,
     OctetLength,
+    ConvertTo,
+    ConvertFrom,
+    ToHex,
+}
+
+/// The encodings `convert_to` and `convert_from` know.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charset {
+    Utf8,
+    Latin1,
+}
+
+/// An encoding's name, as PostgreSQL reads them: case, `-` and `_` aside.
+fn charset(name: &str, which: &str) -> Result<Charset> {
+    let plain: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match plain.as_str() {
+        "utf8" | "unicode" => Ok(Charset::Utf8),
+        "latin1" | "iso88591" => Ok(Charset::Latin1),
+        _ => Err(
+            Error::invalid_parameter(format!("invalid {which} encoding name \"{name}\""))
+                .with_hint("UTF8 and LATIN1 are known."),
+        ),
+    }
+}
+
+fn untranslatable(c: char) -> Error {
+    Error::untranslatable(format!(
+        "character \"{c}\" has no equivalent in encoding \"LATIN1\""
+    ))
 }
 
 struct ByteFn(F, &'static str);
@@ -222,19 +255,24 @@ impl ScalarFunction for ByteFn {
 
     fn arity(&self) -> RangeInclusive<usize> {
         match self.0 {
-            F::Sha1 | F::Sha224 | F::Sha256 | F::Sha384 | F::Sha512 | F::Md5 | F::OctetLength => {
-                1..=1
-            }
-            F::Encode | F::Decode | F::GetByte => 2..=2,
+            F::Sha1
+            | F::Sha224
+            | F::Sha256
+            | F::Sha384
+            | F::Sha512
+            | F::Md5
+            | F::OctetLength
+            | F::ToHex => 1..=1,
+            F::Encode | F::Decode | F::GetByte | F::ConvertTo | F::ConvertFrom => 2..=2,
             F::SetByte => 3..=3,
         }
     }
 
     fn resolve(&self, args: &[ArgInfo]) -> Result<Signature> {
-        use DataType::{Bytea, Integer, Text};
+        use DataType::{BigInt, Bytea, Integer, Numeric, Text};
         let (a, r) = match self.0 {
-            F::Encode => (vec![Arg::Untyped(Bytea), Arg::Untyped(Text)], Text),
-            F::Decode => (vec![Arg::Untyped(Text), Arg::Untyped(Text)], Bytea),
+            F::Encode | F::ConvertFrom => (vec![Arg::Untyped(Bytea), Arg::Untyped(Text)], Text),
+            F::Decode | F::ConvertTo => (vec![Arg::Untyped(Text), Arg::Untyped(Text)], Bytea),
             F::Sha1 | F::Sha224 | F::Sha256 | F::Sha384 | F::Sha512 => {
                 (vec![Arg::Untyped(Bytea)], Bytea)
             }
@@ -248,6 +286,10 @@ impl ScalarFunction for ByteFn {
                 let r = if self.0 == F::Md5 { Text } else { Integer };
                 (vec![Arg::Untyped(t)], r)
             }
+            // (A bigint comes as a numeric: a value does not say how wide
+            // it is, and a negative one's digits do.)
+            F::ToHex if args[0].ty == Some(BigInt) => (vec![Arg::Convert(Numeric)], Text),
+            F::ToHex => (vec![Arg::Untyped(Integer)], Text),
             F::GetByte => (vec![Arg::Untyped(Bytea), Arg::Untyped(Integer)], Integer),
             F::SetByte => (
                 vec![
@@ -300,6 +342,46 @@ impl ScalarFunction for ByteFn {
                     "hex" => parse_hex(s)?,
                     "base64" => decode_base64(s)?,
                     _ => parse_escape(s)?,
+                })
+            }
+            F::ToHex => Value::Text(match &args[0] {
+                Value::Int(n) => format!("{:x}", *n as i32),
+                Value::Numeric(n) => format!("{:x}", n.to_i64()?),
+                v => return Err(Error::internal(format!("to_hex of {v:?}"))),
+            }),
+            F::ConvertTo => {
+                let s = text(&args[0])?;
+                blob(match charset(text(&args[1])?, "destination")? {
+                    Charset::Utf8 => s.as_bytes().to_vec(),
+                    Charset::Latin1 => s
+                        .chars()
+                        .map(|c| u8::try_from(u32::from(c)).map_err(|_| untranslatable(c)))
+                        .collect::<Result<_>>()?,
+                })
+            }
+            F::ConvertFrom => {
+                let b = bytes(&args[0])?;
+                let set = charset(text(&args[1])?, "source")?;
+                // (A text holds no zero byte.)
+                let bad = |at: usize| {
+                    Error::not_in_repertoire(format!(
+                        "invalid byte sequence for encoding \"{}\": 0x{:02x}",
+                        if set == Charset::Utf8 {
+                            "UTF8"
+                        } else {
+                            "LATIN1"
+                        },
+                        b[at]
+                    ))
+                };
+                if let Some(at) = b.iter().position(|&x| x == 0) {
+                    return Err(bad(at));
+                }
+                Value::Text(match set {
+                    Charset::Utf8 => std::str::from_utf8(b)
+                        .map_err(|e| bad(e.valid_up_to()))?
+                        .to_string(),
+                    Charset::Latin1 => b.iter().map(|&x| char::from(x)).collect(),
                 })
             }
             F::Sha1 => blob(nucleus_crypto::sha1(bytes(&args[0])?).to_vec()),
@@ -357,6 +439,9 @@ pub(crate) fn register(r: &mut Registry) -> Result<()> {
         (F::GetByte, "get_byte"),
         (F::SetByte, "set_byte"),
         (F::OctetLength, "octet_length"),
+        (F::ConvertTo, "convert_to"),
+        (F::ConvertFrom, "convert_from"),
+        (F::ToHex, "to_hex"),
     ] {
         r.add_function(&[name], Arc::new(ByteFn(f, name)))?;
     }

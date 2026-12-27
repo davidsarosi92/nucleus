@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use nucleus_sql::ext::foreign::{
-    AggFunc, Aggregation, Change, Conjunct, Join, JoinKind, Op, Options, Order, OrderKey, Request,
-    SourceColumn,
+    AggFunc, Aggregation, Arith, Change, Computed, Conjunct, Join, JoinKind, Op, Options, Order,
+    OrderKey, Request, SourceColumn,
 };
 use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
@@ -227,6 +227,28 @@ pub trait Dialect: Send + Sync + 'static {
     fn writes(&self, rows: bool) -> bool {
         let _ = rows;
         true
+    }
+
+    /// Whether a column of type `t` plus, minus or times (`op`) a value of
+    /// it is there what it is here, or an error.  Default: whole numbers
+    /// and `numeric`.
+    fn computes(&self, t: DataType, op: Arith) -> bool {
+        let _ = op;
+        t.is_integer() || t == DataType::Numeric
+    }
+
+    /// Whether an `UPDATE` sets its columns one after the other, each from
+    /// the row as those before it left it (MySQL's), not from the row as
+    /// it was.
+    fn sets_in_turn(&self) -> bool {
+        false
+    }
+
+    /// A query with a row where the schema is there; `None`: it cannot be
+    /// asked.
+    fn schema_query(&self, schema: &str) -> Option<String> {
+        let _ = schema;
+        None
     }
 
     /// The query for the columns of a table (`table`) or of every table
@@ -545,6 +567,7 @@ pub fn change<D: Dialect>(
     o: &Options,
     cols: &[SourceColumn],
     change: &Change,
+    computed: &[Computed],
 ) -> Result<Vec<String>> {
     let into = table(d, o)?;
     let name = |i: usize| d.ident(&cols[i].name);
@@ -585,12 +608,35 @@ pub fn change<D: Dialect>(
             }
             out
         }
-        Change::Update { set, .. } if set.is_empty() => Vec::new(),
+        Change::Update { set, .. } if set.is_empty() && computed.is_empty() => Vec::new(),
         Change::Update { set, conjuncts } => {
-            let sets = set
-                .iter()
-                .map(|(c, v)| Ok(format!("{} = {}", name(*c), written(d, v, cols[*c].ty)?)))
-                .collect::<Result<Vec<_>>>()?;
+            // (What is computed first: a value given is read by none.)
+            let mut sets = Vec::with_capacity(set.len() + computed.len());
+            for x in in_order(d, cols, computed)? {
+                let (to, from, t) = (name(x.target), name(x.column), cols[x.target].ty);
+                sets.push(match &x.then {
+                    None => format!("{to} = {from}"),
+                    Some((op, v)) => {
+                        let v = if d.computes(t, *op) {
+                            d.literal(v, t)
+                        } else {
+                            None
+                        };
+                        let v = v.ok_or_else(|| {
+                            Error::feature(format!(
+                                "SET {} on a foreign table of {} takes a value: it may compute \
+                                 this one otherwise",
+                                cols[x.target].name,
+                                d.title()
+                            ))
+                        })?;
+                        format!("{to} = {from} {} {v}", op.sql())
+                    }
+                });
+            }
+            for (c, v) in set {
+                sets.push(format!("{} = {}", name(*c), written(d, v, cols[*c].ty)?));
+            }
             vec![format!(
                 "UPDATE {into} SET {}{}",
                 sets.join(", "),
@@ -599,6 +645,36 @@ pub fn change<D: Dialect>(
         }
         Change::Delete { conjuncts } => vec![format!("DELETE FROM {into}{}", of(conjuncts)?)],
     })
+}
+
+/// `computed` in an order in which each reads its column as it was.
+fn in_order<'a, D: Dialect>(
+    d: &D,
+    cols: &[SourceColumn],
+    computed: &'a [Computed],
+) -> Result<Vec<&'a Computed>> {
+    let mut left: Vec<&Computed> = computed.iter().collect();
+    if !d.sets_in_turn() {
+        return Ok(left);
+    }
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        // One whose column no other still reads.
+        let free = |x: &Computed| {
+            !left
+                .iter()
+                .any(|y| y.target != x.target && y.column == x.target)
+        };
+        let Some(i) = left.iter().position(|x| free(x)) else {
+            return Err(Error::feature(format!(
+                "{} sets columns one after the other: {} and another cannot take each other's value",
+                d.title(),
+                cols[left[0].target].name
+            )));
+        };
+        out.push(left.remove(i));
+    }
+    Ok(out)
 }
 
 fn written<D: Dialect>(d: &D, v: &Value, t: DataType) -> Result<String> {

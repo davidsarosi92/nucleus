@@ -55,6 +55,7 @@ CREATE FOREIGN TABLE big_orders SERVER hq OPTIONS (table_name 'orders');
   to it there (`CAST(k AS text) < $1`), so it compares as here; an enum by
   its label.  Kept here: an enum's ranges and patterns, a `record`'s
   comparisons, an `IN` list of more than 10000 values.
+- **Read only.**  `INSERT`, `UPDATE` and `DELETE` are refused (`0A000`).
 - **One snapshot a read.**  Each read is one remote `REPEATABLE READ READ
   ONLY` transaction (snapshot isolation); its rows come in columnar
   batches (`Client::batches`), the server waiting for each to be read.  A

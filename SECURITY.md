@@ -37,7 +37,9 @@ that receive security fixes.
 ## Scope
 
 In scope: the server and its front ends (the nucleus protocol `ncp`,
-PostgreSQL's wire protocol in `pg-compat`), authentication (SCRAM,
+PostgreSQL's and MongoDB's wire protocols, HTTP: REST, GraphQL, gRPC, MCP,
+the console), its links to other servers (foreign tables, the ODBC
+bridge, replicas, clusters), authentication (SCRAM,
 tokens, certificates, OIDC, LDAP), privileges and row-level security,
 the audit log, secrets and anything that could reveal them, the storage
 engine (a crafted or damaged file must fail with an error, not a crash

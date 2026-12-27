@@ -626,6 +626,26 @@ pub(crate) fn refuse_timed(plan: &Plan) -> Result<()> {
         });
         found || plan.children().into_iter().any(beside)
     }
+    // (Nor does what another system commits.)
+    fn foreign(plan: &Plan) -> Option<String> {
+        let mut found = match plan {
+            Plan::Foreign { source, .. } => Some(source.name.clone()),
+            _ => None,
+        };
+        plan.for_each_expr(&mut |e| {
+            e.walk(&mut |x| {
+                if let Expr::Subquery(s) = x {
+                    found = found.take().or_else(|| foreign(&s.plan));
+                }
+            })
+        });
+        found.or_else(|| plan.children().into_iter().find_map(foreign))
+    }
+    if let Some(t) = foreign(plan) {
+        return Err(Error::feature(format!(
+            "a live query cannot read {t}: changes made outside this database are not followed"
+        )));
+    }
     if beside(plan) {
         return Err(Error::feature(
             "a live query cannot read another database: its changes are not followed",

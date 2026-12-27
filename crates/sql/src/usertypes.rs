@@ -690,7 +690,7 @@ pub fn alter(txn: &mut dyn KvTxn, reg: &Registry, name: &str, change: &DomainCha
         }
         DomainChange::Rename(to) => return rename(txn, reg, t, to),
         DomainChange::Owner(to) => {
-            crate::schemas::may_be_owner(&*txn, to)?;
+            let to = &crate::schemas::may_be_owner(&*txn, to)?;
             let kind = crate::privileges::Kind::Type;
             crate::privileges::new_owner(txn, kind, name, &t.owner, to)?;
             t.owner.clone_from(to);
@@ -876,7 +876,7 @@ pub fn rename_any(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> 
 
 /// `ALTER TYPE name OWNER TO role`, of an enum or a composite type.
 pub fn set_owner(txn: &mut dyn KvTxn, name: &str, to: &str) -> Result<()> {
-    crate::schemas::may_be_owner(&*txn, to)?;
+    let to = &crate::schemas::may_be_owner(&*txn, to)?;
     let from = owner(&*txn, name)?;
     if let Some(from) = &from {
         crate::privileges::new_owner(txn, crate::privileges::Kind::Type, name, from, to)?;

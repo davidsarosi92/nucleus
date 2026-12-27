@@ -412,6 +412,52 @@ pub enum Change {
     },
 }
 
+/// What `UPDATE` computes with ([`Computed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arith {
+    /// `+`.
+    Add,
+    /// `-`.
+    Sub,
+    /// `*`.
+    Mul,
+}
+
+impl Arith {
+    /// The SQL operator.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Arith::Add => "+",
+            Arith::Sub => "-",
+            Arith::Mul => "*",
+        }
+    }
+}
+
+/// A column an `UPDATE` sets from the row as it was: `target = column`, or
+/// `target = column + 1` (§M30).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Computed {
+    /// The column set.
+    pub target: usize,
+    /// The column read, of the same type.
+    pub column: usize,
+    /// What is done to it, with a value of that type, a whole number or a
+    /// `numeric`; `None`: it is copied.
+    pub then: Option<(Arith, Value)>,
+}
+
+/// What a [`Change`] asks beyond itself ([`Connector::modify_more`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct More {
+    /// The columns an `UPDATE` computes, beside those its `set` gives
+    /// values: all from the row as it was before any was set.
+    pub computed: Vec<Computed>,
+    /// `RETURNING`: the columns asked back of each row changed, as they
+    /// are after it (a deleted row's as they were).
+    pub returning: Option<Vec<usize>>,
+}
+
 /// A remote transaction a connector holds for the local one (PLAN.md
 /// §M24.5 Y4, [`Context::transaction`]): its reads and writes share it —
 /// one snapshot — and it ends with the local transaction, committed just
@@ -979,6 +1025,35 @@ pub trait Connector: Send + Sync {
             "{} foreign tables cannot be written",
             self.name()
         )))
+    }
+
+    /// [`modify`](Self::modify) with what `more` asks beside `change`: the
+    /// rows changed and, asked for, each as a row of the table's width
+    /// (a column not asked for `NULL`).  What the source would answer
+    /// otherwise than nucleus is refused, nothing written.  Default:
+    /// refused (`0A000`) where `more` asks anything.
+    fn modify_more(
+        &self,
+        cx: &Context,
+        options: &Options,
+        columns: &[SourceColumn],
+        change: &Change,
+        more: &More,
+    ) -> Result<(u64, Vec<crate::types::Row>)> {
+        if more.returning.is_some() {
+            return Err(Error::feature(format!(
+                "RETURNING is not supported on a {} foreign table",
+                self.name()
+            )));
+        }
+        if let Some(c) = more.computed.first() {
+            return Err(Error::feature(format!(
+                "SET {} on a {} foreign table takes a value, not one computed from its rows",
+                columns[c.target].name,
+                self.name()
+            )));
+        }
+        Ok((self.modify(cx, options, columns, change)?, Vec::new()))
     }
 
     /// The chance to give each row of a read with [`Request::sample`]
@@ -1786,7 +1861,9 @@ pub fn create_mapping(
 ) -> Result<()> {
     let s = existing_server(&*txn, server_name)?;
     let role = resolve_role(role);
-    if role != PUBLIC && crate::roles::get(&*txn, &role)?.is_none() {
+    // (An unclaimed database's administrator is no role of it.)
+    let known = role == PUBLIC || role == access::current().user;
+    if !known && crate::roles::get(&*txn, &role)?.is_none() {
         return Err(Error::undefined_object(format!(
             "role \"{role}\" does not exist"
         )));
@@ -2337,6 +2414,18 @@ pub enum ImportFilter {
     Except(Vec<String>),
 }
 
+/// `ALTER TABLE t OWNER TO role` of a foreign table; `false`: `name` is
+/// none.
+pub(crate) fn set_owner(txn: &mut dyn KvTxn, name: &str, to: &str) -> Result<bool> {
+    let Some(mut t) = table(&*txn, name)? else {
+        return Ok(false);
+    };
+    privileges::new_owner(txn, Kind::Table, name, &t.owner, to)?;
+    t.owner = to.to_string();
+    txn.put(&key(&TABLES, &[&t.name]), &t.encode())?;
+    Ok(true)
+}
+
 /// A role renamed: its mappings follow.
 pub fn rename_role(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
     for mut m in mappings(&*txn)?.into_iter().filter(|m| m.role == from) {
@@ -2840,10 +2929,32 @@ impl Source {
 
     /// Makes `change` to it as the current user ([`Connector::modify`]):
     /// its user mapping and locations as a read's.
-    pub fn modify(&self, call: &CallContext, change: &Change) -> Result<u64> {
+    /// The rows `more` asks back, each of the table's columns' types.
+    pub fn modify(
+        &self,
+        call: &CallContext,
+        change: &Change,
+        more: &More,
+    ) -> Result<(u64, Vec<crate::types::Row>)> {
         let (c, o, admin) = self.opened(call)?;
         let cx = context(call, &*c, &o, admin)?;
-        c.modify(&cx, &o, &self.columns, change)
+        let (n, mut rows) = c.modify_more(&cx, &o, &self.columns, change, more)?;
+        for row in &mut rows {
+            if row.len() != self.columns.len() {
+                return Err(Error::internal(format!(
+                    "the source of {} returned a row of {} columns, not {}",
+                    self.name,
+                    row.len(),
+                    self.columns.len()
+                )));
+            }
+            for (v, c) in row.iter_mut().zip(&self.columns) {
+                if !matches!(v, Value::Null) && v.data_type() != Some(c.ty) {
+                    *v = std::mem::replace(v, Value::Null).cast(c.ty)?;
+                }
+            }
+        }
+        Ok((n, rows))
     }
 
     /// Whether its connector may read it as columns (no I/O; not when it

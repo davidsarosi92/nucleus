@@ -1327,7 +1327,7 @@ pub fn alter(
             return Ok(kind);
         }
         RoutineChange::Owner(to) => {
-            crate::schemas::may_be_owner(&*txn, to)?;
+            let to = &crate::schemas::may_be_owner(&*txn, to)?;
             crate::privileges::new_owner(txn, Kind::Function, &r.object(), &r.owner, to)?;
             r.owner = to.clone();
         }

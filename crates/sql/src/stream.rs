@@ -291,7 +291,9 @@ pub(crate) fn refuse_change(txn: &dyn KvTxn, stmt: &crate::ast::Statement) -> Re
         S::AttachPartition { table, .. } | S::DetachPartition { table, .. } => {
             (vec![table], "partitions of")
         }
-        S::AlterTable { table, change } if !matches!(change, TableChange::Rename(_)) => {
+        S::AlterTable { table, change }
+            if !matches!(change, TableChange::Rename(_) | TableChange::Owner(_)) =>
+        {
             (vec![table], "ALTER TABLE on")
         }
         S::Truncate { tables, .. } => (tables.iter().collect(), "TRUNCATE of"),

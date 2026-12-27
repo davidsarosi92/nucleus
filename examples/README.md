@@ -22,6 +22,9 @@ target/release/nucleus server ./mydb
 | Swift | `swift run --package-path examples/swift-cli quickstart` |
 | C++ | `cc -std=c99 -c drivers/c/nucleus.c -o nucleus.o && c++ -std=c++17 -Idrivers/c -Idrivers/cpp examples/cpp/quickstart.cpp nucleus.o -o quickstart && ./quickstart` |
 
+Go's and .NET's quickstarts are in their drivers' READMEs
+([`drivers/go`](../drivers/go), [`drivers/dotnet`](../drivers/dotnet)).
+
 **Applications, their settings from the environment** — the same
 bookshelf service (`GET`/`POST /books`, `GET /about`: the settings as it
 runs with them) in five stacks, each with a test against a server and a

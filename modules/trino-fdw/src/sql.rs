@@ -8,7 +8,7 @@
 //! have more than microseconds (compared as it is read, rounded to them),
 //! a `char(n)` is filled up with blanks (compared and read without them).
 
-use nucleus_sql::ext::foreign::{AggFunc, Change, Op, Options, SourceColumn};
+use nucleus_sql::ext::foreign::{AggFunc, Arith, Change, Op, Options, SourceColumn};
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 use nucleus_sql_fdw::dialect::{Dialect, one_of, quoted};
 use nucleus_sql_fdw::link::Target;
@@ -254,6 +254,20 @@ impl Dialect for Trino {
             )),
             _ => Ok(None),
         }
+    }
+
+    /// (A `smallint` plus an `integer` is no `smallint` there, a decimal's
+    /// sum one of more digits: neither is stored without a cast that
+    /// rounds.)
+    fn computes(&self, t: DataType, _: Arith) -> bool {
+        matches!(t, DataType::Integer | DataType::BigInt)
+    }
+
+    fn schema_query(&self, schema: &str) -> Option<String> {
+        Some(format!(
+            "SELECT schema_name FROM information_schema.schemata WHERE schema_name = {}",
+            quoted(&schema.to_lowercase())
+        ))
     }
 
     fn columns_query(&self, schema: Option<&str>, table: Option<&str>) -> String {

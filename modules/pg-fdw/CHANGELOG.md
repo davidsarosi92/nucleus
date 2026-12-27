@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `UPDATE … SET n = n + 1` and `SET a = b`, computed there; `RETURNING`.
+- `IMPORT FOREIGN SCHEMA` of a schema that is not there: `3F000`.
 - `uuid[]`, `json[]` and `jsonb[]` columns come as arrays (they came as
   text): nucleus 0.5.0 has arrays of those types.
 - **Changed:** `sslmode` is `verify-full` unless given, `prefer` on this

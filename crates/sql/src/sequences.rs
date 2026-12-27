@@ -198,7 +198,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Sequence>> {
     Ok(out)
 }
 
-fn put(txn: &mut dyn KvTxn, s: &Sequence) -> Result<()> {
+pub(crate) fn put(txn: &mut dyn KvTxn, s: &Sequence) -> Result<()> {
     txn.put(&def_key(&s.name), &s.encode())?;
     Ok(())
 }

@@ -23674,6 +23674,20 @@ has the feature), DOCS, changelog.
   *Later, not in 0.5.0:* DuckDB's own file format.  It has no server;
   Parquet files go both ways today.
 
+- **A16 — the small gaps found on the way** (the owner's word,
+  2026-12-27).  ✅ 2026-12-27: `CREATE TABLE … (LIKE …)` (`like.rs`, its
+  meaning PostgreSQL's documentation's), `ALTER TABLE … OWNER TO`, `SELECT
+  FROM t`, `to_hex`, `convert_to`, `convert_from`, a scalar subquery's
+  column name; `slt/133_like_and_names.slt` is checked against PostgreSQL
+  18.  Foreign tables: `UPDATE … SET n = n + 1` sent as such
+  (`foreign::Computed`), not read, computed and written back — two who
+  count up at once would lose one — and only what the source computes as
+  nucleus does or fails: SQL Server may round a product of decimals,
+  SQLite goes past a bigint in floating point, MySQL sets its columns one
+  after the other; `RETURNING` from PostgreSQL.  Found: `OWNER TO
+  CURRENT_USER` was resolved when the text was read, before the session's
+  role is known; it is now when it runs (`schemas::SELF`).
+
 **B — drivers and distribution.**
 
 - **B1 — TLS in the Swift driver**, by the system's Network framework:

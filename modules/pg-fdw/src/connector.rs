@@ -46,10 +46,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use nucleus_sql::ext::foreign::{
     AggFunc, Aggregation, Attempt, Change, Conjunct, Connector, Context, Join, JoinKind, Location,
-    Op, Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support,
+    More, Op, Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support,
     matches,
 };
-use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
+use nucleus_sql::ext::{DataType, Error, Result, Row, TypeRef, Value};
 
 use crate::client::{Client, Config, Isolation, SslMode, Tls};
 use crate::convert::{RowConverter, data_type};
@@ -817,9 +817,6 @@ impl Connector for Postgres {
         Ok((rows > 2.0 * size as f64).then(|| size as f64 / rows))
     }
 
-    /// `INSERT` (500 rows a statement), `UPDATE … SET column = value` and
-    /// `DELETE`, their conditions as a read's; in the local transaction's
-    /// remote one, else in one of its own committed at once.
     fn modify(
         &self,
         cx: &Context,
@@ -827,6 +824,22 @@ impl Connector for Postgres {
         cols: &[SourceColumn],
         change: &Change,
     ) -> Result<u64> {
+        let (n, _) = self.modify_more(cx, o, cols, change, &More::default())?;
+        Ok(n)
+    }
+
+    /// `INSERT` (500 rows a statement), `UPDATE … SET column = value` (or
+    /// what is computed from the row) and `DELETE`, their conditions as a
+    /// read's, their `RETURNING` PostgreSQL's; in the local transaction's
+    /// remote one, else in one of its own committed at once.
+    fn modify_more(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        change: &Change,
+        more: &More,
+    ) -> Result<(u64, Vec<Row>)> {
         // A live copy's next read takes the changes, its freshness aside —
         // committed with their WAL written (logical decoding reads that
         // far), whatever the server's synchronous_commit.
@@ -881,19 +894,25 @@ impl Connector for Postgres {
                     .collect()
             }
             Change::Update { set, conjuncts } => {
-                if set.is_empty() {
-                    return Ok(0);
-                }
+                let name = |c: usize| quote_ident(&cols[c].name);
                 let sets: Vec<String> = set
                     .iter()
-                    .map(|(c, v)| {
-                        format!(
-                            "{} = {}",
-                            quote_ident(&cols[*c].name),
-                            write_literal(v, cols[*c].ty)
-                        )
-                    })
+                    .map(|(c, v)| format!("{} = {}", name(*c), write_literal(v, cols[*c].ty)))
+                    .chain(more.computed.iter().map(|x| {
+                        let (to, from) = (name(x.target), name(x.column));
+                        match &x.then {
+                            None => format!("{to} = {from}"),
+                            Some((op, v)) => format!(
+                                "{to} = {from} {} {}",
+                                op.sql(),
+                                write_literal(v, cols[x.target].ty)
+                            ),
+                        }
+                    }))
                     .collect();
+                if sets.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
                 vec![format!(
                     "UPDATE {table} SET {}{}",
                     sets.join(", "),
@@ -904,20 +923,47 @@ impl Connector for Postgres {
                 vec![format!("DELETE FROM {table}{}", conds(conjuncts)?)]
             }
         };
+        let back = more.returning.as_deref().map(|asked| {
+            let names: Vec<String> = asked.iter().map(|&c| quote_ident(&cols[c].name)).collect();
+            match names.is_empty() {
+                // (Rows of nothing asked for are rows still.)
+                true => " RETURNING NULL".to_string(),
+                false => format!(" RETURNING {}", names.join(", ")),
+            }
+        });
         let statements: Vec<String> = live
             .iter()
             .map(|_| "SET LOCAL synchronous_commit = on".to_string())
-            .chain(statements)
+            .chain((statements.into_iter()).map(|s| s + back.as_deref().unwrap_or_default()))
             .collect();
+        let run = |c: &mut Client, s: &str, back: &mut Vec<Row>| -> Result<u64> {
+            let Some(asked) = &more.returning else {
+                return Ok(c.execute(s)?);
+            };
+            let Some(r) = c.simple_query(s)?.pop() else {
+                return Ok(0);
+            };
+            let n = r.rows_affected().unwrap_or(0);
+            for row in r.rows {
+                let values = crate::convert::row_values(&r.columns, row)?;
+                let mut out = vec![Value::Null; cols.len()];
+                for (&c, v) in asked.iter().zip(values) {
+                    out[c] = v;
+                }
+                back.push(out);
+            }
+            Ok(n)
+        };
+        let mut rows = Vec::new();
         match self.held(cx, o)? {
             Some(held) => {
                 held.wrote.store(true, Relaxed);
                 held.with(|c| {
                     let mut n = 0;
                     for s in &statements {
-                        n += c.execute(s)?;
+                        n += run(c, s, &mut rows)?;
                     }
-                    Ok(n)
+                    Ok((n, std::mem::take(&mut rows)))
                 })
             }
             None => {
@@ -925,19 +971,19 @@ impl Connector for Postgres {
                 c.begin(Isolation::RepeatableRead, false)?;
                 let mut n = 0;
                 for s in &statements {
-                    match c.execute(s) {
+                    match run(&mut c, s, &mut rows) {
                         Ok(k) => n += k,
                         Err(e) => {
                             let _ = c.rollback();
                             c.close();
-                            return Err(e.into());
+                            return Err(e);
                         }
                     }
                 }
                 let r = c.commit();
                 c.close();
                 r?;
-                Ok(n)
+                Ok((n, rows))
             }
         }
     }
@@ -998,7 +1044,20 @@ impl Connector for Postgres {
              ORDER BY c.relname, a.attnum",
             &[Some(schema)],
         )?;
+        let there = !r.rows.is_empty()
+            || !client
+                .query(
+                    "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1",
+                    &[Some(schema)],
+                )?
+                .rows
+                .is_empty();
         client.close();
+        if !there {
+            return Err(Error::invalid_schema(format!(
+                "schema \"{schema}\" does not exist on the remote server"
+            )));
+        }
         let mut out: Vec<RemoteTable> = Vec::new();
         for row in &r.rows {
             let rel = row[0].clone().unwrap_or_default();

@@ -102,6 +102,7 @@ pub use nucleus_kernels as kernels;
 pub mod large;
 pub mod laws;
 pub mod lexer;
+mod like;
 pub mod lint;
 pub mod live;
 mod locking;

@@ -71,6 +71,7 @@ pub(crate) fn alter_table(
             crate::sequences::follow_rename(txn, table, None, to)
         }
         TableChange::SetSchema(schema) => set_schema(txn, reg, table, schema),
+        TableChange::Owner(to) => set_owner(txn, reg, table, to),
         TableChange::RenameConstraint { from, to } => rename_constraint(txn, table, from, to),
         TableChange::ValidateConstraint(name) => crate::fk::validate(txn, reg, table, name),
         TableChange::AlterConstraint { name, timing } => {
@@ -584,6 +585,39 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
 
 /// `ALTER TABLE table SET SCHEMA schema`: with its indexes, its
 /// statistics, the sequences its columns own and a queue's dead letters.
+/// `ALTER TABLE t OWNER TO role`, of a view or a foreign table too: with
+/// it the sequences its columns own and a queue's dead letters.
+fn set_owner(txn: &mut dyn KvTxn, reg: &Registry, table: &str, to: &str) -> Result<()> {
+    use crate::privileges::Kind;
+    crate::privileges::Checker::new().require_owner(&*txn, Kind::Table, table)?;
+    if crate::views::get(&*txn, table)?.is_some() {
+        let owner = crate::ast::ViewChange::Owner(Some(to.to_string()));
+        return crate::views::alter(txn, reg, table, false, &owner);
+    }
+    let to = &schemas::may_be_owner(&*txn, to)?;
+    if crate::foreign::set_owner(txn, table, to)? {
+        return Ok(());
+    }
+    let mut t = catalog::table(&*txn, table)?;
+    let dead = t.queue.as_ref().map(|q| q.dead);
+    let from = t.owner.replace(to.to_string());
+    catalog::update_table(txn, &t)?;
+    if let Some(from) = from {
+        crate::privileges::new_owner(txn, Kind::Table, table, &from, to)?;
+    }
+    for mut s in crate::sequences::owned(&*txn, table, None)? {
+        crate::privileges::new_owner(txn, Kind::Sequence, &s.name, &s.owner, to)?;
+        s.owner = to.to_string();
+        crate::sequences::put(txn, &s)?;
+    }
+    if let Some(dead) = dead
+        && let Some(d) = catalog::tables(&*txn)?.into_iter().find(|d| d.id == dead)
+    {
+        set_owner(txn, reg, &d.name, to)?;
+    }
+    Ok(())
+}
+
 fn set_schema(txn: &mut dyn KvTxn, reg: &Registry, table: &str, schema: &str) -> Result<()> {
     let to = schemas::qualified(schema, schemas::plain(table));
     let t = catalog::table(&*txn, table)?;

@@ -1335,3 +1335,34 @@ fn a_write_beyond_recall_is_made_once() {
     assert_eq!(SENT.load(Relaxed), 2);
     assert_eq!(rows(&mut s, "SELECT n FROM l"), [["12"]]);
 }
+
+/// What only the source could answer is refused, nothing asked of it: a
+/// connector that computes nothing, and a live query (§M30).
+#[test]
+fn what_a_foreign_table_is_not_asked() {
+    let mut s = session();
+    setup(&mut s);
+    let t = rows(&mut s, "SELECT name FROM nc_catalog.foreign_tables")[0][0].clone();
+    let e = err(&mut s, &format!("SUBSCRIBE q AS SELECT * FROM {t}"));
+    assert!(e.code == "0A000" && e.message.contains(&t), "{e}");
+    let e = err(
+        &mut s,
+        &format!("SUBSCRIBE q AS SELECT 1 WHERE EXISTS (SELECT FROM {t})"),
+    );
+    assert_eq!(e.code, "0A000", "{e}");
+    // An unclaimed database's administrator is no role of it, and maps
+    // itself; and gives itself what is its own.
+    s.execute(
+        "CREATE SERVER own FOREIGN DATA WRAPPER memory;
+         CREATE USER MAPPING FOR CURRENT_USER SERVER own",
+    )
+    .unwrap();
+    s.execute(&format!("ALTER TABLE {t} OWNER TO CURRENT_USER"))
+        .unwrap();
+    s.execute(&format!(
+        "CREATE ROLE ann; ALTER TABLE {t} OWNER TO ann; SET ROLE ann"
+    ))
+    .unwrap();
+    s.execute(&format!("GRANT SELECT ON {t} TO PUBLIC"))
+        .unwrap();
+}

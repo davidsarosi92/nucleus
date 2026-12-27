@@ -311,21 +311,30 @@ fn reserved(txn: &dyn KvTxn, reg: &Registry, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the current role may give objects to `owner`: an
-/// administrator, or a member of it.
-pub(crate) fn may_be_owner(txn: &dyn KvTxn, owner: &str) -> Result<()> {
+/// The role `CURRENT_USER` is, as a statement read keeps it: whose it is
+/// is known when it runs, not when it is read (a text may be kept through
+/// a `SET ROLE`).
+pub(crate) const SELF: &str = "\u{1}current_user";
+
+/// The role `owner` names ([`SELF`]: the current one), which the current
+/// role may give objects to: as an administrator, or a member of it.
+pub(crate) fn may_be_owner(txn: &dyn KvTxn, owner: &str) -> Result<String> {
+    let who = crate::access::current();
+    if owner == SELF || who.user == owner {
+        // (An unclaimed database's administrator is no role of it.)
+        return Ok(who.user.clone());
+    }
     if crate::roles::get(txn, owner)?.is_none() {
         return Err(Error::undefined_object(format!(
             "role \"{owner}\" does not exist"
         )));
     }
-    let who = crate::access::current();
     if !who.superuser && !crate::roles::is_member(txn, &who.user, owner)? {
         return Err(Error::insufficient_privilege(format!(
             "must be able to SET ROLE \"{owner}\""
         )));
     }
-    Ok(())
+    Ok(owner.to_string())
 }
 
 /// `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION owner]`.
@@ -336,15 +345,14 @@ pub fn create(
     owner: Option<&str>,
     if_not_exists: bool,
 ) -> Result<()> {
+    let own = crate::access::current();
+    let name = if name == SELF { &own.user } else { name };
     if if_not_exists && exists(&*txn, name)? {
         return Ok(());
     }
     reserved(&*txn, reg, name)?;
     let owner = match owner {
-        Some(o) => {
-            may_be_owner(&*txn, o)?;
-            o.to_string()
-        }
+        Some(o) => may_be_owner(&*txn, o)?,
         None => crate::access::current().user.clone(),
     };
     put(
@@ -368,9 +376,9 @@ fn existing(txn: &dyn KvTxn, name: &str, what: &str) -> Result<Schema> {
 /// `ALTER SCHEMA name OWNER TO owner`.
 pub fn set_owner(txn: &mut dyn KvTxn, name: &str, owner: &str) -> Result<()> {
     let mut s = existing(&*txn, name, "given to a role")?;
-    may_be_owner(&*txn, owner)?;
-    crate::privileges::new_owner(txn, Kind::Schema, name, &s.owner, owner)?;
-    s.owner = owner.to_string();
+    let owner = may_be_owner(&*txn, owner)?;
+    crate::privileges::new_owner(txn, Kind::Schema, name, &s.owner, &owner)?;
+    s.owner = owner;
     put(txn, &s)
 }
 

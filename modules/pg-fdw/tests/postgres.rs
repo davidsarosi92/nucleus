@@ -1450,11 +1450,107 @@ fn connector(pg: &Pg) {
         scalar(&mut c, "SELECT count(*) FROM shop.notes WHERE id = 5").as_deref(),
         Some("0")
     );
+    // Computed there from the row as it was, and RETURNING (§M30).
+    c.simple_query(
+        "CREATE TABLE shop.sums (id int4 PRIMARY KEY, a int4, b int4, s int2, big int8,
+             n numeric(12,2), t text DEFAULT 'there');
+         INSERT INTO shop.sums VALUES (1, 1, 2, 3, 4, 10.50), (2, 2147483647, 5, 32767, 9, 1);
+         GRANT ALL ON shop.sums TO u_scram;",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (sums) FROM SERVER shop INTO public")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "UPDATE sums AS x SET a = b, b = a, s = s - 1, big = 2 * big, n = n * 1.1, t = 'here'
+             WHERE x.id = 1 RETURNING *, x.a + x.b AS sum, (SELECT count(*) FROM notes) > 0"
+        ),
+        vec![vec!["1", "2", "1", "2", "8", "11.55", "here", "3", "t"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO sums (id, a) SELECT i, i FROM generate_series(10, 1200) i RETURNING t, id"
+        )
+        .len(),
+        1191
+    );
+    assert_eq!(
+        rows(&mut s, "INSERT INTO sums (id) VALUES (3) RETURNING t, a"),
+        vec![vec!["there", "NULL"]]
+    );
+    assert_eq!(
+        rows(&mut s, "DELETE FROM sums WHERE id >= 1199 RETURNING 7, id"),
+        vec![vec!["7", "1199"], vec!["7", "1200"]]
+    );
+    assert_eq!(
+        rows(&mut s, "DELETE FROM sums WHERE id = 1198 RETURNING 'gone'"),
+        vec![vec!["gone"]]
+    );
+    // In a WITH, and a parameter in what is computed.
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH u AS (UPDATE sums SET a = a + 5 WHERE id IN (3, 11) RETURNING id, a)
+             SELECT * FROM u ORDER BY id"
+        ),
+        vec![vec!["3", "NULL"], vec!["11", "16"]]
+    );
+    s.execute(
+        "PREPARE more (int8, int4) AS UPDATE sums SET big = big + $1 WHERE id = $2 RETURNING big",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut s, "EXECUTE more (5, 1)"), vec![vec!["13"]]);
+    // Past its type's end: PostgreSQL's error, nothing changed.
+    for q in [
+        "UPDATE sums SET a = a + 1 WHERE id = 2",
+        "UPDATE sums SET s = s + 1 WHERE id = 2",
+    ] {
+        assert_eq!(s.execute(q).unwrap_err().code, "22003", "{q}");
+    }
+    // A RETURNING that fails here undoes what was written there.
+    assert_eq!(
+        s.execute("UPDATE sums SET b = 0 WHERE id = 2 RETURNING 1 / b")
+            .unwrap_err()
+            .code,
+        "22012"
+    );
+    assert_eq!(
+        scalar(
+            &mut c,
+            "SELECT a || ' ' || b || ' ' || s FROM shop.sums WHERE id = 2"
+        )
+        .as_deref(),
+        Some("2147483647 5 32767")
+    );
+    for (q, code) in [
+        ("UPDATE sums SET a = 1, a = a + 1", "42601"),
+        ("UPDATE sums SET a = big", "0A000"),
+        ("UPDATE sums SET a = a + b", "0A000"),
+        ("UPDATE sums SET a = 1 - a", "0A000"),
+        ("UPDATE sums SET a = a / 2", "0A000"),
+        ("UPDATE sums SET a = a + 3000000000", "0A000"),
+        ("UPDATE sums SET a = 1 RETURNING nothing", "42703"),
+        ("UPDATE sums SET a = 1 RETURNING other.*", "42P01"),
+    ] {
+        assert_eq!(s.execute(q).unwrap_err().code, code, "{q}");
+    }
+    // A schema that is not there, and one with no tables.
+    c.simple_query("CREATE SCHEMA nothing_in; GRANT USAGE ON SCHEMA nothing_in TO u_scram")
+        .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA nothing_in FROM SERVER shop INTO public")
+        .unwrap();
+    assert_eq!(
+        s.execute("IMPORT FOREIGN SCHEMA nowhere FROM SERVER shop INTO public")
+            .unwrap_err()
+            .code,
+        "3F000"
+    );
     // Not sent, refused, nothing written.
     for q in [
         "UPDATE notes SET body = body || '!' WHERE id = 1",
         "DELETE FROM notes WHERE length(body) > 3",
-        "INSERT INTO notes (id, body) VALUES (9, 'x') RETURNING id",
         "INSERT INTO notes (id, body) VALUES (9, 'x') ON CONFLICT DO NOTHING",
     ] {
         let e = s.execute(q).unwrap_err();
@@ -1472,6 +1568,17 @@ fn connector(pg: &Pg) {
         .execute("INSERT INTO notes (id, body) VALUES (8, 'eight')")
         .unwrap_err();
     assert!(e.code == "42501" && e.message.contains("notes"), "{e}");
+    s.execute("RESET ROLE; GRANT UPDATE, INSERT ON sums TO clerk; SET ROLE clerk")
+        .unwrap();
+    s.execute("UPDATE sums SET a = 9 WHERE false").unwrap_err();
+    for q in [
+        "UPDATE sums SET a = a + 1",
+        "UPDATE sums SET a = 1 RETURNING a",
+        "INSERT INTO sums (id) VALUES (5000) RETURNING id",
+    ] {
+        let e = s.execute(q).unwrap_err();
+        assert!(e.code == "42501" && e.message.contains("sums"), "{q}: {e}");
+    }
     s.execute("RESET ROLE").unwrap();
     // Text's extremes by bytes, whatever the remote column's collation.
     assert_eq!(

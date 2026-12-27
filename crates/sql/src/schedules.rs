@@ -298,8 +298,7 @@ impl Change {
             }
             Change::Owner(name, to) => {
                 let mut s = owned(&*txn, name)?;
-                crate::schemas::may_be_owner(&*txn, to)?;
-                s.owner = to.clone();
+                s.owner = crate::schemas::may_be_owner(&*txn, to)?;
                 put(txn, &s)
             }
             Change::Enabled(name, on) => {

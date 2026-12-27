@@ -27,6 +27,8 @@ IMPORT FOREIGN SCHEMA dbo FROM SERVER erp INTO public;
 - **Writes**: `INSERT`, `UPDATE`, `DELETE`, in one transaction there for the
   local one.  A character a `varchar`'s code page lacks is refused, where
   SQL Server would store `?`.
+  `UPDATE … SET n = n + 1` is computed there, but a
+  `numeric` times a value, which it may round; no `RETURNING`.
 - **A transaction's reads** are of one snapshot where the database has
   `ALLOW_SNAPSHOT_ISOLATION ON`; else each statement sees what is
   committed by then.
