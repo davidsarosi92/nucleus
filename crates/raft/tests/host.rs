@@ -86,6 +86,15 @@ fn wait(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Sets the flag as it goes, a panic among the ways.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A command run through host `first`, following its hints.
 fn call(hosts: &BTreeMap<u64, Host>, first: u64, op: Op) -> Option<Vec<u8>> {
     let mut at = first;
@@ -504,6 +513,9 @@ fn two_members_behind_share_a_snapshot() {
     CUT.lock().unwrap().retain(|c| !cut.contains(c));
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
+        // The writers stopped however this ends: the scope waits for them,
+        // so that a wait failed below hung the test and said nothing.
+        let _stop = StopOnDrop(&stop);
         for t in 0..4u64 {
             let (h, stop) = (&hosts[&leader], &stop);
             sc.spawn(move || {
@@ -514,20 +526,37 @@ fn two_members_behind_share_a_snapshot() {
                 }
             });
         }
+        // Following a leader again, or leading: leaderships are spread over
+        // the nodes, and one just back may be given the range's (for ten
+        // seconds and more — taken for not back, on a slow machine).
         let caught = |n: u64| {
-            let lead = hosts[&leader].status();
             let s = hosts[&n].status();
             s.directory.is_some()
-                && s.groups
-                    .iter()
-                    .any(|&(g, r)| g == 2 && r == nucleus_raft::Role::Follower)
-                && lead.groups.iter().any(|&(g, _)| g == 2)
+                && s.groups.iter().any(|&(g, r)| {
+                    g == 2 && matches!(r, nucleus_raft::Role::Follower | nucleus_raft::Role::Leader)
+                })
         };
-        wait("both followers back", 30, || {
-            behind.iter().all(|&n| caught(n))
-        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while !behind.iter().all(|&n| caught(n)) {
+            if Instant::now() >= until {
+                let seen: Vec<String> = hosts
+                    .iter()
+                    .map(|(n, h)| {
+                        let s = h.status();
+                        format!(
+                            "{n}: {:?}, silent {:?}, {} snapshots, {} installs, failed {:?}",
+                            s.groups, s.silent, s.snapshots, s.installs, s.failed
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "{behind:?} not back in 30 s (leader at first {leader}):\n{}",
+                    seen.join("\n")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::thread::sleep(Duration::from_secs(2));
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     // (Counted where installed: the leader's own compactions as the log
     // grows are no snapshot sent.)
