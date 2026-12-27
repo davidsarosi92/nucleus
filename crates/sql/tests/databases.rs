@@ -45,12 +45,18 @@ impl Host for Memory {
         }
         all.get(&id)
             .cloned()
-            .map(|kv| Opened {
-                kv,
-                keys: Keys {
-                    secrets: Some(Arc::new(StaticKey([id as u8; 32]))),
-                    ..Keys::default()
-                },
+            .map(|kv| {
+                // (Of the whole number, which is random: of one byte of it,
+                // two databases' keys were the same once in 256 runs.)
+                let mut key = [0; 32];
+                key[..8].copy_from_slice(&id.to_be_bytes());
+                Opened {
+                    kv,
+                    keys: Keys {
+                        secrets: Some(Arc::new(StaticKey(key))),
+                        ..Keys::default()
+                    },
+                }
             })
             .ok_or_else(|| Error::internal("no such files"))
     }

@@ -93,6 +93,7 @@ extension API it is written for.
 
 | module | version | extension API | with this server |
 |---|---|---|---|
+| `announce` | 0.1.0 | 1 | yes |
 | `aws` | 0.1.3 | 1 | yes |
 | `aws-kms` | 0.1.3 | 1 | yes |
 | `azure-kv` | 0.1.3 | 1 | yes |
