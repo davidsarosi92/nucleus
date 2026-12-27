@@ -11,11 +11,13 @@
 /// "cannot listen on …: Address already in use … by pid … (nucleus)").
 /// Each port handed out once in the process: a port free now is free for
 /// every test running beside this one too, and two of them picking it
-/// before either's server binds it collided (gh #55).
+/// before either's server binds it collided (gh #55).  Test programs
+/// running beside one another take theirs from blocks of their own.
 pub fn spare_ports(n: usize) -> Vec<u16> {
     use std::hash::{BuildHasher, Hasher};
     static HANDED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let first = 20_000 + block() * BLOCK;
     let mut out: Vec<u16> = Vec::new();
     for attempt in 0..10_000u64 {
         if out.len() == n {
@@ -24,7 +26,7 @@ pub fn spare_ports(n: usize) -> Vec<u16> {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(attempt);
         h.write_u32(std::process::id());
-        let port = 20_000 + (h.finish() % 12_000) as u16;
+        let port = first + (h.finish() % u64::from(BLOCK)) as u16;
         if !out.contains(&port)
             && !handed.contains(&port)
             && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -32,7 +34,28 @@ pub fn spare_ports(n: usize) -> Vec<u16> {
             out.push(port);
         }
     }
-    assert_eq!(out.len(), n, "no {n} spare ports in 20000–31999");
+    assert_eq!(out.len(), n, "no {n} spare ports from {first} on");
     handed.extend(&out);
     out
+}
+
+/// The ports of a block, and how many blocks there are.
+const BLOCK: u16 = 500;
+const BLOCKS: u16 = 24;
+
+/// This process's block: the first whose own port (19000 on) it could
+/// bind, which it keeps to its end.
+fn block() -> u16 {
+    static MINE: std::sync::OnceLock<(u16, Option<std::net::TcpListener>)> =
+        std::sync::OnceLock::new();
+    MINE.get_or_init(|| {
+        (0..BLOCKS)
+            .find_map(|b| {
+                let held = std::net::TcpListener::bind(("127.0.0.1", 19_000 + b)).ok()?;
+                Some((b, Some(held)))
+            })
+            // (All taken: one by chance.)
+            .unwrap_or(((std::process::id() % u32::from(BLOCKS)) as u16, None))
+    })
+    .0
 }
