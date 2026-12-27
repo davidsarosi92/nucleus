@@ -26,6 +26,7 @@ password_lifetime infinity false
 password_min_length 1 false
 routine_reach remote false
 schedule_history 30 days false
+show_release off false
 statement_timeout 0 false
 superuser_from any false
 work_mem 64MB false

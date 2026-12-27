@@ -325,6 +325,12 @@ pub const KNOWN: &[Known] = &[
         check: crate::superusers::check,
     },
     Known {
+        name: SHOW_RELEASE,
+        default: "off",
+        description: "on: the server tells its release to who asks what it is before a login (nucleus identify); off: that it is nucleus, its protocol's versions and whether it speaks TLS alone",
+        check: on_or_off,
+    },
+    Known {
         name: "login_lock_failures",
         default: "10",
         description: "failed logins in a row after which a role is locked for login_lock_time",
@@ -356,7 +362,8 @@ const AN_ADMINISTRATORS: [&str; 11] = [
 
 /// The settings about roles and logins, which the main database keeps for
 /// the server.
-const OF_THE_SERVER: [&str; 6] = [
+const OF_THE_SERVER: [&str; 7] = [
+    SHOW_RELEASE,
     crate::superusers::SETTING,
     "password_min_length",
     "password_lifetime",
@@ -364,6 +371,17 @@ const OF_THE_SERVER: [&str; 6] = [
     "login_lock_time",
     crate::databases::NEW_ACCESS,
 ];
+
+/// Whether a server tells its release before a login.
+pub const SHOW_RELEASE: &str = "show_release";
+
+fn on_or_off(v: &str) -> Result<String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok("on".into()),
+        "off" | "false" | "no" | "0" => Ok("off".into()),
+        _ => Err(Error::invalid_parameter("on or off")),
+    }
+}
 
 fn closed_or_open(v: &str) -> Result<String> {
     match v.to_ascii_lowercase().as_str() {

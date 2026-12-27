@@ -535,6 +535,10 @@ fn serve(
         out.write_all(&cancel(&first.1, &log))?;
         return out.flush();
     }
+    if first.0 == nucleus_wire::kind::IDENTIFY {
+        out.write_all(&identity(&*kv, config))?;
+        return out.flush();
+    }
     // Hello, and the login it starts.
     let hello = login(
         first,
@@ -769,6 +773,26 @@ fn cancel(body: &[u8], log: &dyn Fn(&str, &str)) -> Vec<u8> {
         }
         Err(e) => error_msg(&malformed(e), 0),
     }
+}
+
+/// The answer to who this server is (`i`), to anybody: nothing of its
+/// databases, roles or cluster, and its release where the setting
+/// `show_release` lets it (not where that cannot be read).
+fn identity(kv: &dyn Kv, config: &Config) -> Vec<u8> {
+    let shown = kv
+        .begin(nucleus_kv::TxnOptions::read_only())
+        .map_err(nucleus_sql::Error::from)
+        .and_then(|txn| nucleus_sql::dbsettings::get(&*txn, nucleus_sql::dbsettings::SHOW_RELEASE))
+        .is_ok_and(|v| v == "on");
+    nucleus_wire::frame(
+        nucleus_wire::kind::IDENTIFY,
+        &nucleus_wire::identify::body(&nucleus_wire::identify::Identity {
+            oldest: MIN_VERSION,
+            newest: VERSION,
+            tls: config.tls.is_some(),
+            release: shown.then(|| env!("CARGO_PKG_VERSION").to_string()),
+        }),
+    )
 }
 
 /// Welcome (the version agreed, the server, the session's id, its secret)
@@ -1166,6 +1190,10 @@ impl Exchange {
             let first = read_message(input)?;
             if first.0 == nucleus_wire::kind::CANCEL {
                 out.write_all(&cancel(&first.1, &log))?;
+                return Ok(Next::End);
+            }
+            if first.0 == nucleus_wire::kind::IDENTIFY {
+                out.write_all(&identity(&*self.kv, &self.config))?;
                 return Ok(Next::End);
             }
             match login(first, input, out, &self.kv, &self.config, None, None, &log)? {

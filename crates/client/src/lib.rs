@@ -33,10 +33,12 @@
 
 mod cancel;
 pub mod columns;
+mod identify;
 mod pool;
 pub mod sync;
 
 pub use cancel::CancelToken;
+pub use identify::{Found, identify};
 pub use pool::{Pool, PoolOptions, PoolStats, Pooled};
 
 use std::fmt;

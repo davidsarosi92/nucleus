@@ -3008,3 +3008,63 @@ fn a_server_without_a_proof_is_refused() {
     }
     served.join().unwrap();
 }
+
+/// What a server is, asked without a login: that it is nucleus and what it
+/// speaks; its release where it may be told, and nothing else.
+#[test]
+fn what_a_server_is() {
+    use nucleus_client::{Found, identify};
+    use std::io::{Read, Write};
+    let wait = Duration::from_secs(5);
+    let addr = start(Some("secret"));
+    let asked = || match identify("127.0.0.1", addr.port(), wait).unwrap() {
+        Found::Nucleus(i) => i,
+        other => panic!("{other:?}"),
+    };
+    let i = asked();
+    assert_eq!((i.oldest, i.newest), (1, nucleus_client::PROTOCOL_VERSION));
+    assert_eq!((i.tls, i.release), (false, None));
+    let mut root = Client::connect(Config {
+        password: Some("secret".into()),
+        ..config(addr)
+    })
+    .unwrap();
+    root.execute("ALTER DATABASE nucleus SET show_release = on", &[])
+        .unwrap();
+    assert_eq!(asked().release.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
+    // What else may listen: answers `with` after the question.
+    let other = |with: Vec<u8>| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 64]);
+            let _ = s.write_all(&with);
+            // (Kept open: one that says too little is not waited for.)
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        identify("127.0.0.1", port, Duration::from_millis(500))
+    };
+    let mut older = Vec::new();
+    for s in ["08P01", "expected Hello"] {
+        older.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        older.extend_from_slice(s.as_bytes());
+    }
+    let mut framed = vec![b'E'];
+    framed.extend_from_slice(&(older.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&older);
+    assert_eq!(other(framed).unwrap(), Found::Older);
+    for stranger in [
+        b"SSH-2.0-OpenSSH_9.9\r\n".to_vec(),
+        b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(),
+        vec![b'i', 255, 255, 255, 255],
+        vec![b'i', 3, 0, 0, 0, 1, 2, 3],
+    ] {
+        match other(stranger) {
+            Err(Error::Protocol(e)) => assert!(e.contains("not a nucleus server"), "{e}"),
+            r => panic!("{r:?}"),
+        }
+    }
+    assert!(matches!(other(Vec::new()), Err(Error::Io(_))));
+}

@@ -15746,6 +15746,7 @@ header bytes not included; at most 1 GiB), then the body.
 | `O` Document request | client → server | version 9: `u8` operation (1 find, 2 count, 3 insert, 4 update, 5 replace, 6 delete), `u8` flags (1 every match, 2 upsert), strings collection, filter, body (insert: a document or an array of them; update: the update document; replace: the replacement; find: the projection), sort (a sort document, read in its text's order) — JSON texts, empty where not given —, `u64` skip, `u64` limit (0: none).  Compiled to one statement (`nucleus_sql::documents`, below) and answered as a typed `Q` with it, fetched whole: find `C D* K` of one `json` column `doc`; count one row (`n`, `bigint`); insert a row per document (`_id`); update and replace one row (`matched`, `modified` — the documents the update changed —, `upserted`: the inserted document's `_id` or NULL); delete `K` (`DELETE n`) |
 | `w` Stream wait | client → server | version 10: string stream, `i64` the `seq` waited past, `u32` the longest wait in milliseconds.  The server reads the stream's newest `seq` as a statement would (`SELECT` on it), then waits on the engine outside any transaction, woken by the commit that makes an entry visible (§8.43); answered as a typed `Q`: `C D K` of one `bigint` column `seq` — the newest, past the one given unless the time ran out — then `R` |
 | `q` Cancel | client → server, first | version 17: `u16` version, `u32` the session's id and its secret's 16 bytes (from its `W`), `u64` the request's number — on a connection of its own, in Hello's place; answered `K` (`CANCEL`, 1: it was still to be answered; 0: nothing to stop), then the server closes (*Cancellation*, below) |
+| `i` Identify | both, first | version 18: asked with `u16` the asker's version, on a connection of its own, in Hello's place; answered `i`: string `nucleus`, `u16` the oldest and `u16` the newest version spoken, `u8` flags (1: it speaks TLS), string release (empty unless told), then the server closes (*What a server is*, below) |
 
 **Session.** The client sends Hello.  If the server wants a password and
 the client speaks version 4, they run SCRAM-SHA-256: the server sends `A`
@@ -15817,6 +15818,22 @@ privileges, the stream's newest `seq` now — and, when nothing is past
 wait_stream`); a connection's thread waits, the others go on.  Appending
 and consuming are statements (`INSERT`, `CONSUME`), so they need no
 message of their own.
+
+**What a server is** (version 18, PLAN.md §M30 A12).  `i` asks it before
+any login, for a client that looks for servers or shows why it cannot
+connect.  The answer goes to anybody, so it says what a login's first
+bytes show anyway: that this is nucleus, the protocol's versions, whether
+it speaks TLS.  Of its databases, roles and cluster it says nothing — a
+closed database's name is not given away here either — and its release,
+which tells an attacker what to try, only where the main database's
+setting `show_release` is `on` (off by default).  A server from before
+0.5.0 answers `E` (`08P01`) and closes: nucleus, but no more is known.
+Later versions may add fields after these; a client leaves them.  It is
+asked in the clear: do not rely on it for who the server is — TLS and the
+login prove that.  `nucleus identify <host[:port]> …` asks it, and
+`nucleus_client::identify`.
+
+> **New in 0.5.0.** The message `i`, `nucleus identify`, the setting `show_release`.
 
 **Cancellation** (version 17).  A statement is given up while it runs
 over another connection, its own being busy with it.  The message names

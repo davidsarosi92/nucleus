@@ -303,6 +303,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - A login that met a `DROP DATABASE` could enter the database as it went.
 - Where administrators log in from at an install: the Windows installer's
   `SUPERUSERFROM`, the Helm chart's `auth.superuserFrom`.
+- What a server is, asked without a login (§M30 A12): the protocol's
+  message `i`, `nucleus identify <host[:port]> …`,
+  `nucleus_client::identify`: that it is nucleus, the versions it speaks,
+  whether it speaks TLS; its release only with the setting `show_release`.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

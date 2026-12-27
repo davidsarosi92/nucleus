@@ -1637,7 +1637,7 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
 }
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port`.
-fn host_port(h: &str) -> Result<(String, Option<u16>)> {
+pub(crate) fn host_port(h: &str) -> Result<(String, Option<u16>)> {
     if let Some(rest) = h.strip_prefix('[')
         && let Some((host, after)) = rest.split_once(']')
     {

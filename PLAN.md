@@ -23436,7 +23436,9 @@ has the feature), DOCS, changelog.
     without one: that it is nucleus, the protocol's versions, whether it
     speaks TLS.  Neither its release, unless a setting says so, nor
     anything of its databases, roles or cluster: a closed database's name
-    is not given away here either;
+    is not given away here either.  ✅ 2026-12-27: `i` of protocol 18,
+    `nucleus identify`, `nucleus_client::identify`, the setting
+    `show_release` (off);
   - *announced on the local network*, only when asked (`--announce`):
     DNS-SD over multicast DNS (RFC 6762, 6763), saying no more than the
     message above and the port;

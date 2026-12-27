@@ -29,7 +29,8 @@ use std::io::{self, Read};
 /// [`kv`]); 17 a request given up by its number, from another connection
 /// (`q`, [`cancel`]), and in `W` the secret that takes; 18 what a statement
 /// says beside its result (`N`), and in `E` its detail, where it came
-/// about and what it concerns ([`Said`]).
+/// about and what it concerns ([`Said`]), and what a server is, asked
+/// without a login (`i`, [`identify`]).
 pub const VERSION: u16 = 18;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
@@ -150,6 +151,64 @@ pub mod kind {
     /// …), then the fields of an [`ERROR`] — before the end of the
     /// statement that said it (its `K` or `E`).
     pub const NOTICE: u8 = b'N';
+    /// What the server is, asked and answered (version 18,
+    /// [`super::identify`]): a connection's first and only message, no
+    /// Hello before it.
+    pub const IDENTIFY: u8 = b'i';
+}
+
+/// What a server is, asked before any login (version 18): whether it is
+/// nucleus, what it speaks — nothing of what it holds.  The question's
+/// body is the asker's version; the server answers and closes.  One from
+/// before answers an error (`08P01`), as to any first message but Hello.
+pub mod identify {
+    use super::{Malformed, Reader, put};
+
+    /// The word an answer begins with.
+    pub const NAME: &str = "nucleus";
+    /// The largest answer a client takes: what is asked may be anything
+    /// that listens.
+    pub const MOST: u32 = 4096;
+    const TLS: u8 = 1;
+
+    /// A server's answer.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Identity {
+        /// The oldest protocol version it speaks.
+        pub oldest: u16,
+        /// The newest.
+        pub newest: u16,
+        /// Whether it speaks TLS.
+        pub tls: bool,
+        /// Its release (`0.5.0`), where its administrator lets it be told
+        /// (the setting `show_release`).
+        pub release: Option<String>,
+    }
+
+    /// An answer's body.
+    pub fn body(i: &Identity) -> Vec<u8> {
+        let mut out = Vec::new();
+        put::str(&mut out, NAME);
+        put::u16(&mut out, i.oldest);
+        put::u16(&mut out, i.newest);
+        out.push(if i.tls { TLS } else { 0 });
+        put::str(&mut out, i.release.as_deref().unwrap_or_default());
+        out
+    }
+
+    /// An answer's body read (what a later version adds after it is left).
+    pub fn decode(body: &[u8]) -> Result<Identity, Malformed> {
+        let mut r = Reader::new(body);
+        if r.str()? != NAME {
+            return Err(Malformed("an identity that is not nucleus's"));
+        }
+        Ok(Identity {
+            oldest: r.u16()?,
+            newest: r.u16()?,
+            tls: r.u8()? & TLS != 0,
+            release: Some(r.str()?.to_string()).filter(|s| !s.is_empty()),
+        })
+    }
 }
 
 /// What an error or a notice says beside its message and hint, from

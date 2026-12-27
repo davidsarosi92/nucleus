@@ -9,6 +9,7 @@ mod cluster;
 mod codegen;
 mod databases;
 mod dump;
+mod identify;
 mod init;
 mod keys;
 mod kv;
@@ -66,6 +67,8 @@ usage:
                                     a cluster member without data: it votes
                                     when a primary is to be elected and grants
                                     the primary its lease (DOCS §9, Failover)
+  nucleus identify <host[:port]> …  whether nucleus answers there, its protocol's
+                                    versions, whether it speaks TLS: no login
   nucleus promote [connection options of nucleus sql]
                                     makes the replica server it connects to
                                     the primary of a new epoch (nc_promote());
@@ -446,6 +449,7 @@ fn main() -> ExitCode {
         Some("migrate") => migrate::run(&args[1..]),
         Some("codegen") => codegen::run(&args[1..]),
         Some("status") => status::run(&args[1..]),
+        Some("identify") => identify::run(&args[1..]),
         Some("promote") => promote::run(&args[1..]),
         Some("cluster") => cluster::run(&args[1..]),
         Some("service") => service::run(&args[1..]),
