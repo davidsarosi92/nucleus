@@ -23400,7 +23400,10 @@ has the feature), DOCS, changelog.
   - *one memory* for all: the caches, budgets, connection limits and
     background work are shared out, not multiplied;
   - backup, restore to a point, replication, upgrade, metrics and audit
-    name the database they are about;
+    name the database they are about.  ✅ metrics 2026-12-27
+    (`per_database.rs`: `nucleus_database_…{database}`, counted by the
+    store's instance and named as they are read; found on the way: one
+    database's failed backup was hidden by the next one's success);
   - *a cluster:* a database as a part of the key space, with its own
     ranges.  One server first; on a cluster `0A000` until then;
   - an older release must refuse a server that has several, not open one
@@ -23408,7 +23411,9 @@ has the feature), DOCS, changelog.
   - *routines, triggers and schedules are a database's*, in its schemas,
     not the server's: two databases may each have a `daily_close` that
     knows nothing of the other, and a backup takes them along.  The
-    server runs every database's schedules, under one limit for all.  A
+    server runs every database's schedules, under one limit for all (✅
+    2026-12-27: eight, six of them one database's at the most, the last
+    place for one that waits with fewer).  A
     branch has its database's routines; its schedules do not run there,
     but for those made `ON BRANCH` it (A10)
     (agreed with the owner, 2026-12-26: a copy made to try something must

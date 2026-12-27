@@ -48,7 +48,7 @@ pub fn start(kv: Arc<dyn Kv>, s: Schedule, stop: Stop) -> std::thread::JoinHandl
         // incremental ones since a full one.
         let (mut due, mut since_full) = match nucleus_sql::backup::last_backup(&kv, &s.to) {
             Ok(Some(last)) => {
-                nucleus_sql::metrics::BACKUP_LAST.set((last.time / 1_000_000) as i64);
+                nucleus_sql::per_database::found_backup(&kv, last.time / 1_000_000);
                 (last.time.saturating_add(every), Some(last.since_full))
             }
             Ok(None) => (0, None),
@@ -57,6 +57,14 @@ pub fn start(kv: Arc<dyn Kv>, s: Schedule, stop: Stop) -> std::thread::JoinHandl
                 (0, None)
             }
         };
+        for (id, _, db) in nucleus_sql::databases::beside(&kv).unwrap_or_default() {
+            let to = nucleus_sql::backup::repository_of(&s.to, id);
+            if let Some(db) = db
+                && let Ok(Some(last)) = nucleus_sql::backup::last_backup(&db, &to)
+            {
+                nucleus_sql::per_database::found_backup(&db, last.time / 1_000_000);
+            }
+        }
         loop {
             let now = unix_micros(kv.wall_clock());
             if now < due {

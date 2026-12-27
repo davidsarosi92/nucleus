@@ -158,6 +158,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--password" => password = Some(rest.next().ok_or("--password needs a value")?.clone()),
             "--no-auth" => password = None,
             "--no-schedules" => schedules = false,
+            "--no-database-metrics" => nucleus_sql::per_database::show(false),
             "--superuser-from" => {
                 superuser_from = Some(rest.next().ok_or("--superuser-from needs a value")?.clone());
             }

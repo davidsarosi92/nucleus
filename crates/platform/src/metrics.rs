@@ -190,6 +190,13 @@ impl Snapshot {
         self.add(name, help, labels, Value::Gauge(v));
     }
 
+    /// A gauge's sample where the greatest of several databases' is what is
+    /// asked for (how old the oldest is), not their sum.
+    pub fn greatest(&mut self, name: &str, help: &str, labels: &[(&str, &str)], v: f64) {
+        let more = v - self.value(name, labels).unwrap_or(0.0);
+        self.gauge(name, help, labels, more.max(0.0));
+    }
+
     /// The value of `name`'s series with exactly `labels`, as a number (a
     /// histogram's count) — for tests and `nucleus status`.
     pub fn value(&self, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
@@ -384,8 +391,9 @@ impl Histogram {
     }
 }
 
-impl Instrument for Histogram {
-    fn collect(&self, out: &mut Snapshot) {
+impl Histogram {
+    /// Its values now.
+    pub fn value(&self) -> Value {
         let mut total = 0;
         let buckets = self
             .buckets
@@ -396,14 +404,19 @@ impl Instrument for Histogram {
                 (bucket_bound(i), total)
             })
             .collect();
-        let value = Value::Histogram {
+        Value::Histogram {
             buckets,
             sum: self.sum_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
             // The buckets' total: what they were read as (a value recorded
             // meanwhile is in the next snapshot, whole).
             count: total,
-        };
-        out.add(self.name, self.help, self.labels, value);
+        }
+    }
+}
+
+impl Instrument for Histogram {
+    fn collect(&self, out: &mut Snapshot) {
+        out.add(self.name, self.help, self.labels, self.value());
     }
 }
 

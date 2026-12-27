@@ -1307,3 +1307,138 @@ fn a_conditional_membership_survives_a_rename() {
     let mut anna = s.enter("anna", "nucleus");
     assert_eq!(code(&mut anna, "SELECT * FROM t"), "42501");
 }
+
+/// What each database does is told apart in the metrics, to who may know
+/// of it; and a backup that failed is not hidden by another's that did not.
+#[test]
+fn metrics_by_database() {
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(&mut root, "CREATE DATABASE counted OWNER ann");
+    let mut ann = s.enter("ann", "counted");
+    run(
+        &mut ann,
+        "CREATE TABLE t (id int); INSERT INTO t VALUES (1)",
+    );
+    run(&mut ann, "SELECT * FROM t; SELECT * FROM t");
+    code(&mut ann, "SELECT * FROM missing");
+    let value = |s: &mut Session, name: &str, labels: &str| {
+        rows(
+            s,
+            &format!(
+                "SELECT value FROM nc_catalog.metrics WHERE name = 'nucleus_database_{name}' \
+                 AND labels = 'database=\"counted\"{labels}'"
+            ),
+        )
+    };
+    assert_eq!(
+        value(&mut root, "statements_total", ",kind=\"write\""),
+        ["2"]
+    );
+    assert_eq!(value(&mut root, "statement_errors_total", ""), ["1"]);
+    assert_eq!(value(&mut root, "sessions", ""), ["1"]);
+    assert_eq!(value(&mut root, "sessions_opened_total", ""), ["1"]);
+    assert_eq!(
+        value(&mut root, "statement_duration_seconds_count", "").len(),
+        1
+    );
+    assert_ne!(value(&mut root, "data_file_bytes", ""), ["0"]);
+    // Its owner sees it; one who may not enter it does not know of it.
+    assert_eq!(value(&mut ann, "sessions", ""), ["1"]);
+    let mut bob = s.enter("bob", "nucleus");
+    assert!(value(&mut bob, "sessions", "").is_empty());
+    let own = "SELECT count(*) > 0 FROM nc_catalog.metrics \
+               WHERE labels LIKE 'database=\"nucleus\"%'";
+    assert_eq!(rows(&mut bob, own), ["t"]);
+    // It follows its name, and is not begun anew.
+    drop(ann);
+    run(&mut root, "ALTER DATABASE counted RENAME TO other");
+    assert!(value(&mut root, "sessions", "").is_empty());
+    run(&mut root, "ALTER DATABASE other RENAME TO counted");
+    assert_eq!(value(&mut root, "sessions", ""), ["0"]);
+    assert_eq!(value(&mut root, "statement_errors_total", ""), ["1"]);
+
+    let all = "SELECT value FROM nc_catalog.metrics WHERE name = 'nucleus_backup_failing'";
+    run(&mut root, "BACKUP TO '/repository'");
+    assert_eq!(value(&mut root, "backup_failing", ""), ["0"]);
+    assert_eq!(rows(&mut root, all), ["0"]);
+    {
+        // (No absolute path.)
+        let mut there = s.enter("root", "counted");
+        code(&mut there, "BACKUP TO 'nowhere'");
+    }
+    run(&mut root, "CREATE DATABASE fine");
+    run(
+        &mut s.enter("root", "fine"),
+        "BACKUP TO '/repository-of-its-own'",
+    );
+    assert_eq!(value(&mut root, "backup_failing", ""), ["1"]);
+    assert_eq!(rows(&mut root, all), ["1"]);
+    run(&mut root, "BACKUP TO '/repository'");
+    assert_eq!(value(&mut root, "backup_failing", ""), ["0"]);
+    assert_eq!(rows(&mut root, all), ["0"]);
+    // Gone with it.
+    run(&mut root, "DROP DATABASE counted");
+    assert!(value(&mut root, "statement_errors_total", "").is_empty());
+}
+
+/// The schedules of all its databases have a server's places together, and
+/// one's that never end do not keep another's from beginning.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn schedules_share_the_servers_places() {
+    use std::time::{Duration, Instant};
+    let s = server();
+    let mut root = s.enter("root", "nucleus");
+    run(&mut root, "CREATE DATABASE greedy; CREATE DATABASE modest");
+    let endless = "CREATE PROCEDURE endless() LANGUAGE plpgsql AS \
+                   $$ BEGIN LOOP PERFORM 1; END LOOP; END $$";
+    let mut greedy = s.enter("root", "greedy");
+    run(&mut greedy, endless);
+    for i in 0..9 {
+        run(
+            &mut greedy,
+            &format!("CREATE SCHEDULE s{i} EVERY '1 day' AS CALL endless(); RUN SCHEDULE s{i}"),
+        );
+    }
+    let mut modest = s.enter("root", "modest");
+    run(
+        &mut modest,
+        "CREATE TABLE done (x int); \
+         CREATE SCHEDULE s EVERY '1 day' AS INSERT INTO done VALUES (1); RUN SCHEDULE s",
+    );
+    let until = |s: &mut Session, sql: &str, want: &str| {
+        let start = Instant::now();
+        while rows(s, sql) != [want] {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{sql}: not {want}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let registry = nucleus_sql::ext::Registry::shared_builtin;
+    let serve = |name: &str| {
+        let kv = named(&s.home, name).unwrap().unwrap();
+        nucleus_sql::schedules::serve(kv, registry(), true)
+    };
+    let first = nucleus_sql::schedules::serve(s.home.clone(), registry(), true);
+    let one = serve("greedy");
+    let running = "SELECT count(*) FROM nc_catalog.schedule_runs WHERE status = 'running'";
+    until(&mut greedy, running, "6");
+    let two = serve("modest");
+    until(&mut modest, "SELECT count(*) FROM done", "1");
+    assert_eq!(rows(&mut greedy, running), ["6"]);
+    // One that ends makes room for one that waits.
+    run(
+        &mut greedy,
+        "SELECT nc_cancel_statement(id) FROM nc_catalog.sessions \
+         WHERE front_end = 'schedule' LIMIT 1",
+    );
+    let all = "SELECT count(*) FROM nc_catalog.schedule_runs";
+    until(&mut greedy, all, "7");
+    until(&mut greedy, running, "6");
+    for mut r in [one, two, first] {
+        r.stop();
+    }
+}

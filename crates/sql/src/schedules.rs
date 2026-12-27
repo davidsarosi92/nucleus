@@ -22,8 +22,9 @@
 //! schedule's owner, with the rights the owner has then, and on the
 //! schedule's branch if it names one.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use nucleus_kv::{Kv, KvTxn, MAIN_BRANCH, TxnOptions};
@@ -69,8 +70,12 @@ const BEAT: i64 = 15 * SECOND;
 const TURN: Duration = Duration::from_secs(1);
 /// How long one that stops waits for its runs to end.
 const ENDING: Duration = Duration::from_secs(60);
-/// The statements a server runs at once; what is due more waits.
+/// The statements a server runs at once, all its databases' together; what
+/// is due more waits.
 const AT_ONCE: usize = 8;
+/// How many of them one database's may be where the server has several:
+/// some that never end do not keep the others' from beginning.
+const OF_ONE: usize = 6;
 /// The runs kept of a schedule, the newest (and none older than
 /// `schedule_history`).
 const KEPT: u64 = 10_000;
@@ -1357,12 +1362,13 @@ pub fn serve(kv: Arc<dyn Kv>, reg: Arc<Registry>, alone: bool) -> Runner {
         active: Vec::new(),
     };
     let mine = Arc::clone(&work);
+    let share = Arc::new(Sharer::new(&kv));
     let thread = std::thread::spawn(move || {
         let mut said = None;
         loop {
             let wait = match kv.is_replica() {
                 true => Ok(TURN),
-                false => turn(&kv, &reg, &mine, &me),
+                false => turn(&kv, &reg, &mine, &me, &share),
             };
             // (The same trouble told once.)
             let wait = match wait {
@@ -1402,12 +1408,104 @@ pub fn serve(kv: Arc<dyn Kv>, reg: Arc<Registry>, alone: bool) -> Runner {
     }
 }
 
+/// What one database of a server has of the places its schedules share.
+#[derive(Clone, Copy, Default)]
+struct Share {
+    /// Its runs that go on.
+    active: usize,
+    /// Something of it is due and found no place.
+    waits: bool,
+}
+
+/// A server's databases, by their number.
+type Shares = BTreeMap<u64, Share>;
+
+/// Whether database `of` may begin one more: there is a place, and one is
+/// left for each other database that waits and has fewer.
+fn may_begin(shares: &Shares, of: u64) -> bool {
+    let mine = shares.get(&of).map_or(0, |s| s.active);
+    let taken: usize = shares.values().map(|s| s.active).sum();
+    let before = shares
+        .iter()
+        .filter(|(id, s)| **id != of && s.waits && s.active < mine)
+        .count();
+    let most = if shares.len() > 1 { OF_ONE } else { AT_ONCE };
+    mine < most && taken + before < AT_ONCE
+}
+
+/// The shares of the servers of this process, by their home's instance.
+fn shares() -> std::sync::MutexGuard<'static, HashMap<u64, Shares>> {
+    static ALL: OnceLock<Mutex<HashMap<u64, Shares>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A database's place among those, while its schedules are run.
+struct Sharer {
+    home: u64,
+    id: u64,
+}
+
+impl Sharer {
+    fn new(kv: &Arc<dyn Kv>) -> Self {
+        let home = crate::databases::home_of(kv.instance());
+        let s = Sharer {
+            home: home.map_or_else(|| kv.database_instance(), |h| h.database_instance()),
+            id: crate::databases::number(kv.instance()),
+        };
+        (shares().entry(s.home).or_default()).insert(s.id, Share::default());
+        s
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut Shares) -> T) -> T {
+        f(shares().entry(self.home).or_default())
+    }
+
+    /// A place taken, if there is one.
+    fn take(&self) -> bool {
+        self.change(|all| {
+            let may = may_begin(all, self.id);
+            if may {
+                all.entry(self.id).or_default().active += 1;
+            }
+            may
+        })
+    }
+
+    /// One given back.
+    fn give(&self) {
+        self.change(|all| {
+            if let Some(s) = all.get_mut(&self.id) {
+                s.active = s.active.saturating_sub(1);
+            }
+        });
+    }
+
+    fn waits(&self, waits: bool) {
+        self.change(|all| all.entry(self.id).or_default().waits = waits);
+    }
+}
+
+impl Drop for Sharer {
+    fn drop(&mut self) {
+        let mut all = shares();
+        if let Some(s) = all.get_mut(&self.home) {
+            s.remove(&self.id);
+            if s.is_empty() {
+                all.remove(&self.home);
+            }
+        }
+    }
+}
+
 /// Begins what is due; how long until something may be.
 fn turn(
     kv: &Arc<dyn Kv>,
     reg: &Arc<Registry>,
     work: &Arc<(Mutex<Work>, Condvar)>,
     me: &Me,
+    share: &Arc<Sharer>,
 ) -> Result<Duration> {
     if crate::budget::stopping() {
         return Ok(TURN);
@@ -1437,15 +1535,19 @@ fn turn(
     }
     // One in trouble holds up no other.
     let mut trouble = Ok(());
+    let mut waits = false;
     for name in look {
         me.active = lock(work).active.iter().map(|a| a.run).collect();
-        let room = me.active.len() < AT_ONCE;
+        let room = share.take();
         let done = kv.begin(TxnOptions::default()).map_err(Error::from);
         let done = done.and_then(|mut txn| {
             let done = claim(txn.as_mut(), &name, now, &me, room)?;
             txn.commit()?;
             Ok(done)
         });
+        if room && !matches!(&done, Ok(Done { job: Some(_), .. })) {
+            share.give();
+        }
         let done = match done {
             Ok(d) => d,
             // Another server's turn came first.
@@ -1455,6 +1557,7 @@ fn turn(
                 continue;
             }
         };
+        waits |= !room && done.without.is_none();
         if done.lost {
             crate::metrics::SCHEDULE_RUNS.inc(Status::Unknown.word());
             nucleus_platform::log!(
@@ -1466,9 +1569,10 @@ fn turn(
             crate::metrics::SCHEDULE_RUNS.inc(s.word());
         }
         if let Some(job) = done.job {
-            start(kv, reg, work, me.process, job, now);
+            start(kv, reg, work, me.process, job, now, share);
         }
     }
+    share.waits(waits);
     // Those that run are heard of.
     let due: Vec<u64> = (lock(work).active.iter_mut())
         .filter(|a| now - a.told >= BEAT)
@@ -1500,6 +1604,7 @@ fn start(
     me: u64,
     job: Job,
     now: i64,
+    share: &Arc<Sharer>,
 ) {
     let run = (job.schedule.id, job.number);
     lock(work).active.push(Active {
@@ -1508,6 +1613,7 @@ fn start(
         told: now,
     });
     let (kv, reg, work) = (Arc::clone(kv), Arc::clone(reg), Arc::clone(work));
+    let share = Arc::clone(share);
     std::thread::spawn(move || {
         let name = &job.schedule.name;
         let o = execute(&kv, &reg, &job, |requests| {
@@ -1536,6 +1642,7 @@ fn start(
                 e.message
             );
         }
+        share.give();
         let mut w = lock(&work);
         w.active.retain(|a| a.run != run);
         work.1.notify_all();
@@ -1719,6 +1826,29 @@ mod tests {
         // One that no longer runs what it says it does is lost at once.
         let done = claimed(&of(2), 83);
         assert!(done.lost && done.job.is_none());
+    }
+
+    #[test]
+    fn databases_share_the_places() {
+        let of = |all: &[(u64, usize, bool)]| -> Shares {
+            all.iter()
+                .map(|&(id, active, waits)| (id, Share { active, waits }))
+                .collect()
+        };
+        // Alone it has them all.
+        assert!(may_begin(&of(&[(0, 7, false)]), 0));
+        assert!(!may_begin(&of(&[(0, 8, false)]), 0));
+        // Beside another not, though that one does nothing.
+        assert!(may_begin(&of(&[(0, 5, false), (1, 0, false)]), 0));
+        assert!(!may_begin(&of(&[(0, 6, false), (1, 0, false)]), 0));
+        assert!(may_begin(&of(&[(0, 6, true), (1, 1, false)]), 1));
+        // All together no more than one alone.
+        assert!(!may_begin(&of(&[(0, 5, false), (1, 3, true)]), 1));
+        // The last place is the one's that waits with fewer.
+        let last = of(&[(0, 5, true), (1, 2, true), (2, 0, true)]);
+        assert!(!may_begin(&last, 0));
+        assert!(!may_begin(&last, 1));
+        assert!(may_begin(&last, 2));
     }
 
     #[test]

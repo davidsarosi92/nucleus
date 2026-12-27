@@ -111,7 +111,7 @@ usage:
                      [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--mcp-allow-writes] [--mcp-memory] [--mcp-allow-erasure] [--mcp-origin <origin> …]
-                     [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
+                     [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--no-database-metrics] [--otlp <url>]
                      [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--superuser-from local|<networks>|any (or NUCLEUS_SUPERUSER_FROM)] [--no-schedules] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
                      [--oidc-issuer <url> --oidc-audience <name> [--oidc-jwks <file>]
@@ -176,7 +176,8 @@ usage:
                                     GET /metrics and the health checks
                                     /health/live and /health/ready (default
                                     127.0.0.1:20037; beyond loopback over TLS
-                                    unless --insecure), with --otlp the metrics
+                                    unless --insecure; they name each database
+                                    unless --no-database-metrics), with --otlp the metrics
                                     pushed to an OpenTelemetry collector
                                     with a span per statement (OTLP/HTTP; or
                                     OTEL_EXPORTER_OTLP_ENDPOINT, _HEADERS,

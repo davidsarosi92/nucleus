@@ -1497,7 +1497,19 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             // The process's metrics, as the exporters see them (PLAN.md
             // §M14.18); histograms as Prometheus has them: `_bucket` by
             // `le`, `_sum`, `_count`.
-            for (name, row) in metric_rows(&nucleus_platform::metrics::global().snapshot()) {
+            // A database's own: of those the role may enter, for the others
+            // are not to be known of.
+            let mut snapshot = nucleus_platform::metrics::global().snapshot();
+            let known: Vec<String> = crate::databases::visible(txn)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            for f in snapshot.families.values_mut() {
+                f.samples.retain(|s| {
+                    (s.labels.iter()).all(|(k, v)| k != "database" || known.contains(v))
+                });
+            }
+            for (name, row) in metric_rows(&snapshot) {
                 let (kind, labels, value, help) = row;
                 out.push(vec![
                     text(name),

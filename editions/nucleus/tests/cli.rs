@@ -3229,15 +3229,17 @@ fn two_databases_joined_in_a_server_as_it_comes() {
     assert!(ok, "{out}");
     let mut server = Command::new(env!("CARGO_BIN_EXE_nucleus"))
         .args(["server", d, "--listen", "127.0.0.1:0"])
+        .args(["--metrics", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let line = listening_line(server.stderr.take().unwrap());
-    let addr = line
+    let addrs: Vec<String> = line
         .split_whitespace()
-        .find(|w| w.starts_with("127.0.0.1:"))
-        .unwrap_or_else(|| panic!("no address in {line:?}"))
-        .to_string();
+        .filter(|w| w.starts_with("127.0.0.1:"))
+        .map(str::to_string)
+        .collect();
+    let (addr, metrics) = (addrs[0].clone(), &addrs[1]);
     let sql = |database: &str, text: &str| {
         let host = ["sql", "-h", &addr, "-U", "root", "--password", "pw"];
         nucleus(&[&host[..], &["-d", database, "-c", text]].concat(), "")
@@ -3264,6 +3266,14 @@ fn two_databases_joined_in_a_server_as_it_comes() {
     assert!(ok && out.contains("here+Tihanyi"), "{out}");
     let (ok, out) = sql("nucleus", "SELECT t.x FROM t, shop.public.t");
     assert!(!ok && out.contains("42P09"), "{out}");
+    // Each told apart in the metrics.
+    let (_, m) = http_get(metrics, "/metrics", None);
+    for d in ["nucleus", "shop"] {
+        let sessions = format!("nucleus_database_sessions{{database=\"{d}\"}} 0");
+        let writes =
+            format!("nucleus_database_statements_total{{database=\"{d}\",kind=\"write\"}}");
+        assert!(m.contains(&sessions) && m.contains(&writes), "{m}");
+    }
     server.kill().unwrap();
     server.wait().unwrap();
     assert!(!files_holding(&root, b"Tihanyi").is_empty());

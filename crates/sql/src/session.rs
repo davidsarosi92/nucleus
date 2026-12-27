@@ -421,6 +421,8 @@ pub struct Session {
     login: Arc<crate::access::Who>,
     /// Its place in `nc_catalog.sessions`, once a front end admitted it.
     listed: Option<crate::sessions::Entry>,
+    /// What its database's metrics count.
+    counts: Arc<crate::per_database::Counts>,
     /// Its client's requests, each cancelled by its number.
     requests: Arc<crate::cancel::Requests>,
     /// When its last statements ran (µs), for a rate ceiling.
@@ -713,8 +715,10 @@ impl Session {
         crate::metrics::register();
         crate::catalog_cache::watch(&*kv);
         crate::databases::enter(&kv);
+        let counts = crate::per_database::of(&*kv);
         Self {
             kv,
+            counts,
             registry,
             block: None,
             default_isolation: IsolationLevel::Snapshot,
@@ -2879,6 +2883,7 @@ impl Session {
             Ok(out) => crate::statements::rows_of(out),
             Err(_) => 0,
         };
+        self.counts.statement(read_only(stmt), r.is_ok(), elapsed);
         crate::metrics::statement(
             read_only(stmt),
             r.is_ok(),

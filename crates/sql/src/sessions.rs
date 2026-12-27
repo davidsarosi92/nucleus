@@ -157,6 +157,7 @@ pub fn register(kv: &Arc<dyn Kv>, requests: &Arc<Requests>, mut info: Info) -> E
     requests.set_number(id);
     let database = database(kv);
     crate::metrics::SESSIONS_OPENED.inc(&info.context.front_end);
+    crate::per_database::of(&**kv).opened();
     sessions()
         .entry(database)
         .or_default()
@@ -466,6 +467,11 @@ pub fn by_front_end() -> BTreeMap<String, usize> {
         *n.entry(i.context.front_end.clone()).or_default() += 1;
     }
     n
+}
+
+/// How many are open, by their database's instance.
+pub(crate) fn by_database() -> BTreeMap<u64, usize> {
+    sessions().iter().map(|(&d, t)| (d, t.len())).collect()
 }
 
 /// The functions on sessions.

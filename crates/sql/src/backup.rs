@@ -1221,7 +1221,8 @@ pub fn backup(kv: &Arc<dyn Kv>, to: &str, full: bool, keep: Option<u64>) -> Resu
         .wall_clock()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    crate::metrics::backup_done(r.as_ref().ok().map(|b| b.bytes), started.elapsed(), now);
+    crate::metrics::backup_done(r.as_ref().ok().map(|b| b.bytes), started.elapsed());
+    crate::per_database::backed_up(kv, r.is_ok(), now);
     r
 }
 
@@ -1262,7 +1263,10 @@ pub fn backup_all(
     for (id, name, db) in crate::databases::beside(kv)? {
         let r = match db {
             Some(db) => backup(&db, &repository_of(to, id), full, keep),
-            None => Err(Error::io("it is not open: see the server's log")),
+            None => {
+                crate::per_database::not_backed_up(kv, id);
+                Err(Error::io("it is not open: see the server's log"))
+            }
         };
         note(&name, r, &mut done);
     }

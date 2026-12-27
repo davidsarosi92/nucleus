@@ -288,6 +288,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   as offered; a client with P-384 alone is no longer answered.
 - The page cache takes memory for its bookkeeping as it fills: an empty
   server with `--cache 8GB` used 334 MB, now 31 MB.
+- Metrics by database (§M30 A11): `nucleus_database_…{database}` —
+  statements, errors, times, sessions, file size, last backup; not with
+  `nucleus server --no-database-metrics`.  `nc_catalog.metrics` shows a
+  role those of the databases it may enter.
+- Of several databases, one's failed backup was hidden in
+  `nucleus_backup_failing` by the next one's success, and
+  `nucleus_oldest_transaction_seconds` was their sum: now 1 while any
+  fails, the oldest last backup, the oldest transaction.
+- The schedules of a server's databases have its eight places together,
+  one database six at the most.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

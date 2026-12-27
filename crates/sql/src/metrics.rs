@@ -126,12 +126,12 @@ pub static BACKUP_FAILURES: Counter =
 /// 1 while the last backup failed.
 pub static BACKUP_FAILING: Gauge = Gauge::new(
     "nucleus_backup_failing",
-    "1 if the last backup failed, 0 once one is made.",
+    "1 if a database's last backup failed, 0 once each has one that is made.",
 );
 /// When the last backup was made.
 pub static BACKUP_LAST: Gauge = Gauge::new(
     "nucleus_backup_last_success_timestamp_seconds",
-    "When the last backup was made (Unix time; the schedule's repository's last at start), 0 if none.",
+    "When the last backup was made (Unix time; the schedule's repository's last at start), of the database whose is oldest; 0 if none.",
 );
 /// The last backup's bytes.
 pub static BACKUP_BYTES: Gauge = Gauge::new(
@@ -194,20 +194,17 @@ pub(crate) fn restore_test_done(held: bool, took: std::time::Duration, now: u64)
     }
 }
 
-/// A backup, recorded: its bytes if it was made, how long it took, and
-/// now (Unix seconds).
-pub(crate) fn backup_done(bytes: Option<u64>, took: std::time::Duration, now: u64) {
+/// A backup, recorded: its bytes if it was made, and how long it took
+/// (whose it was: [`crate::per_database`]).
+pub(crate) fn backup_done(bytes: Option<u64>, took: std::time::Duration) {
     BACKUP_TIME.observe(took);
     match bytes {
         Some(b) => {
             BACKUPS.inc();
-            BACKUP_FAILING.set(0);
-            BACKUP_LAST.set(now as i64);
             BACKUP_BYTES.set(b as i64);
         }
         None => {
             BACKUP_FAILURES.inc();
-            BACKUP_FAILING.set(1);
         }
     }
 }
@@ -304,6 +301,7 @@ pub fn register() {
                     n as f64,
                 );
             }
+            crate::per_database::collect(s);
         })
     });
 }

@@ -118,6 +118,7 @@ pub mod optimizer;
 pub mod parallel;
 pub mod parser;
 pub mod partition;
+pub mod per_database;
 pub mod quantile;
 
 pub mod advisory;

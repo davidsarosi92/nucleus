@@ -671,6 +671,7 @@ fn drop_database(
         .get_mut(&home.database_instance())
         .and_then(|s| s.stores.remove(&id));
     drop(gone);
+    crate::per_database::dropped(home, id);
     host.remove(id)?;
     change(home, |txn| {
         crate::privileges::forget(txn, crate::privileges::Kind::Database, name)?;
@@ -906,6 +907,58 @@ pub(crate) fn entered(txn: &dyn KvTxn, name: &str) -> bool {
 /// not a cluster's, nor a program's own.
 pub(crate) fn serves(home: &Arc<dyn Kv>) -> bool {
     servers().contains_key(&home.database_instance())
+}
+
+/// A database of a server, open now.
+pub(crate) struct Known {
+    /// Its server's main one's instance.
+    pub(crate) home: u64,
+    /// Its number, 0 the main one's.
+    pub(crate) id: u64,
+    pub(crate) instance: u64,
+    pub(crate) name: String,
+}
+
+/// The open databases of every server of this process.
+pub(crate) fn open_now() -> Result<Vec<Known>> {
+    // (No store is held on to: one that is dropped meanwhile closes.)
+    let open: Vec<(u64, Vec<(u64, u64)>)> = servers()
+        .iter()
+        .map(|(&home, s)| {
+            let stores = s.stores.iter();
+            (
+                home,
+                stores.map(|(&id, k)| (id, k.database_instance())).collect(),
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (home, stores) in open {
+        out.push(Known {
+            home,
+            id: 0,
+            instance: home,
+            name: crate::privileges::DATABASE.into(),
+        });
+        let Some(kv) = stores.iter().find_map(|&(_, i)| home_of(i)) else {
+            continue;
+        };
+        let mut names: BTreeMap<u64, String> = all(&*kv.begin(TxnOptions::read_only())?)?
+            .into_iter()
+            .map(|d| (d.id, d.name))
+            .collect();
+        for (id, instance) in stores {
+            if let Some(name) = names.remove(&id) {
+                out.push(Known {
+                    home,
+                    id,
+                    instance,
+                    name,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `home`'s server has a database beside its main one.

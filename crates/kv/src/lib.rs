@@ -1582,7 +1582,7 @@ pub struct Database {
     instances: Arc<Instances>,
     /// Its metrics' collector, read while a handle is open (PLAN.md
     /// §M14.18).
-    _metrics: Arc<nucleus_platform::metrics::Collector>,
+    _metrics: Arc<(nucleus_platform::metrics::Collector, Listed)>,
 }
 
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -1623,6 +1623,58 @@ pub fn on_close(forget: fn(u64)) {
     let mut hooks = CLOSE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     if !hooks.iter().any(|f| std::ptr::fn_addr_eq(*f, forget)) {
         hooks.push(forget);
+    }
+}
+
+/// How large an open database's data file is ([`open_sizes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    /// The database's instance ([`Kv::database_instance`]).
+    pub instance: u64,
+    /// The file's bytes, every branch's pages.
+    pub data: u64,
+    /// Those of its free pages.
+    pub free: u64,
+}
+
+fn open_engines()
+-> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, nucleus_txn::Engine>> {
+    static OPEN: std::sync::Mutex<std::collections::BTreeMap<u64, nucleus_txn::Engine>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sizes of the databases open in this process.
+pub fn open_sizes() -> Vec<Size> {
+    open_engines()
+        .iter()
+        .map(|(&instance, e)| {
+            let pager = e.store().pool().pager();
+            let page = nucleus_storage::PAGE_SIZE as u64;
+            Size {
+                instance,
+                data: pager.page_count() * page,
+                free: pager.free_count() * page,
+            }
+        })
+        .collect()
+}
+
+/// A database's place in that list, while a handle of it is open.
+struct Listed(u64);
+
+impl Listed {
+    fn new(instance: u64, engine: nucleus_txn::Engine) -> Self {
+        open_engines().insert(instance, engine);
+        Listed(instance)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        // (Dropped with the lock let go: it may be the last handle.)
+        let gone = open_engines().remove(&self.0);
+        drop(gone);
     }
 }
 
@@ -1703,7 +1755,7 @@ fn collect_metrics(engine: nucleus_txn::Engine) -> nucleus_platform::metrics::Co
             &[],
             engine.running() as f64,
         );
-        s.gauge(
+        s.greatest(
             "nucleus_oldest_transaction_seconds",
             "How long the oldest running transaction has run (0 when none runs).",
             &[],
@@ -1878,7 +1930,8 @@ impl Database {
             }
         }
         let instance = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
-        let metrics = Arc::new(collect_metrics(engine.clone()));
+        let listed = Listed::new(instance, engine.clone());
+        let metrics = Arc::new((collect_metrics(engine.clone()), listed));
         Ok(Self {
             engine,
             platform,

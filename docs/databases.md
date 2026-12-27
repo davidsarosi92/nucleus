@@ -298,6 +298,18 @@ than its background threads.
 A database whose files are missing or damaged does not keep the server
 from starting: the log names it, and the others work.
 
+**One limit of schedules**: eight run at once, all databases' together, and
+one database has six of them at the most.
+
+**Metrics** are the server's, and beside them each database's:
+`nucleus_database_statements_total{database="shop"}`, its errors, times,
+sessions, size and last backup (`DOCS.md` §8.38).
+
+> **WARNING — the metrics name every database**, closed ones too, to who
+> can read the server's `/metrics`.  Keep that endpoint to the monitoring's
+> network, or start the server with `--no-database-metrics`.  In SQL,
+> `nc_catalog.metrics` shows a role only the databases it may enter.
+
 ## What is not there
 
 - **A cluster and replicas** have the main database only: `CREATE

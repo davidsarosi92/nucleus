@@ -9833,9 +9833,10 @@ one (default 7: with `1d`, a weekly full one and daily incremental
 ones), a failed one tried again within five minutes, each logged.  Every
 backup — `BACKUP` or scheduled — is counted in the metrics:
 `nucleus_backups_total`, `nucleus_backup_failures_total`,
-`nucleus_backup_failing` (1 while the last failed),
+`nucleus_backup_failing` (1 while a database's last failed),
 `nucleus_backup_last_success_timestamp_seconds` (the schedule reads the
-repository's last at its start), `nucleus_backup_last_bytes`,
+repository's last at its start; where a server has several databases, the
+one whose is oldest), `nucleus_backup_last_bytes`,
 `nucleus_backup_duration_seconds`, and the schedule's
 `nucleus_backup_interval_seconds` — the alerts `NucleusBackupOverdue`
 and `NucleusBackupFailing` (§8.39) watch them.
@@ -10713,6 +10714,33 @@ schedule.
 | `nucleus_logins_refused_total{front_end}`, `nucleus_logins_locked_total` | counter | logins refused; refused because the role was locked |
 | `nucleus_model_{calls,errors,tokens,cached}_total` | counter | embedding models' calls (§8.23) |
 | `nucleus_build_info{version}`, `nucleus_ready` | gauge | always 1; 1 once the server is ready |
+
+These are the whole server's, all its databases' together:
+`nucleus_oldest_transaction_seconds` is the oldest of any.  What each
+database does (`docs/databases.md`; `crates/sql/src/per_database.rs`) is
+beside them, labeled `database` with its name, `nucleus` the main one's:
+
+> **New in 0.5.0.** The `nucleus_database_…` metrics, and
+> `--no-database-metrics`.
+
+| metric | kind | what |
+|---|---|---|
+| `nucleus_database_statements_total{database,kind}` | counter | statements of its sessions |
+| `nucleus_database_statement_errors_total{database}` | counter | those that failed |
+| `nucleus_database_statement_duration_seconds{database}` | histogram | their time |
+| `nucleus_database_sessions{database}`, `nucleus_database_sessions_opened_total{database}` | gauge, counter | sessions open; logins admitted |
+| `nucleus_database_data_file_bytes{database}`, `nucleus_database_data_file_free_bytes{database}` | gauge | its data file; the free pages in it |
+| `nucleus_database_backup_failing{database}`, `nucleus_database_backup_last_success_timestamp_seconds{database}` | gauge | its last backup, once one was tried or found |
+
+They follow a database that is renamed, begin at 0 when the server
+starts, and end with `DROP DATABASE`.  A cluster and an embedded database
+have one database and none of these.
+
+> **WARNING — the metrics name every database.**  Who can read `GET
+> /metrics` or the OpenTelemetry collector sees the names of all, closed
+> ones too, and how busy each is.  Keep the endpoint to the monitoring's
+> network, or start the server with `--no-database-metrics`.
+> `nc_catalog.metrics` shows a role the databases it may enter alone.
 
 **`nc_catalog.metrics`** (`name`, `kind`, `labels`, `value`, `help`)
 reads the same snapshot — a histogram as Prometheus has it, `_bucket`
@@ -13602,8 +13630,10 @@ was switched off, nothing was missed.  A statement that collided with
 another (`40001`) is tried again, but for `CALL` and `DO`, which may have
 committed on their way: call what can be repeated.  Any other error is
 the run's end; the next comes at its time.  `TIME LIMIT` ends one that
-runs too long (`57014`).  A server runs eight at once; what is due more
-waits.
+runs too long (`57014`).  A server runs eight at once, all its databases'
+together; what is due more waits.  Where it has several databases, one has
+six of the eight at the most, and the last place goes to one that waits and
+has fewer: statements that never end in one do not stop the others'.
 
 > **WARNING — a run may be `unknown`.**  Where the server went down in the
 > middle of a run, whether its statement was done cannot be known.  It is
@@ -13736,7 +13766,7 @@ nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<add
                      [--mongo-compat [<addr:port>]] [--console [<addr:port>]] [--web [<addr:port>]]
                      [--front-end <name> [<addr:port>]]
                      [--metrics [<addr:port>]] [--otlp <endpoint>]
-                     [--user <name>] [--password <pw>] [--no-auth] [--no-schedules] [--log-queries]
+                     [--user <name>] [--password <pw>] [--no-auth] [--no-schedules] [--no-database-metrics] [--log-queries]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>]
                      [--subject-keys <file>] [--history <duration>]
