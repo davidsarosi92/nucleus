@@ -285,6 +285,7 @@ fn forget_rows(
     let system = std::sync::Arc::new(crate::access::Who::system());
     let mut tables = Vec::new();
     let mut total = 0;
+    let mut filters: Vec<(String, String)> = Vec::new();
     let mut needles = Vec::new();
     // What the audit log's statements would hold of the subject: its value
     // as a literal, its rows' texts.
@@ -354,14 +355,25 @@ fn forget_rows(
             })?;
         }
         needles.extend(mine);
+        filters.push((t.name.clone(), filter.clone()));
         let (_, deleted) = run(
             txn,
             reg,
             &sql(&format!("DELETE FROM {name} WHERE {filter}"))?,
             std::slice::from_ref(&value),
         )?;
-        // All of it or nothing: what row security hid is still there.
-        let count = sql(&format!("SELECT count(*) FROM {name} WHERE {filter}"))?;
+        if deleted > 0 {
+            tables.push((t.name.clone(), deleted));
+            total += deleted;
+        }
+    }
+    // All of it or nothing, once every table's are deleted: what row
+    // security hid is still there, and what a trigger kept or copied.
+    for (name, filter) in &filters {
+        let count = sql(&format!(
+            "SELECT count(*) FROM {} WHERE {filter}",
+            quoted(name)
+        ))?;
         let (left, _) = crate::access::with_who(&system, || {
             run(txn, reg, &count, std::slice::from_ref(&value))
         })?;
@@ -371,14 +383,10 @@ fn forget_rows(
             .is_some_and(|v| *v != Value::Int(0))
         {
             return Err(Error::insufficient_privilege(format!(
-                "rows of this subject in \"{}\" are hidden from you by row security: \
-                 FORGET SUBJECT erases all of a subject or nothing",
-                t.name
+                "rows of this subject are left in \"{name}\", hidden from you by row \
+                 security or kept or written by a trigger: FORGET SUBJECT erases all of \
+                 a subject or nothing"
             )));
-        }
-        if deleted > 0 {
-            tables.push((t.name.clone(), deleted));
-            total += deleted;
         }
     }
     let seq = match txn.get(&HEAD)? {

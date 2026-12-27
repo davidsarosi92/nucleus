@@ -1639,6 +1639,26 @@ impl Session {
                 Ok(Output::Command("BEGIN".into()))
             }
             Statement::Commit => {
+                // The triggers that wait for it, as a statement of the
+                // block's.
+                let waits = |b: &Block| !b.failed && b.deferred.has_events();
+                if self.block.as_ref().is_some_and(waits) {
+                    let now = Statement::SetConstraints {
+                        names: None,
+                        deferred: false,
+                    };
+                    let mut nowhere = Collect::default();
+                    let mut sink = Counted {
+                        sink: &mut nowhere,
+                        started: false,
+                        rows: 0,
+                        cited: None,
+                    };
+                    if let Err(e) = self.run_statement(&now, &[], &mut sink) {
+                        self.run_statement(&Statement::Rollback, &[], &mut sink)?;
+                        return Err(e);
+                    }
+                }
                 let Some(mut block) = self.block.take() else {
                     return Ok(Output::Command("COMMIT".into()));
                 };
@@ -3348,6 +3368,9 @@ impl Session {
         txn: &dyn KvTxn,
         stmt: &Statement,
     ) -> Result<Option<Vec<OutColumn>>> {
+        if let Some(ret) = crate::triggers::instead::describe(binder, stmt)? {
+            return Ok(ret.map(|(_, columns)| columns));
+        }
         Ok(match stmt {
             Statement::WithStatement {
                 recursive,
@@ -4003,8 +4026,12 @@ pub fn execute(
     if Session::is_ddl(stmt) {
         crate::catalog_cache::changed();
     }
-    let out =
-        crate::routines::statement(txn, |txn| execute_statement(txn, reg, stmt, params, sink));
+    let out = crate::routines::statement(txn, reg, |txn| match Session::is_ddl(stmt) {
+        true => crate::triggers::events::around(txn, reg, stmt, |txn| {
+            execute_statement(txn, reg, stmt, params, sink)
+        }),
+        false => execute_statement(txn, reg, stmt, params, sink),
+    });
     // The tables it wrote: their storages finish (a merge of recent
     // writes) — unless it failed, and its writes go with it.
     let done = crate::storage::statement_done(txn, out.is_ok());
@@ -4315,7 +4342,7 @@ pub(crate) fn execute_statement(
     crate::deferred::refuse_change(&*txn, reg, stmt)?;
     Ok(match stmt {
         Statement::SetConstraints { names, deferred } => {
-            crate::deferred::set(&*txn, reg, names.as_deref(), *deferred)?;
+            crate::deferred::set(txn, reg, names.as_deref(), *deferred)?;
             Output::Command("SET CONSTRAINTS".into())
         }
         // The session's own (no transaction of theirs).
@@ -4418,6 +4445,8 @@ pub(crate) fn execute_statement(
             // here, as it is run.
             let text =
                 text.filter(|t| crate::catalog_cache::admits(crate::catalog_cache::Part::Plan, t));
+            // (What a trigger is given is that run's.)
+            let text = text.filter(|_| !crate::triggers::has_transitions());
             let (kept, fresh);
             let mut ctx = Ctx::new(ro, reg, params);
             ctx.memoize = true;
@@ -5296,6 +5325,7 @@ pub(crate) fn execute_statement(
                         crate::graphs::cascade(txn, name, None, *cascade)?;
                         crate::privileges::forget(txn, crate::privileges::Kind::Table, name)?;
                         crate::policies::forget(txn, name)?;
+                        crate::triggers::forget(txn, name)?;
                         crate::tokens::forget_table(txn, name)?;
                         // Foreign keys of other tables referencing it.
                         for (child_name, fk_name) in t.referenced_by.clone() {
@@ -5746,6 +5776,10 @@ pub(crate) fn execute_statement(
             }
             crate::policies::put(txn, p)?;
             Output::Command("CREATE POLICY".into())
+        }
+        Statement::Trigger(t) => {
+            t.run(txn, reg)?;
+            Output::Command(t.tag().0.into())
         }
         Statement::DropPolicy {
             name,
@@ -6392,6 +6426,11 @@ fn truncate(
             }
         }
     }
+    let mut ops = Vec::with_capacity(all.len());
+    for t in &all {
+        ops.push(crate::triggers::Operation::truncate(&*txn, reg, t)?);
+    }
+    crate::routines::settle(txn)?;
     for j in order {
         dml::delete(txn, reg, &all[j].name, None, &[], None, &[], params, &[])?;
     }

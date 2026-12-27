@@ -895,6 +895,8 @@ pub enum Statement {
     },
     /// `CREATE POLICY …` (validated when run).
     CreatePolicy(crate::policies::Policy),
+    /// Of triggers and event triggers.
+    Trigger(crate::triggers::Change),
     /// `DROP POLICY [IF EXISTS] name ON table`.
     DropPolicy {
         /// The policy.

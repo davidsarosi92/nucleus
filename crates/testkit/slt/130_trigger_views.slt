@@ -1,0 +1,384 @@
+# INSTEAD OF triggers, what CREATE TRIGGER refuses, and what follows a
+# rename or goes with a drop (PLAN.md §M30 A8 F3), as PostgreSQL 18 answers.
+
+statement ok
+create table lg (n serial, what text)
+
+statement ok
+create function note() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values (concat_ws(' ', tg_name, tg_when, tg_level, tg_op, tg_table_name, tg_nargs, tg_argv[0], case when tg_level='ROW' and tg_op<>'INSERT' then old::text end, case when tg_level='ROW' and tg_op<>'DELETE' then new::text end));
+ if tg_op='DELETE' then return old; end if; return new; end $$
+
+statement ok
+create function seen() returns text language sql as $$ select string_agg(what, ' / ' order by n) from lg $$
+
+statement ok
+create procedure clean() language sql as $$ delete from lg $$
+
+statement ok
+create table base (id int primary key, a int, b text)
+
+statement ok
+create view v as select id, a + 1 as a1, b from base where id < 100
+
+statement ok
+create function iv() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values (concat_ws(' ', tg_op, tg_when, tg_table_name, case when tg_op<>'INSERT' then old::text end, case when tg_op<>'DELETE' then new::text end));
+ if tg_op='INSERT' then insert into base values (new.id, new.a1-1, new.b); new.b := 'made'; return new;
+ elsif tg_op='UPDATE' then if new.id<0 then return null; end if; update base set a=new.a1-1, b=new.b where id=old.id; return new;
+ else delete from base where id=old.id; return old; end if; end $$
+
+statement error 0A000
+insert into v values (1,5,'x')
+
+statement ok
+create trigger iv instead of insert or update or delete on v for each row execute function iv()
+
+query TTT
+insert into v values (1,5,'x'),(2,6,'y') returning *
+----
+1 5 made
+2 6 made
+
+query TTT
+select * from base order by id
+----
+1 4 x
+2 5 y
+
+query TTT
+update v set a1 = a1*10 where id = 2 returning *
+----
+2 60 y
+
+statement ok
+update v set b = 'all'
+
+query TTT
+select * from v order by id
+----
+1 5 all
+2 60 all
+
+query T
+update v set id = -1 where id=1 returning *
+----
+
+query TTT
+update v set a1 = s.x from (values (1,77)) s(id,x) where v.id=s.id returning v.id, a1, x
+----
+1 77 77
+
+query TTT
+delete from v where id=1 returning *
+----
+1 77 all
+
+query TTT
+select * from base
+----
+2 59 all
+
+query T
+delete from v using (values (2)) s(id) where v.id=s.id returning s.id
+----
+2
+
+query T
+select seen()
+----
+INSERT INSTEAD OF v (1,5,x) / INSERT INSTEAD OF v (2,6,y) / UPDATE INSTEAD OF v (2,6,y) (2,60,y) / UPDATE INSTEAD OF v (1,5,x) (1,5,all) / UPDATE INSTEAD OF v (2,60,y) (2,60,all) / UPDATE INSTEAD OF v (1,5,all) (-1,5,all) / UPDATE INSTEAD OF v (1,5,all) (1,77,all) / DELETE INSTEAD OF v (1,77,all) / DELETE INSTEAD OF v (2,60,all)
+
+statement ok
+call clean()
+
+statement ok
+insert into v(id) values (5)
+
+statement ok
+insert into v select 6, 6, 'sel'
+
+query TTT
+select * from base order by id
+----
+5 NULL NULL
+6 5 sel
+
+statement ok
+create view agg as select b, count(*) as n from base group by b
+
+statement ok
+create trigger ia instead of insert on agg for each row execute function note()
+
+query TT
+insert into agg values ('q', 3) returning *
+----
+q 3
+
+statement error 55000
+update agg set n=1
+
+statement error 55000
+delete from agg
+
+statement ok
+create trigger sv before insert on v for each statement execute function note()
+
+statement ok
+insert into v values (7,7,'s')
+
+query T
+select seen()
+----
+INSERT INSTEAD OF v (5,,) / INSERT INSTEAD OF v (6,6,sel) / ia INSTEAD OF ROW INSERT agg 0 (q,3) / sv BEFORE STATEMENT INSERT v 0 / INSERT INSTEAD OF v (7,7,s)
+
+statement ok
+call clean()
+
+statement error 42809
+create trigger x before insert on v for each row execute function note()
+
+statement error 42809
+create trigger x instead of insert on base for each row execute function note()
+
+statement error 0A000
+create trigger x instead of insert on v for each statement execute function note()
+
+statement error 0A000
+create trigger x instead of insert on v for each row when (new.id>1) execute function note()
+
+statement error 0A000
+create trigger x instead of update of b on v for each row execute function note()
+
+statement error 0A000
+create trigger x after truncate on base for each row execute function note()
+
+statement error 42P17
+create trigger x after insert on base for each statement when (new.id>1) execute function note()
+
+statement error 42P17
+create trigger x after insert on base for each row when (old.id>1) execute function note()
+
+statement error 42P17
+create trigger x after delete on base for each row when (new.id>1) execute function note()
+
+statement error 42703
+create trigger x after insert on base for each row when (nosuch) execute function note()
+
+statement error 42703
+create trigger x after insert on base for each row when (new.nosuch=1) execute function note()
+
+statement error 42804
+create trigger x after insert on base for each row when (new.id) execute function note()
+
+statement error 0A000
+create trigger x after insert on base for each row when ((select true)) execute function note()
+
+statement error 42703
+create trigger x after update of nosuch on base for each row execute function note()
+
+statement error 42701
+create trigger x after update of a, a on base for each row execute function note()
+
+statement error 42P01
+create trigger x after insert on nosuch for each row execute function note()
+
+statement error 42883
+create trigger x after insert on base for each row execute function nosuch()
+
+statement error 42P17
+create trigger x after insert on base for each row execute function seen()
+
+statement error 42601
+create trigger x after insert or insert on base for each row execute function note()
+
+statement error 42P17
+create trigger x before insert on base referencing new table as n for each statement execute function note()
+
+statement error 42P17
+create trigger x after insert on base referencing old table as n for each statement execute function note()
+
+statement error 0A000
+create trigger x after insert or update on base referencing new table as n for each statement execute function note()
+
+statement error 42P17
+create trigger x after insert on base referencing new table as n new table as m for each statement execute function note()
+
+statement error 42P17
+create trigger x after update on base referencing new table as n old table as n for each statement execute function note()
+
+statement error 0A000
+create trigger x after update of a on base referencing new table as n for each statement execute function note()
+
+statement error 0A000
+create trigger x after insert on base referencing new row as n for each row execute function note()
+
+statement error 42710
+create trigger iv instead of insert on v for each row execute function note()
+
+statement ok
+create or replace trigger iv instead of insert on v for each row execute function note('r')
+
+statement ok
+insert into v values (50,1,'z')
+
+query T
+select seen()
+----
+sv BEFORE STATEMENT INSERT v 0 / iv INSTEAD OF ROW INSERT v 1 r (50,1,z)
+
+statement ok
+call clean()
+
+statement ok
+create trigger g after insert on base execute procedure note()
+
+statement ok
+alter trigger g on base rename to h
+
+statement error 42704
+alter trigger g on base rename to h
+
+statement ok
+comment on trigger h on base is 'hey'
+
+statement ok
+alter table base disable trigger h
+
+statement ok
+insert into base values (60)
+
+query T
+select seen()
+----
+NULL
+
+statement ok
+alter table base enable trigger h
+
+statement ok
+insert into base values (61)
+
+query T
+select seen()
+----
+h AFTER STATEMENT INSERT base 0
+
+statement ok
+call clean()
+
+statement ok
+alter table base disable trigger all
+
+statement ok
+insert into base values (62)
+
+query T
+select seen()
+----
+NULL
+
+statement ok
+alter table base enable trigger all
+
+statement error 42704
+alter table base disable trigger nosuch
+
+statement ok
+create trigger col after update of b on base for each row when (old.a is distinct from new.a) execute function note()
+
+statement ok
+alter table base rename column b to bb
+
+statement ok
+alter table base rename column a to aa
+
+statement ok
+alter table base rename to based
+
+statement ok
+update based set bb='1', aa=4 where id=60
+
+query T
+select seen()
+----
+col AFTER ROW UPDATE based 0 (60,,) (60,4,1)
+
+statement ok
+call clean()
+
+statement error 2BP01
+alter table based drop column aa
+
+statement ok
+alter function note() rename to noted
+
+statement ok
+insert into based values (63)
+
+query T
+select seen()
+----
+h AFTER STATEMENT INSERT based 0
+
+statement ok
+call clean()
+
+statement error 2BP01
+drop function noted()
+
+statement error 42704
+drop trigger nosuch on based
+
+statement ok
+drop trigger if exists nosuch on based
+
+statement error 42P01
+drop trigger h on nosuch
+
+statement ok
+drop trigger if exists h on nosuch
+
+statement error 42P13
+create function ft(x int) returns trigger language plpgsql as $$ begin end $$
+
+statement error 42P13
+create function ft() returns trigger language sql as $$ select 1 $$
+
+statement ok
+drop function noted() cascade
+
+statement ok
+update based set bb='2'
+
+statement ok
+drop table based cascade
+
+# What a dump and a schema's difference are made of.
+
+statement ok
+create table left1 (id int, "A b" text)
+
+statement ok
+create view lv as select id from left1
+
+statement ok
+create function keepit() returns trigger language plpgsql as $$ begin return new; end $$
+
+statement ok
+create trigger "T 1" before insert or update of "A b" on left1 for each row when (new."A b" <> 'it''s') execute function keepit('q', 'it''s')
+
+statement ok
+create constraint trigger ct after update on left1 deferrable initially deferred for each row execute function keepit()
+
+statement ok
+create trigger tt after update on left1 referencing old table as o new table as "N" for each statement execute function keepit()
+
+statement ok
+create trigger vi instead of insert or delete on lv for each row execute function keepit()
+
+statement ok
+alter table left1 disable trigger tt
+
+statement ok
+comment on trigger ct on left1 is 'waits'

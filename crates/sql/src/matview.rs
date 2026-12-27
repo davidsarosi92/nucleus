@@ -560,9 +560,19 @@ pub(crate) fn realtime(txn: &dyn KvTxn, view: &Table) -> Result<Option<ast::Quer
 // ------------------------------------------------------------ refreshing
 
 /// `REFRESH MATERIALIZED VIEW name`: a view's rows computed again — a
-/// continuous view's changed buckets alone.  The rows refreshed.
+/// continuous view's changed buckets alone, with the rights of its owner,
+/// whoever asks (as PostgreSQL).  The rows refreshed.
 pub(crate) fn refresh(txn: &mut dyn KvTxn, reg: &Registry, name: &str) -> Result<u64> {
     let view = catalog::table(&*txn, name)?;
+    let now = crate::access::current();
+    let who = match &view.owner {
+        Some(o) => Arc::new(now.lent(&*txn, o)?),
+        None => now,
+    };
+    crate::access::with_who(&who, || refresh_rows(txn, reg, name, view))
+}
+
+fn refresh_rows(txn: &mut dyn KvTxn, reg: &Registry, name: &str, view: Table) -> Result<u64> {
     let Some(m) = &view.materialized else {
         return Err(not_a_view(name));
     };
@@ -622,6 +632,8 @@ pub fn refresh_all(kv: &Arc<dyn nucleus_kv::Kv>, reg: &Registry) -> Result<u64> 
         names
     };
     let mut done = 0;
+    // One view's error does not keep the others.
+    let mut failed = None;
     for name in names {
         let mut txn = kv.begin(nucleus_kv::TxnOptions::default())?;
         match refresh(txn.as_mut(), reg, &name) {
@@ -631,10 +643,12 @@ pub fn refresh_all(kv: &Arc<dyn nucleus_kv::Kv>, reg: &Registry) -> Result<u64> 
             }
             // Dropped meanwhile, or a write in its way: the next round.
             Err(e) if matches!(e.code, "42P01" | "42809" | "40001") => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
         }
     }
-    Ok(done)
+    failed.map_or(Ok(done), Err)
 }
 
 // -------------------------------------------------------------- dropping

@@ -42,8 +42,9 @@ pub(crate) static WATCHED: [(&[u8], &[u8]); 7] = [
     // Schemas (`00 2B`).
     (&[0x00, 0x2B], &[0x00, 0x2C]),
     // Views (`00 2C`), domains (`00 2D`), composite types (`00 2E`),
-    // routines (`00 2F`).
-    (&[0x00, 0x2C], &[0x00, 0x30]),
+    // routines (`00 2F`), triggers (`00 30`), triggers of definitions
+    // (`00 31`).
+    (&[0x00, 0x2C], &[0x00, 0x32]),
 ];
 
 /// Asks `kv` to watch the catalog.
@@ -68,6 +69,10 @@ pub(crate) enum Part {
     Composite,
     /// The routines of a name (`Arc<Vec<Arc<Routine>>>`).
     Routines,
+    /// A table's triggers (`Option<Arc<OnTable>>`), by its name.
+    Triggers,
+    /// The triggers of definitions (`Arc<Vec<Arc<EventTrigger>>>`).
+    EventTriggers,
     /// A routine's body read (`Arc<Body>`), by its name, number, the path
     /// and whom it runs as.
     Body,

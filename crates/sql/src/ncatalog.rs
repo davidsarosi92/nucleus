@@ -806,6 +806,41 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         ],
     ),
     (
+        "triggers",
+        &[
+            ("table_name", T),
+            ("name", T),
+            ("timing", T),
+            ("events", TA),
+            ("columns", TA),
+            ("level", T),
+            ("condition", T),
+            ("function", T),
+            ("arguments", TA),
+            ("old_table", T),
+            ("new_table", T),
+            ("is_constraint", B),
+            ("is_deferrable", B),
+            ("initially_deferred", B),
+            ("is_enabled", B),
+            ("definition", T),
+            ("comment", T),
+        ],
+    ),
+    (
+        "event_triggers",
+        &[
+            ("name", T),
+            ("event", T),
+            ("tags", TA),
+            ("function", T),
+            ("is_enabled", B),
+            ("definition", T),
+            ("owner", T),
+            ("comment", T),
+        ],
+    ),
+    (
         "property_graphs",
         &[("name", T), ("owner", T), ("tables", TA), ("definition", T)],
     ),
@@ -864,6 +899,7 @@ const IN_SCHEMAS: &[(&str, &[&str])] = &[
     ("composites", &["name"]),
     ("domains", &["name"]),
     ("routines", &["name"]),
+    ("triggers", &["table_name"]),
     ("property_graphs", &["name"]),
     ("grants", &["object"]),
 ];
@@ -903,13 +939,15 @@ fn with_schemas(view: &str, columns: &[(&str, DataType)], rows: &mut [Row]) {
         let outside = matches!(kind, Some(Value::Text(k)) if matches!(
             k.as_str(),
             "schema" | "model" | "ordering" | "operator" | "cast" | "secret" | "function"
-                | "foreign server" | "database"
+                | "foreign server" | "database" | "event trigger" | "event trigger state"
+                | "event trigger comment"
         ));
         // (These are named within their table: the schema is the table's.)
         let within = view == "definitions"
             && matches!(kind, Some(Value::Text(k)) if matches!(
                 k.as_str(),
-                "constraint" | "foreign key" | "policy" | "column" | "statistics"
+                "constraint" | "foreign key" | "policy" | "column" | "statistics" | "trigger"
+                    | "trigger state" | "trigger comment"
             ));
         let mut order = own.clone();
         if within {
@@ -2306,6 +2344,50 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(r.definition()),
                     text(r.owner.clone()),
                     opt(r.comment.clone()),
+                ]);
+            }
+        }
+        "triggers" => {
+            let opt = |s: Option<String>| s.map_or(Value::Null, text);
+            let list = |l: Vec<String>| Value::Array(l.into_iter().map(text).collect());
+            for g in crate::triggers::all(txn)? {
+                let definition = g.definition(txn, false)?;
+                let function = crate::triggers::function_name(txn, &g.function)?;
+                let events = crate::triggers::EVENTS.iter().filter(|e| g.runs_for(**e));
+                let events = events.map(|e| e.word().to_string()).collect();
+                let waits = g.constraint.unwrap_or_default();
+                out.push(vec![
+                    text(g.table),
+                    text(g.name),
+                    text(g.timing.word()),
+                    list(events),
+                    list(g.columns),
+                    text(if g.each_row { "ROW" } else { "STATEMENT" }),
+                    opt(g.when),
+                    text(function),
+                    list(g.args),
+                    opt(g.old_table),
+                    opt(g.new_table),
+                    Value::Bool(g.constraint.is_some()),
+                    Value::Bool(waits.deferrable),
+                    Value::Bool(waits.deferred),
+                    Value::Bool(g.enabled),
+                    text(definition),
+                    opt(g.comment),
+                ]);
+            }
+        }
+        "event_triggers" => {
+            for g in crate::triggers::events::all(txn)?.iter() {
+                out.push(vec![
+                    text(g.name.clone()),
+                    text(g.on.word()),
+                    Value::Array(g.tags.iter().cloned().map(text).collect()),
+                    text(crate::triggers::function_name(txn, &g.function)?),
+                    Value::Bool(g.enabled),
+                    text(g.definition(txn)?),
+                    text(g.owner.clone()),
+                    g.comment.clone().map_or(Value::Null, text),
                 ]);
             }
         }

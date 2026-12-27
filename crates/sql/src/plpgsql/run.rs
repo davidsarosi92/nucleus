@@ -109,13 +109,19 @@ fn of_columns(columns: &[OutColumn]) -> Fields {
     Arc::new(columns.iter().map(one).collect())
 }
 
+/// What the end of a function without `RETURN` is; of a trigger's.
+const ENDS: [&str; 2] = [
+    "control reached end of function without RETURN",
+    "control reached end of trigger procedure without RETURN",
+];
+
 /// How `r`'s `RETURN`s are.
 fn gives(r: &Routine) -> Gives {
     if r.kind == RoutineKind::Procedure {
         Gives::Procedure
     } else if !r.columns().is_empty() {
         Gives::Arguments { set: r.set }
-    } else if r.returns.is_none() {
+    } else if r.fires == Some(crate::routines::Fires::Event) || r.returns.is_none() {
         Gives::Nothing
     } else if r.set {
         Gives::Set
@@ -165,13 +171,21 @@ pub(crate) fn made(
     key: String,
 ) -> Result<Arc<Program>> {
     let names: Vec<Option<&str>> = r.args.iter().map(|a| a.name.as_deref()).collect();
-    let body = super::parse(&r.body, crate::schemas::plain(&r.name), &names, gives(r))?;
+    let text = match r.fires {
+        Some(_) => super::arguments_from_one(&r.body)?,
+        None => r.body.as_str().into(),
+    };
+    let body = super::parse(&text, crate::schemas::plain(&r.name), &names, gives(r))?;
     let mut holds: Vec<Holds> = Vec::with_capacity(body.variables.len());
     for (i, v) in body.variables.iter().enumerate() {
         let n = &v.name;
         let mut h = match &v.what {
             Kind::Argument(a) => {
                 let a = &r.args[*a];
+                if r.fires.is_some() && a.ty == DataType::Record {
+                    holds.push(Holds::record(n));
+                    continue;
+                }
                 let mut h = Holds::of_type(txn, n, a.ty)?;
                 h.domain = a.domain.clone();
                 h
@@ -783,6 +797,44 @@ pub(crate) fn run(
     run.all(txn)
 }
 
+/// Runs `r`, a trigger's function ([`crate::routines::told`]), for `of`: what
+/// it returns.
+pub(crate) fn fired(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    r: &Routine,
+    of: &str,
+    records: Vec<(Option<Row>, Fields)>,
+    rest: Vec<Value>,
+) -> Result<Option<Value>> {
+    // (Its pieces are read for the fields of the table's rows.)
+    let key = format!(
+        "\u{3}{}\0{}\0{}\0{of}",
+        r.object(),
+        crate::schemas::current_path(),
+        crate::access::current().user
+    );
+    let part = crate::catalog_cache::Part::Body;
+    let program =
+        crate::catalog_cache::memo(&*txn, part, &key, || made(&*txn, reg, r, key.clone()))?;
+    let mut run = Run::new(reg, r, program);
+    let mut slot = 0;
+    for (row, fields) in records {
+        if let Some(row) = row {
+            run.values[slot] = Value::Record(row.into());
+        }
+        run.fields[slot] = Some(fields);
+        slot += 1;
+    }
+    for v in rest {
+        run.values[slot] = v;
+        slot += 1;
+    }
+    let _running = Running::new();
+    let rows = run.all(txn)?;
+    Ok(rows.into_iter().next().and_then(|mut r| r.pop()))
+}
+
 impl<'r> Run<'r> {
     fn new(reg: &'r Registry, routine: &'r Routine, program: Arc<Program>) -> Run<'r> {
         let n = program.holds.len();
@@ -829,7 +881,7 @@ impl<'r> Run<'r> {
             (Gives::Value, _) => {
                 return Err(Error::with_state(
                     "2F005",
-                    "control reached end of function without RETURN",
+                    ENDS[usize::from(self.routine.fires.is_some())],
                 )
                 .with_context(&format!("PL/pgSQL function {}", self.name())));
             }
@@ -919,6 +971,10 @@ impl<'r> Run<'r> {
             return Ok(p.clone());
         }
         let key = format!("{}\0{}", self.program.key, s.id);
+        let key = match crate::triggers::has_transitions() {
+            true => key + "\0\u{1}",
+            false => key,
+        };
         let p = if self.routine.name.is_empty() {
             self.piece_of(txn, s, key)?
         } else {
@@ -959,7 +1015,9 @@ impl<'r> Run<'r> {
                         .expr(e, &Default::default())
                 })
             });
-            expr = bound.ok();
+            let kept =
+                |(x, _): &(Expr, _)| !crate::triggers::has_transitions() || !x.has_subquery();
+            expr = bound.ok().filter(kept);
         }
         let mut outs = Vec::new();
         if let ast::Statement::Call { name, args } = &stmt {
@@ -1053,7 +1111,7 @@ impl<'r> Run<'r> {
                 crate::routines::room(p.height)?;
                 let params = self.params(&p.used);
                 let reg = self.reg;
-                crate::routines::statement(txn, |txn| {
+                crate::routines::statement(txn, reg, |txn| {
                     let ctx = Ctx::new(&*txn, reg, &params);
                     x.eval(&crate::exec::env(&Vec::new(), &ctx, None))
                 })?

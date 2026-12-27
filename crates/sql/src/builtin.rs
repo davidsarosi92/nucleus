@@ -142,6 +142,12 @@ impl Module for Builtin {
             r.add_aggregate(names, Arc::new(BuiltinAgg(*a)))?;
         }
         r.add_table_function(Arc::new(GenerateSeries))?;
+        for on in [
+            crate::triggers::events::On::End,
+            crate::triggers::events::On::Drop,
+        ] {
+            r.add_table_function(Arc::new(crate::triggers::events::Asked(on)))?;
+        }
         r.add_function(&["partition_hash"], crate::partition::partition_hash_arc())?;
         for (ty, names, _) in TYPES {
             r.add_builtin_type(names, *ty);
@@ -150,6 +156,7 @@ impl Module for Builtin {
         }
         crate::uuid::register(r)?;
         crate::schemas::register(r)?;
+        crate::triggers::register(r)?;
         crate::sequences::register(r)?;
         crate::stream::register(r)?;
         crate::tokens_commit::register(r)?;

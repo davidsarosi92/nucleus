@@ -225,7 +225,7 @@ pub fn applied(
     table: &crate::catalog::Table,
     command: Command,
 ) -> Result<Option<Applied>> {
-    if !table.row_security {
+    if !table.row_security || crate::expiry::expiring(&table.name) {
         return Ok(None);
     }
     let who = crate::access::current();

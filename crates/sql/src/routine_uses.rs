@@ -83,6 +83,10 @@ pub enum User {
     Index(String),
     /// A policy of a table.
     Policy(String, String),
+    /// A trigger of a table or a view.
+    Trigger(String, String),
+    /// An event trigger.
+    EventTrigger(String),
     /// A domain's default.
     DomainDefault(String),
     /// A domain's check.
@@ -104,6 +108,8 @@ impl User {
             User::Generated(t, c) => format!("column {c} of table {}", shown(t)),
             User::Index(i) => format!("index {}", shown(i)),
             User::Policy(t, p) => format!("policy {p} on table {}", shown(t)),
+            User::Trigger(t, g) => format!("trigger {g} on {}", shown(t)),
+            User::EventTrigger(g) => format!("event trigger {g}"),
             User::DomainDefault(d) => format!("default value of domain {}", shown(d)),
             User::DomainCheck(d, c) => format!("constraint {c} of domain {}", shown(d)),
             User::Ordering(t, o) => format!("ordering {o} of type {}", shown(t)),
@@ -133,6 +139,10 @@ impl User {
             }
             User::Index(i) => format!("DROP INDEX IF EXISTS {}", ident(i)),
             User::Policy(t, p) => format!("DROP POLICY IF EXISTS {} ON {}", ident(p), ident(t)),
+            User::Trigger(t, g) => {
+                format!("DROP TRIGGER IF EXISTS {} ON {}", ident(g), ident(t))
+            }
+            User::EventTrigger(g) => format!("DROP EVENT TRIGGER IF EXISTS {}", ident(g)),
             User::DomainDefault(d) => format!("ALTER DOMAIN {} DROP DEFAULT", ident(d)),
             User::DomainCheck(d, c) => {
                 format!("ALTER DOMAIN {} DROP CONSTRAINT {}", ident(d), ident(c))
@@ -198,6 +208,7 @@ enum Over<'a> {
     Nothing,
     Row(&'a Table),
     Value(DataType),
+    When(&'a crate::triggers::Trigger),
     Body(&'a Routine),
 }
 
@@ -280,6 +291,15 @@ fn each(
             crate::policies::put(txn, &new)?;
         }
     }
+    for g in crate::triggers::all(&*txn)? {
+        let user = User::Trigger(g.table.clone(), g.name.clone());
+        if let Some(w) = &g.when
+            && let Some(s) = f(&*txn, user, w, Over::When(&g))?
+        {
+            let when = Some(s);
+            crate::triggers::put(txn, &crate::triggers::Trigger { when, ..g.clone() })?;
+        }
+    }
     for d in crate::usertypes::all(&*txn)? {
         let mut new = d.clone();
         if let Some(e) = &d.domain.default
@@ -336,6 +356,10 @@ fn bound(txn: &dyn KvTxn, reg: &Registry, text: &str, over: Over<'_>) -> Option<
             Over::Value(ty) => {
                 crate::usertypes::condition(txn, reg, ty, text)?;
             }
+            Over::When(g) => {
+                let columns = crate::triggers::columns_of(txn, &g.table)?;
+                crate::triggers::when(txn, reg, g, &columns, text)?;
+            }
             Over::Body(r) => routines::bind_body(txn, reg, r)?,
         }
         Ok(())
@@ -359,6 +383,16 @@ pub fn users(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine) -> Result<Vec<Use
     for o in crate::catalog::orderings(&*txn)? {
         if calls(&o.mapping, &r.name) {
             out.push(User::Ordering(o.type_name, o.name));
+        }
+    }
+    for g in crate::triggers::all(&*txn)? {
+        if g.function == object {
+            out.push(User::Trigger(g.table, g.name));
+        }
+    }
+    for g in crate::triggers::events::all(&*txn)?.iter() {
+        if g.function == object {
+            out.push(User::EventTrigger(g.name.clone()));
         }
     }
     // (An index of two expressions, a policy of both kinds, is one.)
@@ -529,10 +563,16 @@ pub fn type_renamed(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
 
 /// The routines owned by `role`, for `DROP ROLE`.
 pub fn owned_by(txn: &dyn KvTxn, role: &str) -> Result<Vec<String>> {
+    let events = crate::triggers::events::all(txn)?;
     Ok(routines::all(txn)?
         .into_iter()
         .filter(|r| r.owner == role)
         .map(|r| format!("{} {}", r.kind.word(), r.signature()))
+        .chain(
+            (events.iter())
+                .filter(|g| g.owner == role)
+                .map(|g| format!("event trigger {}", g.name)),
+        )
         .collect())
 }
 
@@ -544,7 +584,7 @@ pub fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
             routines::put(txn, &r)?;
         }
     }
-    Ok(())
+    crate::triggers::events::rename_owner(txn, from, to)
 }
 
 // ------------------------------------------------------------------ as SQL
@@ -610,6 +650,9 @@ impl Routine {
         use crate::routines::Mode;
         if self.kind == RoutineKind::Procedure {
             return None;
+        }
+        if let Some(f) = self.fires {
+            return Some(f.word().to_string());
         }
         let table: Vec<String> = self
             .args

@@ -124,6 +124,24 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `%TYPE` and `%ROWTYPE`, records, `IF`, `CASE`, every loop, cursors,
   `EXECUTE`, `RETURN NEXT | QUERY`, `RAISE`, `ASSERT`, `EXCEPTION` blocks,
   diagnostics, and `COMMIT` and `ROLLBACK` in a procedure.
+- Triggers (§M30 A8 F3): `CREATE [CONSTRAINT] TRIGGER`, `BEFORE | AFTER |
+  INSTEAD OF`, `INSERT`, `UPDATE [OF …]`, `DELETE`, `TRUNCATE`, for each
+  row or statement, `WHEN`, transition tables (`REFERENCING`), deferred to
+  the commit; `ALTER TABLE … DISABLE | ENABLE TRIGGER`, `ALTER | DROP |
+  COMMENT ON TRIGGER`; `CREATE EVENT TRIGGER` for statements of
+  definitions, with `nc_ddl_commands()` and `nc_dropped_objects()`;
+  `nc_trigger_depth()`, `nc_catalog.triggers`,
+  `nc_catalog.event_triggers`; for PostgreSQL's clients `pg_trigger`,
+  `pg_event_trigger`, `information_schema.triggers`, `pg_get_triggerdef()`.
+- Small writes in a long transaction are about 10% faster than in 0.4.8.
+- A guide to functions, procedures and triggers, `docs/procedures.md`.
+- A table's name in an expression is its row (`to_jsonb(t)`, `t.*` within
+  a call or `ROW(…)`).
+- `REFRESH MATERIALIZED VIEW`, the refresh of continuous views, row
+  expiry and the texts of embedding columns run with the rights of the
+  table's owner, not of who asks or the system's: they may call functions
+  the owner wrote.  An error of one table or view no longer keeps the
+  others from expiring or refreshing.
 - Notices reach the client (`client_min_messages`), and errors say more:
   a detail, where in a routine they came about, the table, column and
   constraint they concern — to PostgreSQL's clients, to `ncsql`, and to

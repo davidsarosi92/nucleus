@@ -12,6 +12,7 @@ use crate::routines::{
     CreateRoutine, Mode, Naming, NewArgument, RoutineChange, RoutineKind, RoutineOption,
 };
 use crate::schemas::{Mention, Names, beside, plain, qualified};
+use crate::triggers::Change as Triggers;
 use crate::types::{DataType, Value};
 
 /// Parses a string of `;`-separated statements.
@@ -982,6 +983,210 @@ impl<'a> Parser<'a> {
 
     /// `CREATE POLICY name ON table [AS PERMISSIVE | RESTRICTIVE] [FOR
     /// command] [TO roles] [USING (expr)] [WITH CHECK (expr)]`.
+    /// `ENABLE REPLICA`, `ENABLE ALWAYS`: nothing here writes as a replica
+    /// does.
+    fn enabled_plainly(&mut self) -> Result<()> {
+        if self.eat_kw("always") || self.eat_kw("replica") {
+            return Err(Error::feature("triggers enabled ALWAYS or for a REPLICA"));
+        }
+        Ok(())
+    }
+
+    /// `EXECUTE FUNCTION | PROCEDURE name(argument, …)`.
+    fn trigger_function(&mut self) -> Result<(String, Vec<String>)> {
+        self.expect_kw("execute")?;
+        if !self.eat_kw("function") {
+            self.expect_kw("procedure")?;
+        }
+        let function = self.relation_as(Names::Routine)?;
+        self.expect_op("(")?;
+        let mut args = Vec::new();
+        if !self.eat_op(")") {
+            loop {
+                args.push(match self.next() {
+                    Some(Token::Str(s) | Token::Word(s) | Token::Quoted(s)) => s,
+                    Some(Token::Number(n)) => n.to_string(),
+                    _ => return Err(self.error("expected a constant")),
+                });
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        }
+        Ok((function, args))
+    }
+
+    /// `CREATE EVENT TRIGGER name ON event [WHEN TAG IN (…)] EXECUTE …`.
+    fn create_event_trigger(&mut self) -> Result<Statement> {
+        use crate::triggers::events::{EventTrigger, On};
+        let name = self.ident()?;
+        self.expect_kw("on")?;
+        let on = On::named(&self.ident()?)?;
+        let mut tags = Vec::new();
+        if self.eat_kw("when") {
+            loop {
+                let variable = self.ident()?;
+                if variable != "tag" {
+                    return Err(Error::syntax(format!(
+                        "unrecognized filter variable \"{variable}\""
+                    )));
+                }
+                if !tags.is_empty() {
+                    return Err(Error::syntax(
+                        "filter variable \"tag\" specified more than once",
+                    ));
+                }
+                self.expect_kw("in")?;
+                self.expect_op("(")?;
+                loop {
+                    tags.push(self.string()?.to_uppercase());
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+                if !self.eat_kw("and") {
+                    break;
+                }
+            }
+        }
+        let (function, _) = self.trigger_function()?;
+        Ok(Statement::Trigger(Triggers::CreateEvent(EventTrigger {
+            name,
+            on,
+            tags,
+            function,
+            owner: String::new(),
+            enabled: true,
+            comment: None,
+        })))
+    }
+
+    /// After `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER`.
+    fn create_trigger(&mut self, replace: bool, constraint: bool) -> Result<Statement> {
+        use crate::triggers::{Event, Timing, Trigger, Waits};
+        let name = self.ident()?;
+        let timing = if self.eat_kw("before") {
+            Timing::Before
+        } else if self.eat_kws(&["instead", "of"]) {
+            Timing::Instead
+        } else {
+            self.expect_kw("after")?;
+            Timing::After
+        };
+        let (mut events, mut columns) = (0, Vec::new());
+        loop {
+            let e = if self.eat_kw("insert") {
+                Event::Insert
+            } else if self.eat_kw("delete") {
+                Event::Delete
+            } else if self.eat_kw("truncate") {
+                Event::Truncate
+            } else {
+                self.expect_kw("update")?;
+                if self.eat_kw("of") {
+                    columns = vec![self.ident()?];
+                    while self.eat_op(",") {
+                        columns.push(self.ident()?);
+                    }
+                }
+                Event::Update
+            };
+            if events & e.bit() != 0 {
+                return Err(Error::syntax("duplicate trigger events specified"));
+            }
+            events |= e.bit();
+            if !self.eat_kw("or") {
+                break;
+            }
+        }
+        self.expect_kw("on")?;
+        let table = self.relation()?;
+        let mut waits = Waits::default();
+        if constraint {
+            if self.eat_kw("from") {
+                self.relation()?;
+            }
+            if self.eat_kws(&["not", "deferrable"]) {
+                waits.deferrable = false;
+            } else {
+                waits.deferrable = self.eat_kw("deferrable");
+            }
+            if self.eat_kws(&["initially", "deferred"]) {
+                (waits.deferrable, waits.deferred) = (true, true);
+            } else {
+                self.eat_kws(&["initially", "immediate"]);
+            }
+        }
+        let (mut old_table, mut new_table) = (None, None);
+        if self.eat_kw("referencing") {
+            loop {
+                let new = self.eat_kw("new");
+                if !new && !self.eat_kw("old") {
+                    if old_table.is_none() && new_table.is_none() {
+                        return Err(self.error("expected OLD TABLE or NEW TABLE"));
+                    }
+                    break;
+                }
+                if !self.eat_kw("table") {
+                    return Err(
+                        Error::feature("ROW variable naming in the REFERENCING clause")
+                            .with_hint("Use OLD TABLE or NEW TABLE for naming transition tables."),
+                    );
+                }
+                self.eat_kw("as");
+                let place = if new { &mut new_table } else { &mut old_table };
+                if place.is_some() {
+                    return Err(Error::invalid_object_definition(format!(
+                        "{} TABLE cannot be specified multiple times",
+                        if new { "NEW" } else { "OLD" }
+                    )));
+                }
+                *place = Some(self.ident()?);
+            }
+        }
+        let mut each_row = false;
+        if self.eat_kw("for") {
+            self.eat_kw("each");
+            each_row = self.eat_kw("row");
+            if !each_row {
+                self.expect_kw("statement")?;
+            }
+        }
+        if constraint && (timing != Timing::After || !each_row) {
+            return Err(self.error("a constraint trigger is AFTER … FOR EACH ROW"));
+        }
+        let when = if self.eat_kw("when") {
+            self.expect_op("(")?;
+            let (_, text) = self.text_of(|p| p.expr())?;
+            self.expect_op(")")?;
+            Some(text)
+        } else {
+            None
+        };
+        let (function, args) = self.trigger_function()?;
+        Ok(Statement::Trigger(Triggers::Create {
+            trigger: Box::new(Trigger {
+                name,
+                table,
+                timing,
+                events,
+                columns,
+                each_row,
+                when,
+                function,
+                args,
+                old_table,
+                new_table,
+                constraint: constraint.then_some(waits),
+                enabled: true,
+                comment: None,
+            }),
+            replace,
+        }))
+    }
+
     fn create_policy(&mut self) -> Result<Statement> {
         use crate::policies::{Command, Policy};
         let name = self.ident()?;
@@ -1927,6 +2132,29 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(Statement::CommentView { name, text });
                 }
+                let event = self.eat_kws(&["event", "trigger"]);
+                if event || self.eat_kw("trigger") {
+                    let name = self.ident()?;
+                    let table = match event {
+                        true => None,
+                        false => {
+                            self.expect_kw("on")?;
+                            Some(self.relation()?)
+                        }
+                    };
+                    self.expect_kw("is")?;
+                    let text = match self.eat_kw("null") {
+                        true => None,
+                        false => Some(self.string()?),
+                    };
+                    return Ok(Statement::Trigger(match table {
+                        Some(table) => Triggers::Comment { table, name, text },
+                        None => Triggers::AlterEvent(
+                            name,
+                            crate::triggers::events::Change::Comment(text),
+                        ),
+                    }));
+                }
                 if let Some(kind) = self.routine_word() {
                     let routine = self.routine_named(kind)?;
                     self.expect_kw("is")?;
@@ -2493,7 +2721,14 @@ impl<'a> Parser<'a> {
                 }
                 return self.create_view(replace, recursive);
             }
+            let constraint = !temp && !recursive && self.eat_kw("constraint");
+            if !temp && !recursive && self.eat_kw("trigger") {
+                return self.create_trigger(replace, constraint);
+            }
             self.pos = save;
+        }
+        if self.eat_kws(&["event", "trigger"]) {
+            return self.create_event_trigger();
         }
         if self.eat_kws(&["materialized", "view"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
@@ -3902,6 +4137,28 @@ impl<'a> Parser<'a> {
                 if_exists,
             });
         }
+        if self.eat_kws(&["event", "trigger"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.ident()?;
+            if !self.eat_kw("cascade") {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::Trigger(Triggers::DropEvent(name, if_exists)));
+        }
+        if self.eat_kw("trigger") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.relation()?;
+            if !self.eat_kw("cascade") {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::Trigger(Triggers::Drop {
+                table,
+                name,
+                if_exists,
+            }));
+        }
         if self.eat_kw("policy") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let name = self.ident()?;
@@ -4813,6 +5070,30 @@ impl<'a> Parser<'a> {
         if self.eat_kw("view") {
             return self.alter_view();
         }
+        if self.eat_kws(&["event", "trigger"]) {
+            use crate::triggers::events::Change;
+            let name = self.ident()?;
+            let change = if self.eat_kws(&["rename", "to"]) {
+                Change::Rename(self.ident()?)
+            } else if self.eat_kws(&["owner", "to"]) {
+                Change::Owner(self.role_or_self()?)
+            } else if self.eat_kw("disable") {
+                Change::Enabled(false)
+            } else {
+                self.expect_kw("enable")?;
+                self.enabled_plainly()?;
+                Change::Enabled(true)
+            };
+            return Ok(Statement::Trigger(Triggers::AlterEvent(name, change)));
+        }
+        if self.eat_kw("trigger") {
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.relation()?;
+            self.expect_kws(&["rename", "to"])?;
+            let to = self.ident()?;
+            return Ok(Statement::Trigger(Triggers::Rename { table, name, to }));
+        }
         if self.eat_kw("schema") {
             let name = self.ident()?;
             if self.eat_kws(&["rename", "to"]) {
@@ -5111,6 +5392,24 @@ impl<'a> Parser<'a> {
                 table,
                 change: TableChange::SplitAt { rows, unsplit },
             });
+        }
+        for on in [true, false] {
+            let word = if on { "enable" } else { "disable" };
+            if !self.peek_kws(&[word, "trigger"])
+                && !["always", "replica"]
+                    .iter()
+                    .any(|w| self.peek_kws(&[word, w, "trigger"]))
+            {
+                continue;
+            }
+            self.expect_kw(word)?;
+            self.enabled_plainly()?;
+            self.expect_kw("trigger")?;
+            let which = match self.eat_kw("all") || self.eat_kw("user") {
+                true => crate::triggers::Which::All,
+                false => crate::triggers::Which::Named(self.ident()?),
+            };
+            return Ok(Statement::Trigger(Triggers::Switch { table, which, on }));
         }
         for (words, enable, force) in [
             (
@@ -6736,6 +7035,18 @@ impl<'a> Parser<'a> {
         Ok(FrameBound::Following(offset))
     }
 
+    /// Whether what is `n` tokens ahead goes on with an expression, after
+    /// `t.*`: a row as a whole, not the columns of a table.
+    fn goes_on(&self, n: usize) -> bool {
+        match self.peek_at(n) {
+            Some(Token::Op(o)) => ![",", ")", ";"].contains(o),
+            Some(Token::Word(w)) => {
+                ["is", "in", "and", "or", "between", "not", "as"].contains(&w.as_str())
+            }
+            _ => false,
+        }
+    }
+
     fn select_items(&mut self) -> Result<Vec<SelectItem>> {
         let mut items = Vec::new();
         loop {
@@ -6744,6 +7055,7 @@ impl<'a> Parser<'a> {
             } else if matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
                 && matches!(self.peek_at(1), Some(Token::Op(".")))
                 && matches!(self.peek_at(2), Some(Token::Op("*")))
+                && !self.goes_on(3)
             {
                 let t = self.ident()?;
                 self.pos += 2;
@@ -7671,7 +7983,23 @@ impl<'a> Parser<'a> {
             out.extend(fields.into_iter().map(|(_, x)| x));
             return Ok(());
         }
-        out.push(self.expr()?);
+        let start = self.pos;
+        let e = self.expr()?;
+        // (`t.*`, alone: each field of the row.)
+        let ended = &self.toks[start..self.pos];
+        let all = matches!(ended, [.., (Token::Op("."), _), (Token::Op("*"), _)]);
+        out.push(match all {
+            true => Expr::Function {
+                name: crate::rows::FIELDS.into(),
+                args: vec![e],
+                distinct: false,
+                star: false,
+                order_by: vec![],
+                within_group: false,
+                filter: None,
+            },
+            false => e,
+        });
         Ok(())
     }
 
@@ -8001,13 +8329,8 @@ impl<'a> Parser<'a> {
     }
 
     fn argument_into(&mut self, out: &mut Vec<Expr>) -> Result<()> {
-        match self.variables {
-            Some(_) if matches!(self.peek_at(2), Some(Token::Op("*"))) => self.item(out),
-            _ => {
-                out.push(self.argument()?);
-                Ok(())
-            }
-        }
+        out.push(self.argument()?);
+        Ok(())
     }
 
     fn arguments(&mut self) -> Result<Vec<Expr>> {
@@ -8209,16 +8532,10 @@ impl<'a> Parser<'a> {
             }
             return Ok(call);
         }
-        // `record.*`: the whole of a variable.
-        if self.variables.is_some()
-            && self.peek_op(".")
-            && matches!(self.peek_at(1), Some(Token::Op("*")))
-            && let Some(fields) = self.record_fields(&first)?
-        {
+        // `t.*`: the whole of a table's row, or a variable's, as `t` alone.
+        if self.peek_op(".") && matches!(self.peek_at(1), Some(Token::Op("*"))) {
             self.pos += 2;
-            return Ok(Expr::Row(fields.into_iter().map(|(_, x)| x).collect()));
-        }
-        if self.eat_op(".") {
+        } else if self.eat_op(".") {
             let name = self.ident()?;
             // schema.function(…)
             if self.peek_op("(") {

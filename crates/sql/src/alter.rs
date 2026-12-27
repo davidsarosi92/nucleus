@@ -576,6 +576,7 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
             policies::put(txn, &q)?;
         }
     }
+    crate::triggers::relation_renamed(txn, from, to)?;
     crate::views::relation_renamed(txn, from, to)?;
     crate::routine_uses::relation_renamed(txn, reg, from, to)?;
     crate::tokens::rename_table(txn, from, to)
@@ -746,6 +747,7 @@ fn rename_column(
             }
         }
     }
+    crate::triggers::column_renamed(txn, table, from, to)?;
     crate::dml::Writer::new(&*txn, reg, new.clone())?;
     catalog::update_table(txn, &new)?;
     for p in policies::of(&*txn, table)? {
@@ -956,7 +958,15 @@ fn drop_column(
         }
     }
     let named_by = policies_naming(&*txn, &old, column)?;
+    let triggers = crate::triggers::naming(&*txn, table, column)?;
     if !cascade {
+        if let Some(g) = triggers.first() {
+            return Err(Error::dependent_objects(format!(
+                "cannot drop column \"{column}\" of table \"{table}\": trigger \"{}\" depends on it",
+                g.name
+            ))
+            .with_hint("DROP COLUMN … CASCADE drops it too"));
+        }
         if let Some((child, fk)) = children.first() {
             return Err(Error::dependent_objects(format!(
                 "cannot drop column \"{column}\" of table \"{table}\": constraint \"{fk}\" on table \"{child}\" depends on it"
@@ -980,6 +990,9 @@ fn drop_column(
     }
     for p in &named_by {
         policies::delete(txn, &p.table, &p.name)?;
+    }
+    for g in &triggers {
+        crate::triggers::delete(txn, table, &g.name)?;
     }
     // Its own foreign keys over it (and self-references to it).
     let mut i = 0;

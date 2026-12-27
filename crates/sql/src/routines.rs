@@ -133,6 +133,25 @@ pub struct Argument {
     pub default: Option<String>,
 }
 
+/// What calls a function that returns no value of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fires {
+    /// A trigger of a table or a view.
+    Trigger,
+    /// One of the database's definitions.
+    Event,
+}
+
+impl Fires {
+    /// What it is declared to return.
+    pub fn word(self) -> &'static str {
+        match self {
+            Fires::Trigger => "trigger",
+            Fires::Event => "event_trigger",
+        }
+    }
+}
+
 /// A routine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Routine {
@@ -173,6 +192,9 @@ pub struct Routine {
     pub settings: Vec<(String, String)>,
     /// Whether it may be called.
     pub enabled: bool,
+    /// `RETURNS trigger`, `RETURNS event_trigger`: only a trigger calls
+    /// it.
+    pub fires: Option<Fires>,
     /// `COMMENT ON FUNCTION`.
     pub comment: Option<String>,
 }
@@ -207,7 +229,9 @@ impl Routine {
 
     /// `name(type, …)`, as messages and `EXPLAIN` show it.
     pub fn signature(&self) -> String {
-        signature(&self.name, self.given().map(|a| Some(a.ty)))
+        // (What a trigger tells its function is no argument.)
+        let args = self.given().filter(|_| self.fires.is_none());
+        signature(&self.name, args.map(|a| Some(a.ty)))
     }
 
     /// The name its privileges are kept by, and its owner looked up
@@ -247,7 +271,9 @@ fn encode(r: &Routine) -> Vec<u8> {
         | u8::from(r.strict) << 2
         | u8::from(r.definer) << 3
         | u8::from(r.enabled) << 4
-        | u8::from(r.atomic) << 5);
+        | u8::from(r.atomic) << 5
+        | u8::from(r.fires == Some(Fires::Trigger)) << 6
+        | u8::from(r.fires == Some(Fires::Event)) << 7);
     w.u8(match r.reach {
         Reach::Database => 0,
         Reach::Server => 1,
@@ -359,6 +385,11 @@ fn decode(k: &[u8], b: &[u8]) -> Result<Routine> {
         definer: flags & 8 != 0,
         reach,
         enabled: flags & 16 != 0,
+        fires: match flags & 192 {
+            0 => None,
+            64 => Some(Fires::Trigger),
+            _ => Some(Fires::Event),
+        },
         owner,
         settings,
         comment,
@@ -709,6 +740,7 @@ fn type_of(
             "anynonarray",
             "anycompatible",
             "trigger",
+            "event_trigger",
         ]
         .contains(&name.as_str())
     {
@@ -746,6 +778,21 @@ fn columns_of(txn: &dyn KvTxn, name: &str) -> Result<Option<Vec<(String, DataTyp
 
 fn names_record(t: &SqlType) -> bool {
     matches!(t, SqlType::Named { schema: None, name, array: false } if name == "record")
+}
+
+/// `trigger`, `event_trigger`.
+fn fires(t: &SqlType) -> Option<Fires> {
+    let SqlType::Named {
+        schema: None,
+        name,
+        array: false,
+    } = t
+    else {
+        return None;
+    };
+    [Fires::Trigger, Fires::Event]
+        .into_iter()
+        .find(|f| f.word() == name)
 }
 
 fn is_void(t: &SqlType) -> bool {
@@ -883,7 +930,31 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         _ => Some(DataType::Record),
     };
     let (mut returns, mut domain, mut row_of) = (made, None, None);
-    if let Some((t, m)) = &c.returns {
+    let fires = c.returns.as_ref().and_then(|(t, _)| fires(t));
+    if let Some(f) = fires {
+        if c.kind == RoutineKind::Function && !args.is_empty() {
+            return Err(invalid(match f {
+                Fires::Trigger => "trigger functions cannot have declared arguments",
+                Fires::Event => "event trigger functions cannot have declared arguments",
+            })
+            .with_hint(
+                "The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.",
+            ));
+        }
+        if c.language.as_deref() != Some(PLPGSQL) {
+            return Err(invalid(format!(
+                "SQL functions cannot return type {}",
+                f.word()
+            )));
+        }
+        if c.set {
+            return Err(invalid(format!(
+                "PL/pgSQL functions cannot return type SETOF {}",
+                f.word()
+            )));
+        }
+        returns = (f == Fires::Trigger).then_some(DataType::Record);
+    } else if let Some((t, m)) = &c.returns {
         if is_void(t) {
             if made.is_some() {
                 return Err(invalid(format!(
@@ -952,6 +1023,7 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         owner: crate::access::current().user.clone(),
         settings: Vec::new(),
         enabled: true,
+        fires,
         comment: None,
     };
     r.set_options(&c.options)?;
@@ -1056,6 +1128,7 @@ pub fn run_block(
         owner: crate::access::current().user.clone(),
         settings: Vec::new(),
         enabled: true,
+        fires: None,
         comment: None,
     };
     run(txn, reg, &r, &[])?;
@@ -1095,8 +1168,8 @@ pub(crate) fn replaceable(old: &Routine, new: &Routine) -> Result<()> {
     let columns = |r: &Routine| -> Vec<(Option<String>, DataType)> {
         r.columns().iter().map(|a| (a.name.clone(), a.ty)).collect()
     };
-    if (old.returns, &old.domain, &old.row_of, old.set)
-        != (new.returns, &new.domain, &new.row_of, new.set)
+    if (old.returns, &old.domain, &old.row_of, old.set, old.fires)
+        != (new.returns, &new.domain, &new.row_of, new.set, new.fires)
         || columns(old) != columns(new)
     {
         return Err(
@@ -1282,6 +1355,8 @@ pub(crate) fn rename(txn: &mut dyn KvTxn, reg: &Registry, object: &str, to: &str
     let numbers = named(&*txn, to)?.iter().map(|o| o.number + 1).max();
     r.number = numbers.unwrap_or(0);
     crate::privileges::rename(txn, Kind::Function, object, &r.object())?;
+    crate::triggers::function_renamed(txn, object, &r.object())?;
+    crate::triggers::events::function_renamed(txn, object, &r.object())?;
     put(txn, &r)
 }
 
@@ -1341,6 +1416,9 @@ pub(crate) fn record_fields(
         _ if t != Some(DataType::Record) => None,
         Expr::Param(i) => frame()?.fields.get(*i)?.clone(),
         Expr::Call(f, _) => {
+            if let Some(fields) = f.fields() {
+                return Some(fields);
+            }
             let one = |(name, ty)| crate::composites::Attribute {
                 name,
                 ty,
@@ -1558,6 +1636,8 @@ pub(crate) fn allowed(r: &Routine, s: &Statement) -> Result<()> {
 fn validate(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine) -> Result<()> {
     let want = r.output(&*txn)?;
     if r.language == PLPGSQL {
+        let run = r.fires.map(|_| told(r));
+        let r = run.as_ref().unwrap_or(r);
         return as_routine(&*txn, r, || crate::plpgsql::check(&*txn, reg, r));
     }
     as_routine(&*txn, r, || {
@@ -1628,16 +1708,11 @@ fn as_routine<T>(txn: &dyn KvTxn, r: &Routine, f: impl FnOnce() -> Result<T>) ->
     if !r.definer && r.settings.is_empty() && reach == now.reach {
         return frame.enter(f);
     }
-    let mut who = crate::access::Who::clone(&now);
+    let mut who = match r.definer {
+        true => now.lent(txn, &r.owner)?,
+        false => crate::access::Who::clone(&now),
+    };
     who.reach = reach;
-    if r.definer && who.user != r.owner {
-        // (What a token or a rule keeps the session from stays kept.)
-        who.superuser = r.owner == crate::access::SYSTEM_USER
-            || crate::roles::get(txn, &r.owner)?.is_some_and(|o| o.superuser);
-        who.user = r.owner.clone();
-        who.session_roles.clear();
-        who.suspended.clear();
-    }
     who.settings.extend(r.settings.iter().cloned());
     crate::access::with_who(&Arc::new(who), || frame.enter(f))
 }
@@ -1649,38 +1724,40 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
     let who = as_routine(&*txn, r, || Ok(crate::access::current()))?;
     let frame = Frame::of(r);
     let mut rows = crate::access::with_who(&who, || {
-        frame.enter(|| {
-            if r.language == PLPGSQL {
-                room(0)?;
-                // (Under a function the transaction does not end.)
-                if r.kind == RoutineKind::Procedure || r.name.is_empty() {
-                    return crate::plpgsql::run(txn, reg, r, args);
-                }
-                return crate::renewal::forbidden(|| crate::plpgsql::run(txn, reg, r, args));
-            }
-            let b = body(&*txn, reg, r)?;
-            room(b.height)?;
-            crate::renewal::forbidden(|| {
-                let mut rows = Vec::new();
-                for (i, s) in b.statements.iter().enumerate() {
-                    if r.volatility != Volatility::Volatile && !crate::session::read_only(s) {
-                        return Err(Error::feature(format!(
-                            "a statement that writes in a non-volatile function ({})",
-                            r.signature()
-                        ))
-                        .with_hint("Declare it VOLATILE."));
+        crate::triggers::hidden(|| {
+            frame.enter(|| {
+                if r.language == PLPGSQL {
+                    room(0)?;
+                    // (Under a function the transaction does not end.)
+                    if r.kind == RoutineKind::Procedure || r.name.is_empty() {
+                        return crate::plpgsql::run(txn, reg, r, args);
                     }
-                    let mut sink = Collect::default();
-                    let key = format!("{}\0{i}", b.key);
-                    let out = crate::catalog_cache::with_text(s, Some(&key), || {
-                        crate::session::execute(txn, reg, s, args, &mut sink)
-                    })?;
-                    rows = match out {
-                        Output::Rows { rows, .. } => rows,
-                        Output::Command(_) => sink.rows,
-                    };
+                    return crate::renewal::forbidden(|| crate::plpgsql::run(txn, reg, r, args));
                 }
-                Ok::<_, Error>(rows)
+                let b = body(&*txn, reg, r)?;
+                room(b.height)?;
+                crate::renewal::forbidden(|| {
+                    let mut rows = Vec::new();
+                    for (i, s) in b.statements.iter().enumerate() {
+                        if r.volatility != Volatility::Volatile && !crate::session::read_only(s) {
+                            return Err(Error::feature(format!(
+                                "a statement that writes in a non-volatile function ({})",
+                                r.signature()
+                            ))
+                            .with_hint("Declare it VOLATILE."));
+                        }
+                        let mut sink = Collect::default();
+                        let key = format!("{}\0{i}", b.key);
+                        let out = crate::catalog_cache::with_text(s, Some(&key), || {
+                            crate::session::execute(txn, reg, s, args, &mut sink)
+                        })?;
+                        rows = match out {
+                            Output::Rows { rows, .. } => rows,
+                            Output::Command(_) => sink.rows,
+                        };
+                    }
+                    Ok::<_, Error>(rows)
+                })
             })
         })
     })?;
@@ -1705,6 +1782,55 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
         }
     }
     Ok(rows)
+}
+
+/// `r`, a trigger's function, as it is run: what the trigger tells it are
+/// arguments, the records first.
+pub(crate) fn told(r: &Routine) -> Routine {
+    let mut out = r.clone();
+    let one = |name: &str, ty| Argument {
+        name: Some(name.to_string()),
+        mode: Mode::In,
+        ty,
+        domain: None,
+        default: None,
+    };
+    out.args = match r.fires {
+        Some(Fires::Trigger) => [("new", DataType::Record), ("old", DataType::Record)]
+            .iter()
+            .chain(&crate::triggers::VARIABLES)
+            .map(|(n, t)| one(n, *t))
+            .collect(),
+        Some(Fires::Event) => crate::triggers::events::VARIABLES
+            .iter()
+            .map(|n| one(n, DataType::Text))
+            .collect(),
+        None => Vec::new(),
+    };
+    out
+}
+
+/// Runs `r` ([`told`]) for a trigger of `of`: `records` are the rows it
+/// has, `NEW` and `OLD`, with their fields, `rest` the other variables.
+pub(crate) fn fired(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    r: &Routine,
+    of: &str,
+    records: Vec<(Option<Row>, Fields)>,
+    rest: Vec<Value>,
+) -> Result<Value> {
+    crate::budget::check_cancelled()?;
+    switched_on(r)?;
+    let who = as_routine(&*txn, r, || Ok(crate::access::current()))?;
+    let frame = Frame::of(r);
+    let row = crate::access::with_who(&who, || {
+        frame.enter(|| {
+            room(0)?;
+            crate::renewal::forbidden(|| crate::plpgsql::fired(txn, reg, r, of, records, rest))
+        })
+    })?;
+    Ok(row.unwrap_or(Value::Null))
 }
 
 /// `CALL procedure(arguments)`: a row of what its `OUT` arguments are, if
@@ -1743,6 +1869,15 @@ pub fn call(
 
 /// `55000` for one switched off.
 pub fn callable(r: &Routine) -> Result<()> {
+    if r.fires.is_some() {
+        return Err(Error::feature(
+            "trigger functions can only be called as triggers",
+        ));
+    }
+    switched_on(r)
+}
+
+fn switched_on(r: &Routine) -> Result<()> {
     if r.enabled {
         return Ok(());
     }
@@ -1931,6 +2066,14 @@ struct Level {
     held: Option<Changes>,
     /// The keys they wrote that have gone to the transaction.
     settled: HashSet<Vec<u8>>,
+    /// What its triggers wait for.
+    queue: crate::triggers::Queue,
+}
+
+/// `f` of what the triggers of the running statement wait for (`None`: no
+/// statement runs).
+pub(crate) fn queue<T>(f: impl FnOnce(&mut crate::triggers::Queue) -> T) -> Option<T> {
+    LEVELS.with(|l| l.borrow_mut().last_mut().map(|l| f(&mut l.queue)))
 }
 
 thread_local! {
@@ -1997,8 +2140,13 @@ impl Drop for Leave {
 }
 
 /// Runs a statement, `f`, with a level of its own; what its routines
-/// wrote and still hold goes to `txn` when it went through.
-pub fn statement<T>(txn: &mut dyn KvTxn, f: impl FnOnce(&mut dyn KvTxn) -> Result<T>) -> Result<T> {
+/// wrote and still hold goes to `txn` when it went through, then its
+/// `AFTER` triggers run.
+pub fn statement<T>(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    f: impl FnOnce(&mut dyn KvTxn) -> Result<T>,
+) -> Result<T> {
     let depth = LEVELS.with(|l| {
         let mut l = l.borrow_mut();
         l.push(Level::default());
@@ -2007,6 +2155,7 @@ pub fn statement<T>(txn: &mut dyn KvTxn, f: impl FnOnce(&mut dyn KvTxn) -> Resul
     let _leave = Leave(depth);
     let out = f(txn)?;
     settle(txn)?;
+    crate::triggers::fire(txn, reg)?;
     Ok(out)
 }
 
@@ -2126,6 +2275,7 @@ mod tests {
             owner: "o".into(),
             settings: vec![("search_path".into(), "s".into())],
             enabled: true,
+            fires: None,
             comment: Some("c".into()),
         })
     }

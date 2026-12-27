@@ -640,6 +640,10 @@ pub fn resolve(txn: &dyn KvTxn, reg: &Registry, sql: &str, path: &str) -> Result
             Names::Referenced if made.is_some() && made == Some(name()?) => {
                 found(schemas.first().map(String::as_str))
             }
+            // (A trigger's transition table: its function's alone.)
+            Names::Relation if crate::triggers::transition(&name()?).is_some() => {
+                written.to_string()
+            }
             Names::Relation | Names::Referenced => {
                 let name = name()?;
                 match relation_in(txn, &schemas, &name)? {

@@ -335,6 +335,7 @@ pub fn keep(txn: &mut dyn KvTxn, v: &View) -> Result<()> {
 /// Drops a view's record and its privileges.
 pub fn forget(txn: &mut dyn KvTxn, name: &str) -> Result<()> {
     txn.delete(&key(name))?;
+    crate::triggers::forget(txn, name)?;
     crate::privileges::forget(txn, crate::privileges::Kind::Table, name)
 }
 
@@ -399,6 +400,7 @@ pub fn rename(txn: &mut dyn KvTxn, mut v: View, to: &str) -> Result<()> {
     let from = std::mem::replace(&mut v.name, to.to_string());
     txn.delete(&key(&from))?;
     put(txn, &v)?;
+    crate::triggers::relation_renamed(txn, &from, to)?;
     crate::privileges::rename(txn, crate::privileges::Kind::Table, &from, to)?;
     relation_renamed(txn, &from, to)
 }

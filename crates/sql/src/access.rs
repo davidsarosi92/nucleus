@@ -225,6 +225,37 @@ pub fn with_who<T>(who: &Arc<Who>, f: impl FnOnce() -> T) -> T {
     out
 }
 
+impl Who {
+    /// This one with the rights of `owner`; what a token or a rule keeps
+    /// the session from stays kept.
+    pub(crate) fn lent(&self, txn: &dyn nucleus_kv::KvTxn, owner: &str) -> Result<Who> {
+        let mut who = self.clone();
+        if who.user != owner {
+            who.superuser =
+                owner == SYSTEM_USER || crate::roles::get(txn, owner)?.is_some_and(|o| o.superuser);
+            who.user = owner.to_string();
+            who.session_roles.clear();
+            who.suspended.clear();
+        }
+        Ok(who)
+    }
+}
+
+/// Runs `f`, what the system does by itself with table `t`, with the
+/// rights of its owner: the functions its triggers, defaults, checks and
+/// sources call are the owner's to choose, and must not have the system's.
+pub(crate) fn as_owner<T>(
+    txn: &dyn nucleus_kv::KvTxn,
+    t: &crate::catalog::Table,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(owner) = &t.owner else {
+        return f();
+    };
+    let who = current().lent(txn, owner)?;
+    with_who(&Arc::new(who), f)
+}
+
 /// Who the current statement runs as.
 pub fn current() -> Arc<Who> {
     WHO.with(|w| w.borrow().clone())

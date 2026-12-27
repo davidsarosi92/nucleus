@@ -983,6 +983,12 @@ pub(crate) fn kept_text(
             )));
         }
     }
+    for g in crate::triggers::all(txn)? {
+        if g.when.as_deref().is_some_and(&has) {
+            let table = shown(&g.table);
+            return Ok(Some(format!("trigger {} of table {table}", g.name)));
+        }
+    }
     for r in crate::routines::all(txn)? {
         let body = r.atomic.then_some(&r.body);
         let mut texts = r.args.iter().filter_map(|a| a.default.as_ref()).chain(body);

@@ -65,6 +65,49 @@ impl ScalarFunction for Record {
     }
 }
 
+/// The whole row of a table, its fields called `names`.
+pub(crate) fn whole(
+    fields: Vec<crate::expr::Expr>,
+    names: Vec<crate::composites::Attribute>,
+) -> crate::expr::Expr {
+    crate::expr::Expr::Call(FnRef::new(Arc::new(Whole(Arc::new(names)))), fields)
+}
+
+struct Whole(Arc<Vec<crate::composites::Attribute>>);
+
+impl ScalarFunction for Whole {
+    fn name(&self) -> &str {
+        "row"
+    }
+
+    fn arity(&self) -> RangeInclusive<usize> {
+        0..=usize::MAX
+    }
+
+    fn resolve(&self, args: &[ArgInfo]) -> Result<Signature> {
+        Record.resolve(args)
+    }
+
+    fn fields(&self) -> Option<Arc<Vec<crate::composites::Attribute>>> {
+        Some(self.0.clone())
+    }
+
+    fn strict(&self) -> bool {
+        false
+    }
+
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
+    fn call(&self, cx: &CallContext<'_>, args: &[Value]) -> Result<Value> {
+        Record.call(cx, args)
+    }
+}
+
+/// The name of the call that stands for `t.*` among a `ROW(…)`'s fields.
+pub(crate) const FIELDS: &str = "\u{1}fields";
+
 /// `e` with its row comparison rewritten, if it is one.
 pub(crate) fn expand(e: &Expr) -> Result<Option<Expr>> {
     Ok(Some(match e {

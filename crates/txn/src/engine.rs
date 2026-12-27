@@ -4106,6 +4106,20 @@ impl Transaction {
             return false;
         }
         let watched = read(&self.engine.watched);
+        // Asked many times a statement, and most write sets hold nothing
+        // between the first watched key and the last (the catalog's): one
+        // look says so, whatever the number of ranges and of writes.
+        if self.spans.ranges.is_empty() && self.fresh.is_empty() {
+            let Some(low) = watched.iter().map(|(s, _)| s).min() else {
+                return false;
+            };
+            let high = watched.iter().map(|(_, e)| e).max().unwrap_or(low);
+            if self.writes.first_key().is_none_or(|k| k >= high)
+                || self.writes.last_key().is_none_or(|k| k < low)
+            {
+                return false;
+            }
+        }
         watched.iter().any(|(s, e)| self.writes_in(s, e))
     }
 

@@ -154,6 +154,18 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     let (mut base, mut tables, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     // Views over what changes: dropped first and made again.
     let remade = remade_views(from, &a, &in_b)?;
+    // Triggers made again: their state and comment too.
+    let made_again: HashSet<(Option<&String>, &str)> = a
+        .iter()
+        .filter(|d| matches!(d.kind, "trigger" | "event trigger"))
+        .filter(|d| in_b.get(&key(d)).is_some_and(|e| e.sql != d.sql))
+        .map(|d| (d.table.as_ref(), d.name.as_str()))
+        .collect();
+    let again = |d: &Definition| {
+        let of_trigger = d.kind.starts_with("trigger ") || d.kind.starts_with("event trigger ");
+        d.table.as_ref().is_some_and(|t| remade.contains(t))
+            || of_trigger && made_again.contains(&(d.table.as_ref(), d.name.as_str()))
+    };
     // Definitions that changed and were dealt with in place.
     let mut in_place: HashSet<Key> = HashSet::new();
 
@@ -180,7 +192,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
             continue;
         }
         let k = key(d);
-        let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
+        let again = again(d);
         match in_b.get(&k) {
             Some(_) if again => {}
             Some(e) if e.sql == d.sql => continue,
@@ -333,7 +345,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
             continue;
         }
         let k = key(d);
-        let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
+        let again = again(d);
         match in_a.get(&k) {
             Some(e)
                 if e.sql == d.sql
@@ -507,6 +519,12 @@ fn drop_sql(d: &Definition) -> Option<String> {
         }
         "row security" => alter("DISABLE ROW LEVEL SECURITY"),
         "policy" => Some(format!("DROP POLICY {name} ON {table}")),
+        "trigger" => Some(format!("DROP TRIGGER {name} ON {table}")),
+        "event trigger" => Some(format!("DROP EVENT TRIGGER {name}")),
+        "trigger state" => alter(&format!("ENABLE TRIGGER {name}")),
+        "event trigger state" => Some(format!("ALTER EVENT TRIGGER {name} ENABLE")),
+        "trigger comment" => Some(format!("COMMENT ON TRIGGER {name} ON {table} IS NULL")),
+        "event trigger comment" => Some(format!("COMMENT ON EVENT TRIGGER {name} IS NULL")),
         "property graph" => Some(format!("DROP PROPERTY GRAPH {name}")),
         "sequence" => Some(format!("DROP SEQUENCE {name}")),
         // (Named as a statement names it, with its arguments' types.)

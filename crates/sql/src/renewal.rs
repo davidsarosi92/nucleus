@@ -82,9 +82,11 @@ pub(crate) fn end(txn: &mut dyn KvTxn, reg: &Registry, commit: bool) -> Result<(
     let kv =
         crate::datetime::current_kv().ok_or_else(|| Error::internal("a transaction's store"))?;
     // What waited for its end, checked; its own settings end with it.
-    let deferred = crate::deferred::current(std::mem::take).unwrap_or_default();
     if commit {
-        deferred.check(&*txn, reg)?;
+        crate::deferred::finish(txn, reg)?;
+    }
+    crate::deferred::current(std::mem::take);
+    if commit {
         (host.before)(txn)?;
     }
     // (One that only reads stands in its place while it ends: the next

@@ -160,6 +160,7 @@ pub mod sync;
 pub mod tokens;
 pub mod tokens_commit;
 pub mod topk;
+pub mod triggers;
 pub mod types;
 pub mod tz;
 pub mod unnest;

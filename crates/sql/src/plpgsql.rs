@@ -12,7 +12,7 @@ mod run;
 
 use crate::error::{Error, Result};
 use crate::lexer::{Token, tokenize_spans};
-pub(crate) use run::{check, run};
+pub(crate) use run::{check, fired, run};
 
 /// A piece of SQL: its text and the line of the body it begins on.
 #[derive(Debug, Clone, PartialEq)]
@@ -431,6 +431,53 @@ pub fn parse(text: &str, name: &str, args: &[Option<&str>], gives: Gives) -> Res
         }),
         Some(_) => Err(p.wrong("the end of the body")),
     }
+}
+
+/// A trigger's function counts what it is given in `TG_ARGV` from none on:
+/// `body` with those places told from one on, as an array's are.
+pub(crate) fn arguments_from_one(body: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let toks = tokenize_spans(body)?;
+    let is = |i: usize, o: &'static str| toks.get(i).is_some_and(|t| t.0 == Token::Op(o));
+    let mut out = String::new();
+    let mut at = 0;
+    let mut i = 0;
+    while i < toks.len() {
+        let named = matches!(&toks[i].0, Token::Word(w) if w == "tg_argv");
+        if !named || !is(i + 1, "[") {
+            i += 1;
+            continue;
+        }
+        // (Its place, or both of a slice.)
+        let (mut deep, mut from) = (0, toks[i + 1].1.end);
+        let mut j = i + 2;
+        while j < toks.len() {
+            let ends = deep == 0 && (is(j, "]") || is(j, ":"));
+            if ends {
+                let place = &body[from..toks[j].1.start];
+                out.push_str(&body[at..from]);
+                match place.trim().is_empty() {
+                    true => out.push_str(place),
+                    // (The end of a line may end a comment.)
+                    false => out.push_str(&format!("1+({place})")),
+                }
+                (at, from) = (toks[j].1.start, toks[j].1.end);
+                if is(j, "]") {
+                    break;
+                }
+            } else if is(j, "[") || is(j, "(") {
+                deep += 1;
+            } else if is(j, "]") || is(j, ")") {
+                deep -= 1;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    if at == 0 {
+        return Ok(body.into());
+    }
+    out.push_str(&body[at..]);
+    Ok(out.into())
 }
 
 struct Parser<'a> {

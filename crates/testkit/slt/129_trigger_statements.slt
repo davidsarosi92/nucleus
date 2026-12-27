@@ -1,0 +1,490 @@
+# Triggers over transition tables, MERGE, foreign keys and partitions, and
+# those that wait (PLAN.md §M30 A8 F3), as PostgreSQL 18 answers.
+
+statement ok
+create table lg (n serial, what text)
+
+statement ok
+create function note() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values (concat_ws(' ', tg_name, tg_when, tg_level, tg_op, tg_table_name, tg_nargs, tg_argv[0], case when tg_level='ROW' and tg_op<>'INSERT' then old::text end, case when tg_level='ROW' and tg_op<>'DELETE' then new::text end));
+ if tg_op='DELETE' then return old; end if; return new; end $$
+
+statement ok
+create function seen() returns text language sql as $$ select string_agg(what, ' / ' order by n) from lg $$
+
+statement ok
+create procedure clean() language sql as $$ delete from lg $$
+
+statement ok
+create table p (id int primary key, v int)
+
+statement ok
+create function sums() returns trigger language plpgsql as $$ declare o int; n int; begin
+ if tg_op in ('DELETE','UPDATE') then select sum(v) into o from oldt; end if;
+ if tg_op in ('INSERT','UPDATE') then select sum(v) into n from newt; end if;
+ insert into lg(what) values (concat_ws(' ', tg_op, 'o', o, 'n', n, (select count(*) from p))); return null; end $$
+
+statement ok
+create trigger i after insert on p referencing new table as newt for each statement execute function sums()
+
+statement ok
+create trigger u after update on p referencing new table as newt old table as oldt for each statement execute function sums()
+
+statement ok
+create trigger d after delete on p referencing old table as oldt for each statement execute function sums()
+
+statement ok
+insert into p select g, g*10 from generate_series(1,5) g
+
+statement ok
+update p set v=v+1 where id<3
+
+statement ok
+delete from p where id=5
+
+statement ok
+update p set v=0 where id=99
+
+query T
+select seen()
+----
+INSERT o n 150 5 / UPDATE o 30 n 32 5 / DELETE o 50 n 4 / UPDATE o n 4
+
+statement ok
+call clean()
+
+statement ok
+insert into p values (1,1),(6,6) on conflict (id) do update set v = 1000
+
+query T
+select seen()
+----
+UPDATE o 11 n 1000 5 / INSERT o n 6 5
+
+statement ok
+call clean()
+
+statement ok
+merge into p using (values (1,5),(7,70),(2,null)) s(id,v) on p.id=s.id when matched and s.v is null then delete when matched then update set v=s.v when not matched then insert values (s.id,s.v)
+
+query T
+select seen()
+----
+DELETE o 21 n 5 / UPDATE o 1000 n 5 5 / INSERT o n 70 5
+
+statement ok
+call clean()
+
+statement ok
+create function joinnew() returns trigger language plpgsql as $$ declare r record; begin for r in select n.id, n.v, p.v as pv from newt n join p using (id) order by 1 loop insert into lg(what) values (r::text); end loop; return null; end $$
+
+statement ok
+create trigger jn after update on p referencing new table as newt for each row when (new.id=1) execute function joinnew()
+
+statement ok
+update p set v=v+1
+
+query T
+select seen()
+----
+(1,6,6) / (3,31,31) / (4,41,41) / (6,7,7) / (7,71,71) / UPDATE o 151 n 156 5
+
+statement ok
+call clean()
+
+statement ok
+drop trigger i on p
+
+statement ok
+drop trigger u on p
+
+statement ok
+drop trigger d on p
+
+statement ok
+drop trigger jn on p
+
+# Merge row triggers.
+
+statement ok
+create trigger bs before insert or update or delete on p for each statement execute function note()
+
+statement ok
+create trigger zas after insert or update or delete on p for each statement execute function note()
+
+statement ok
+create trigger br before insert or update or delete on p for each row execute function note()
+
+statement ok
+create trigger ar after insert or update or delete on p for each row execute function note()
+
+query TT
+select * from p order by id
+----
+1 6
+3 31
+4 41
+6 7
+7 71
+
+statement ok
+merge into p using (values (1,5),(8,70),(7,null)) s(id,v) on p.id=s.id when matched and s.v is null then delete when matched then update set v=s.v when not matched then insert values (s.id,s.v)
+
+query T
+select what from lg order by what
+----
+ar AFTER ROW DELETE p 0 (7,71)
+ar AFTER ROW INSERT p 0 (8,70)
+ar AFTER ROW UPDATE p 0 (1,6) (1,5)
+br BEFORE ROW DELETE p 0 (7,71)
+br BEFORE ROW INSERT p 0 (8,70)
+br BEFORE ROW UPDATE p 0 (1,6) (1,5)
+bs BEFORE STATEMENT DELETE p 0
+bs BEFORE STATEMENT INSERT p 0
+bs BEFORE STATEMENT UPDATE p 0
+zas AFTER STATEMENT DELETE p 0
+zas AFTER STATEMENT INSERT p 0
+zas AFTER STATEMENT UPDATE p 0
+
+statement ok
+call clean()
+
+query TTT
+update p set v = s.v from (values (1,50),(8,71)) s(id,v) where p.id=s.id returning p.*, s.v
+----
+1 50 50
+8 71 71
+
+query T
+select what from lg order by what
+----
+ar AFTER ROW UPDATE p 0 (1,5) (1,50)
+ar AFTER ROW UPDATE p 0 (8,70) (8,71)
+br BEFORE ROW UPDATE p 0 (1,5) (1,50)
+br BEFORE ROW UPDATE p 0 (8,70) (8,71)
+bs BEFORE STATEMENT UPDATE p 0
+zas AFTER STATEMENT UPDATE p 0
+
+statement ok
+call clean()
+
+statement ok
+delete from p using (values (1),(8)) s(id) where p.id=s.id
+
+query T
+select what from lg order by what
+----
+ar AFTER ROW DELETE p 0 (1,50)
+ar AFTER ROW DELETE p 0 (8,71)
+br BEFORE ROW DELETE p 0 (1,50)
+br BEFORE ROW DELETE p 0 (8,71)
+bs BEFORE STATEMENT DELETE p 0
+zas AFTER STATEMENT DELETE p 0
+
+statement ok
+call clean()
+
+statement ok
+insert into p values (3,1),(30,1) on conflict (id) do update set v=excluded.v+1
+
+query T
+select seen()
+----
+bs BEFORE STATEMENT INSERT p 0 / bs BEFORE STATEMENT UPDATE p 0 / br BEFORE ROW INSERT p 0 (3,1) / br BEFORE ROW UPDATE p 0 (3,31) (3,2) / br BEFORE ROW INSERT p 0 (30,1) / ar AFTER ROW UPDATE p 0 (3,31) (3,2) / ar AFTER ROW INSERT p 0 (30,1) / zas AFTER STATEMENT UPDATE p 0 / zas AFTER STATEMENT INSERT p 0
+
+statement ok
+call clean()
+
+statement ok
+insert into p values (3,1) on conflict (id) do nothing
+
+query T
+select seen()
+----
+bs BEFORE STATEMENT INSERT p 0 / br BEFORE ROW INSERT p 0 (3,1) / zas AFTER STATEMENT INSERT p 0
+
+statement ok
+call clean()
+
+statement ok
+drop trigger bs on p
+
+statement ok
+drop trigger zas on p
+
+statement ok
+drop trigger br on p
+
+statement ok
+drop trigger ar on p
+
+# Fk cascade.
+
+statement ok
+create table c (id int primary key, pid int references p on delete cascade on update cascade, s int references p on delete set null)
+
+statement ok
+create trigger cbr before update or delete on c for each row execute function note()
+
+statement ok
+create trigger car after update or delete on c for each row execute function note()
+
+statement ok
+create trigger cst after update or delete on c for each statement execute function note()
+
+statement ok
+delete from p
+
+statement ok
+insert into p values (1,1),(2,2),(3,3)
+
+statement ok
+insert into c values (1,1,3),(2,1,2),(3,2,3)
+
+statement ok
+update p set id=10 where id=1
+
+query T
+select what from lg order by what
+----
+car AFTER ROW UPDATE c 0 (1,1,3) (1,10,3)
+car AFTER ROW UPDATE c 0 (2,1,2) (2,10,2)
+cbr BEFORE ROW UPDATE c 0 (1,1,3) (1,10,3)
+cbr BEFORE ROW UPDATE c 0 (2,1,2) (2,10,2)
+cst AFTER STATEMENT DELETE c 0
+cst AFTER STATEMENT UPDATE c 0
+cst AFTER STATEMENT UPDATE c 0
+
+statement ok
+call clean()
+
+statement ok
+delete from p where id=3
+
+query T
+select what from lg order by what
+----
+car AFTER ROW UPDATE c 0 (1,10,3) (1,10,)
+car AFTER ROW UPDATE c 0 (3,2,3) (3,2,)
+cbr BEFORE ROW UPDATE c 0 (1,10,3) (1,10,)
+cbr BEFORE ROW UPDATE c 0 (3,2,3) (3,2,)
+cst AFTER STATEMENT DELETE c 0
+cst AFTER STATEMENT UPDATE c 0
+
+statement ok
+call clean()
+
+statement ok
+delete from p where id=10
+
+query T
+select what from lg order by what
+----
+car AFTER ROW DELETE c 0 (1,10,)
+car AFTER ROW DELETE c 0 (2,10,2)
+cbr BEFORE ROW DELETE c 0 (1,10,)
+cbr BEFORE ROW DELETE c 0 (2,10,2)
+cst AFTER STATEMENT DELETE c 0
+cst AFTER STATEMENT UPDATE c 0
+
+statement ok
+call clean()
+
+query TTT
+select * from c
+----
+3 2 NULL
+
+# Constraint triggers.
+
+statement ok
+create table k (id int, v int)
+
+statement ok
+create function chk() returns trigger language plpgsql as $$ declare s int; begin select sum(v) into s from k; if s <> 0 then raise exception 'sum is %', s using errcode='23514', constraint=tg_name; end if; return null; end $$
+
+statement ok
+create constraint trigger bal after insert or update or delete on k deferrable initially deferred for each row execute function chk()
+
+statement ok
+begin
+
+statement ok
+insert into k values (1,5)
+
+statement ok
+insert into k values (2,-5)
+
+statement ok
+commit
+
+query T
+select count(*) from k
+----
+2
+
+statement ok
+begin
+
+statement ok
+insert into k values (1,5)
+
+statement error 23514
+commit
+
+query T
+select count(*) from k
+----
+2
+
+statement error 23514
+insert into k values (9,9)
+
+statement ok
+begin
+
+statement ok
+insert into k values (1,5)
+
+statement error 23514
+set constraints bal immediate
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+insert into k values (1,5)
+
+statement ok
+insert into k values (1,-5)
+
+statement ok
+set constraints all immediate
+
+statement error 23514
+insert into k values (1,3)
+
+statement ok
+rollback
+
+statement ok
+begin
+
+statement ok
+insert into k values (1,5)
+
+statement ok
+savepoint s
+
+statement ok
+insert into k values (3,3)
+
+statement ok
+rollback to s
+
+statement ok
+insert into k values (4,-5)
+
+statement ok
+commit
+
+query T
+select count(*) from k
+----
+4
+
+statement ok
+create constraint trigger im after insert on k for each row execute function chk()
+
+statement error 23514
+insert into k values (1,1)
+
+statement error 42601
+create constraint trigger bad before insert on k for each row execute function chk()
+
+statement error 42601
+create constraint trigger bad after insert on k for each statement execute function chk()
+
+# Partitions.
+
+statement ok
+create table pt (id int, v text) partition by range (id)
+
+statement ok
+create table pt1 partition of pt for values from (0) to (10)
+
+statement ok
+create table pt2 partition of pt for values from (10) to (20)
+
+statement ok
+create trigger pbs before insert or update or delete on pt for each statement execute function note()
+
+statement ok
+create trigger pbr before insert or update or delete on pt for each row execute function note()
+
+statement ok
+create trigger par after insert or update or delete on pt for each row execute function note()
+
+statement ok
+create trigger p1s after insert on pt1 for each statement execute function note()
+
+statement ok
+insert into pt values (1,'a'),(11,'b')
+
+query T
+select seen()
+----
+pbs BEFORE STATEMENT INSERT pt 0 / pbr BEFORE ROW INSERT pt1 0 (1,a) / pbr BEFORE ROW INSERT pt2 0 (11,b) / par AFTER ROW INSERT pt1 0 (1,a) / par AFTER ROW INSERT pt2 0 (11,b)
+
+statement ok
+call clean()
+
+statement ok
+update pt set v='c' where id=1
+
+query T
+select seen()
+----
+pbs BEFORE STATEMENT UPDATE pt 0 / pbr BEFORE ROW UPDATE pt1 0 (1,a) (1,c) / par AFTER ROW UPDATE pt1 0 (1,a) (1,c)
+
+statement ok
+call clean()
+
+statement ok
+update pt set id=12 where id=1
+
+query T
+select seen()
+----
+pbs BEFORE STATEMENT UPDATE pt 0 / pbr BEFORE ROW UPDATE pt1 0 (1,c) (12,c) / pbr BEFORE ROW DELETE pt1 0 (1,c) / pbr BEFORE ROW INSERT pt2 0 (12,c) / par AFTER ROW DELETE pt1 0 (1,c) / par AFTER ROW INSERT pt2 0 (12,c)
+
+statement ok
+call clean()
+
+statement ok
+insert into pt1 values (2,'a')
+
+query T
+select seen()
+----
+pbr BEFORE ROW INSERT pt1 0 (2,a) / par AFTER ROW INSERT pt1 0 (2,a) / p1s AFTER STATEMENT INSERT pt1 0
+
+statement ok
+call clean()
+
+statement ok
+delete from pt where id>11
+
+query T
+select seen()
+----
+pbs BEFORE STATEMENT DELETE pt 0 / pbr BEFORE ROW DELETE pt2 0 (12,c) / par AFTER ROW DELETE pt2 0 (12,c)
+
+statement ok
+call clean()
+
+statement ok
+truncate pt

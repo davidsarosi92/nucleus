@@ -56,9 +56,9 @@ pub(crate) fn set(txn: &mut dyn KvTxn, table: &str, column: Option<&str>) -> Res
 
 /// Deletes the expired rows of every table with an expiry — or of
 /// `table` — at `now` (µs since 2000-01-01 UTC): each table in a
-/// transaction of its own, as the system (row-level security does not
-/// hide a row from its expiry), tried again on a conflict.  The rows
-/// deleted, in all.
+/// transaction of its own, with its owner's rights (which its triggers
+/// have then; row-level security does not hide a row from its expiry),
+/// tried again on a conflict.  The rows deleted, in all.
 pub fn expire(kv: &Arc<dyn Kv>, reg: &Registry, table: Option<&str>, now: i64) -> Result<u64> {
     // A sealed row whose key its user holds reads without its expiry time
     // (sealed): it is passed over (§M14.30 K4b).
@@ -73,6 +73,8 @@ fn expire_rows(kv: &Arc<dyn Kv>, reg: &Registry, table: Option<&str>, now: i64) 
         catalog::tables(&*txn)?
     };
     let mut deleted = 0;
+    // One table's error (a trigger's, say) does not keep the others' rows.
+    let mut failed = None;
     for t in tables {
         let Some(c) = t.expiry else { continue };
         if table.is_some_and(|n| n != t.name) {
@@ -95,14 +97,18 @@ fn expire_rows(kv: &Arc<dyn Kv>, reg: &Registry, table: Option<&str>, now: i64) 
         let mut attempt = 0;
         loop {
             let mut txn = kv.begin(TxnOptions::default())?;
-            let r = crate::datetime::with_now(now, kv, || {
-                crate::session::execute(
-                    txn.as_mut(),
-                    reg,
-                    &stmt,
-                    &[Value::TimestampTz(now)],
-                    &mut crate::session::Collect::default(),
-                )
+            let asked = kv.begin(TxnOptions::read_only())?;
+            let _expiring = Expiring::now(&t.name);
+            let r = crate::access::as_owner(&*asked, &t, || {
+                crate::datetime::with_now(now, kv, || {
+                    crate::session::execute(
+                        txn.as_mut(),
+                        reg,
+                        &stmt,
+                        &[Value::TimestampTz(now)],
+                        &mut crate::session::Collect::default(),
+                    )
+                })
             });
             let r = r.and_then(|out| {
                 txn.commit()?;
@@ -124,9 +130,43 @@ fn expire_rows(kv: &Arc<dyn Kv>, reg: &Registry, table: Option<&str>, now: i64) 
                     attempt += 1;
                     kv.back_off(attempt);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let mut e = e;
+                    e.message = format!(
+                        "table \"{}\": {}",
+                        crate::schemas::shown(&t.name),
+                        e.message
+                    );
+                    failed.get_or_insert(e);
+                    break;
+                }
             }
         }
     }
-    Ok(deleted)
+    failed.map_or(Ok(deleted), Err)
+}
+
+thread_local! {
+    /// The table whose rows expire now.
+    static EXPIRING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it is there, `table`'s policies hide none of its rows.
+struct Expiring(Option<String>);
+
+impl Expiring {
+    fn now(table: &str) -> Expiring {
+        Expiring(EXPIRING.with(|e| e.replace(Some(table.to_string()))))
+    }
+}
+
+impl Drop for Expiring {
+    fn drop(&mut self) {
+        EXPIRING.with(|e| *e.borrow_mut() = self.0.take());
+    }
+}
+
+/// Whether the rows of `table` expire now.
+pub(crate) fn expiring(table: &str) -> bool {
+    EXPIRING.with(|e| e.borrow().as_deref() == Some(table))
 }

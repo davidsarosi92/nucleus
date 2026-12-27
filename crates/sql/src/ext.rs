@@ -134,7 +134,14 @@ pub mod usertypes {
 /// ([`crate::routines`]).
 pub mod routines {
     pub use crate::routine_uses::type_sql;
-    pub use crate::routines::{Argument, Mode, Routine, RoutineKind, all};
+    pub use crate::routines::{Argument, Fires, Mode, Routine, RoutineKind, all};
+}
+
+/// The triggers and the event triggers as modules see them, read-only
+/// ([`crate::triggers`]).
+pub mod triggers {
+    pub use crate::triggers::events::{Did, EventTrigger, Object, On, all as all_events, did};
+    pub use crate::triggers::{EVENTS, Event, Timing, Trigger, all, depth, function_name};
 }
 
 /// The views as modules see them, read-only ([`crate::views`]).
@@ -487,6 +494,12 @@ pub trait ScalarFunction: Send + Sync {
 
     /// The stored routine it calls ([`crate::routines`]), if it does.
     fn routine(&self) -> Option<&crate::routines::Routine> {
+        None
+    }
+
+    /// The names and the types of the fields of the record it makes, where
+    /// they are known (a table's whole row).
+    fn fields(&self) -> Option<Arc<Vec<crate::composites::Attribute>>> {
         None
     }
 

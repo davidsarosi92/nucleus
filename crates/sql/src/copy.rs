@@ -346,6 +346,9 @@ pub fn copy_from(
     crate::chunk_tables::refuse(&t, "copy into")?;
     crate::matview::refuse(&t, "copy into")?;
     let targets = crate::dml::target_columns(&t, columns)?;
+    let events = [crate::triggers::Event::Insert];
+    let _op = crate::triggers::Operation::begin(&*txn, reg, &t, &events, Vec::new())?;
+    crate::routines::settle(txn)?;
     let builder = {
         let ro: &dyn KvTxn = &*txn;
         let binder = crate::binder::Binder::new(ro, reg).checked();
@@ -549,16 +552,34 @@ impl Load<'_> {
                 catalog::table(&*txn, &self.table.name)?,
             )?);
         }
-        insert_batch(
-            txn,
-            fresh.as_ref().unwrap_or(&self.builder.writer),
-            rows,
-            fks,
-            &|place, e| match lines[place] {
-                0 => e,
-                line => at_line(e, line),
-            },
-        )?;
+        let at = |place: usize, e| match lines[place] {
+            0 => e,
+            line => at_line(e, line),
+        };
+        let w = fresh.as_ref().unwrap_or(&self.builder.writer);
+        let Some(fin) = self.builder.bare() else {
+            insert_batch(txn, w, rows, fks, &at)?;
+            return Ok(count);
+        };
+        // (Each row's triggers see those before it.)
+        let (mut some, mut count) = (Vec::new(), 0);
+        for b in rows {
+            let place = b.place;
+            let row = fin.inserted(txn, self.reg, w, b.row);
+            let Some(row) = row.map_err(|e| at(place, e))? else {
+                continue;
+            };
+            count += 1;
+            some.push(Built {
+                row,
+                encoded: None,
+                place,
+            });
+            if some.len() >= w.together() {
+                insert_batch(txn, w, std::mem::take(&mut some), fks, &at)?;
+            }
+        }
+        insert_batch(txn, w, some, fks, &at)?;
         Ok(count)
     }
 

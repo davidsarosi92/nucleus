@@ -1,0 +1,520 @@
+# Triggers (PLAN.md §M30 A8 F3): what they see, change and leave out, as
+# PostgreSQL 18 answers.
+
+statement ok
+create table lg (n serial, what text)
+
+statement ok
+create function note() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values (concat_ws(' ', tg_name, tg_when, tg_level, tg_op, tg_table_name, tg_nargs, tg_argv[0], case when tg_level='ROW' and tg_op<>'INSERT' then old::text end, case when tg_level='ROW' and tg_op<>'DELETE' then new::text end));
+ if tg_op='DELETE' then return old; end if; return new; end $$
+
+statement ok
+create function seen() returns text language sql as $$ select string_agg(what, ' / ' order by n) from lg $$
+
+statement ok
+create procedure clean() language sql as $$ delete from lg $$
+
+statement ok
+create table t (id int primary key, a int, b text default 'd')
+
+statement ok
+create trigger bs before insert or update or delete on t for each statement execute function note()
+
+statement ok
+create trigger zz after insert or update or delete on t for each statement execute function note('x','y')
+
+statement ok
+create trigger br before insert or update or delete on t for each row execute function note()
+
+statement ok
+create trigger ar after insert or update or delete on t for each row execute function note(1)
+
+statement error 42601
+insert into t values (1,10),(2,20,'z')
+
+query T
+select seen()
+----
+NULL
+
+statement ok
+call clean()
+
+statement ok
+update t set a = a+1 where id=1
+
+query T
+select seen()
+----
+bs BEFORE STATEMENT UPDATE t 0 / zz AFTER STATEMENT UPDATE t 2 x
+
+statement ok
+call clean()
+
+statement ok
+update t set a = a+1 where id=77
+
+query T
+select seen()
+----
+bs BEFORE STATEMENT UPDATE t 0 / zz AFTER STATEMENT UPDATE t 2 x
+
+statement ok
+call clean()
+
+statement ok
+delete from t
+
+query T
+select seen()
+----
+bs BEFORE STATEMENT DELETE t 0 / zz AFTER STATEMENT DELETE t 2 x
+
+statement ok
+call clean()
+
+statement ok
+create trigger tr before truncate on t execute function note()
+
+statement ok
+create trigger tra after truncate on t execute function note()
+
+statement ok
+insert into t values (1,1)
+
+statement ok
+call clean()
+
+statement ok
+truncate t
+
+query T
+select seen()
+----
+tr BEFORE STATEMENT TRUNCATE t 0 / tra AFTER STATEMENT TRUNCATE t 0
+
+statement ok
+call clean()
+
+statement ok
+drop trigger bs on t
+
+statement ok
+drop trigger zz on t
+
+statement ok
+drop trigger br on t
+
+statement ok
+drop trigger ar on t
+
+statement ok
+drop trigger tr on t
+
+statement ok
+drop trigger tra on t
+
+# Before row changes.
+
+statement ok
+create function up() returns trigger language plpgsql as $$ begin
+ if new.a < 0 then return null; end if;
+ new.b := upper(new.b) || new.a; new.a := new.a * 2; return new; end $$
+
+statement ok
+create trigger up before insert or update on t for each row execute function up()
+
+query TTT
+insert into t values (1,1,'q'),(2,-1,'q'),(3,3,'r') returning *
+----
+1 2 Q1
+3 6 R3
+
+query TTT
+select * from t order by id
+----
+1 2 Q1
+3 6 R3
+
+query TTT
+update t set a = case id when 1 then 5 else -5 end returning *
+----
+1 10 Q15
+
+query TTT
+select * from t order by id
+----
+1 10 Q15
+3 6 R3
+
+query TTT
+insert into t values (1,7,'conf') on conflict (id) do update set a = excluded.a, b = excluded.b returning *
+----
+1 28 CONF714
+
+query T
+insert into t values (3,7,'conf') on conflict (id) do nothing returning *
+----
+
+query T
+insert into t values (9,-7,'conf') on conflict (id) do nothing returning *
+----
+
+statement ok
+create function norow() returns trigger language plpgsql as $$ begin return null; end $$
+
+statement ok
+create trigger nd before delete on t for each row when (old.id = 1) execute function norow()
+
+query T
+delete from t returning id
+----
+3
+
+query T
+select id from t
+----
+1
+
+statement ok
+drop trigger up on t
+
+statement ok
+drop trigger nd on t
+
+# When, update of.
+
+statement ok
+create trigger w1 after update of a on t for each row when (old.a is distinct from new.a) execute function note()
+
+statement ok
+create trigger w2 after update of b on t for each row when (new.b = 'k') execute function note()
+
+statement ok
+create trigger w3 after update on t for each row when (old.* is distinct from new.*) execute function note()
+
+statement ok
+update t set a = a
+
+query T
+select seen()
+----
+NULL
+
+statement ok
+call clean()
+
+statement ok
+update t set a = a+1
+
+query T
+select seen()
+----
+w1 AFTER ROW UPDATE t 0 (1,28,CONF714) (1,29,CONF714) / w3 AFTER ROW UPDATE t 0 (1,28,CONF714) (1,29,CONF714)
+
+statement ok
+call clean()
+
+statement ok
+update t set b = 'k'
+
+query T
+select seen()
+----
+w2 AFTER ROW UPDATE t 0 (1,29,CONF714) (1,29,k) / w3 AFTER ROW UPDATE t 0 (1,29,CONF714) (1,29,k)
+
+statement ok
+call clean()
+
+statement ok
+update t set b = 'k'
+
+query T
+select seen()
+----
+w2 AFTER ROW UPDATE t 0 (1,29,k) (1,29,k)
+
+statement ok
+call clean()
+
+statement ok
+drop trigger w1 on t
+
+statement ok
+drop trigger w2 on t
+
+statement ok
+drop trigger w3 on t
+
+# Order by name, sees changes.
+
+statement ok
+create function add() returns trigger language plpgsql as $$ begin new.b := new.b || tg_argv[0]; return new; end $$
+
+statement ok
+create trigger b before insert on t for each row execute function add('B')
+
+statement ok
+create trigger a before insert on t for each row execute function add('A')
+
+statement ok
+create trigger "C" before insert on t for each row execute function add('C')
+
+query T
+insert into t values (20,1,'-') returning b
+----
+-CAB
+
+statement ok
+drop trigger a on t
+
+statement ok
+drop trigger b on t
+
+statement ok
+drop trigger "C" on t
+
+# Recursion, depth.
+
+statement ok
+create function rec() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values ('deep');
+ if new.id < 104 then insert into t values (new.id+1, 0, 'r'); end if; return null; end $$
+
+statement ok
+create trigger rec after insert on t for each row execute function rec()
+
+statement ok
+insert into t values (101,0,'r')
+
+query T
+select seen()
+----
+deep / deep / deep / deep
+
+statement ok
+call clean()
+
+query T
+select count(*) from t where id>100
+----
+4
+
+statement ok
+drop trigger rec on t
+
+# Errors in a trigger undo the statement.
+
+statement ok
+create function bad() returns trigger language plpgsql as $$ begin if new.id=202 then raise exception 'no % here', new.id using errcode='P0099'; end if; return new; end $$
+
+statement ok
+create trigger bad after insert on t for each row execute function bad()
+
+statement error P0099
+insert into t values (201,0,'r'),(202,0,'r')
+
+query T
+select count(*) from t where id>200
+----
+0
+
+statement ok
+do $$ begin insert into t values (202,0,'x'); exception when sqlstate 'P0099' then raise notice 'caught %', sqlerrm; end $$
+
+statement ok
+drop trigger bad on t
+
+# To_jsonb, new.*, using new, row variables.
+
+statement ok
+create table aud (id int, j jsonb, o jsonb)
+
+statement ok
+create table t2 (id int, a int, b text)
+
+statement ok
+create function au() returns trigger language plpgsql as $$ declare r t%rowtype; begin
+ insert into aud values (new.id, to_jsonb(new), to_jsonb(old));
+ insert into t2 values (new.*);
+ execute format('insert into t2 select ($1).*') using new;
+ r := new; insert into t2 values (r.id, r.a, 'var');
+ if new is not distinct from old then raise notice 'same'; end if;
+ return new; end $$
+
+statement ok
+create trigger au after insert or update on t for each row execute function au()
+
+statement ok
+insert into t values (300,1,'j')
+
+statement ok
+update t set a=2 where id=300
+
+statement ok
+update t set a=2 where id=300
+
+query TTT
+select * from aud
+----
+300 {"a": 1, "b": "j", "id": 300} NULL
+300 {"a": 2, "b": "j", "id": 300} {"a": 1, "b": "j", "id": 300}
+300 {"a": 2, "b": "j", "id": 300} {"a": 2, "b": "j", "id": 300}
+
+query TTT
+select * from t2
+----
+300 1 j
+300 1 j
+300 1 var
+300 2 j
+300 2 j
+300 2 var
+300 2 j
+300 2 j
+300 2 var
+
+statement ok
+drop trigger au on t
+
+# Wrong returns.
+
+statement ok
+create function badret() returns trigger language plpgsql as $$ begin return 5; end $$
+
+statement ok
+create trigger badret before insert on t for each row execute function badret()
+
+statement error 42804
+insert into t values (400,1)
+
+statement ok
+drop trigger badret on t
+
+statement ok
+create function noret() returns trigger language plpgsql as $$ begin perform 1; end $$
+
+statement ok
+create trigger noret before insert on t for each row execute function noret()
+
+statement error 2F005
+insert into t values (400,1)
+
+statement ok
+drop trigger noret on t
+
+statement ok
+create function useold() returns trigger language plpgsql as $$ begin raise notice 'old % new %', old, new; return new; end $$
+
+statement ok
+create trigger useold before insert on t for each row execute function useold()
+
+statement ok
+insert into t values (401,1)
+
+statement error 0A000
+select useold()
+
+statement error 0A000
+select note()
+
+statement error 2BP01
+drop function useold()
+
+statement ok
+drop function useold() cascade
+
+statement ok
+create function vars() returns trigger language plpgsql as $$ begin insert into lg(what) values (concat_ws(' ', tg_relname, tg_nargs, tg_argv[1])); return null; end $$
+
+statement ok
+create trigger vars after insert on t execute function vars('a','b c')
+
+statement ok
+insert into t values (402,1)
+
+query T
+select seen()
+----
+t 2 b c
+
+statement ok
+call clean()
+
+# Whole rows.
+
+statement ok
+create table wr (a int, b text)
+
+statement ok
+insert into wr values (1,'x'),(2,null)
+
+query T
+select wr from wr order by a
+----
+(1,x)
+(2,)
+
+query T
+select w.* is null from wr w order by a
+----
+f
+f
+
+query T
+select row(w.*, 5) from wr w order by a
+----
+(1,x,5)
+(2,,5)
+
+query T
+select count(w) from wr w
+----
+2
+
+query T
+select to_jsonb(w) from wr w order by a
+----
+{"a": 1, "b": "x"}
+{"a": 2, "b": null}
+
+query T
+select to_jsonb(w.*) from wr w order by a
+----
+{"a": 1, "b": "x"}
+{"a": 2, "b": null}
+
+query T
+select a from wr w where to_jsonb(w) ? 'b' order by a
+----
+1
+2
+
+query T
+select (select w) from wr w order by a
+----
+(1,x)
+(2,)
+
+query T
+select jsonb_agg(w order by a) from wr w
+----
+[{"a": 1, "b": "x"}, {"a": 2, "b": null}]
+
+statement error 42703
+select nosuch from wr w
+
+statement ok
+create function keepjson() returns trigger language plpgsql as $$ begin insert into lg(what) values (to_jsonb(new.*)::text); return null; end $$
+
+statement ok
+create trigger kj after insert on wr for each row when (new.* is distinct from row(5,'y')) execute function keepjson()
+
+statement ok
+insert into wr values (3,'z')
+
+query T
+select seen()
+----
+{"a": 3, "b": "z"}

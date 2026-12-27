@@ -873,7 +873,7 @@ fn round(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<Round> {
         .to_string();
         // The texts, at the round's snapshot: an expression that fails
         // for a row fails that row's job, not the round.
-        let texts: Vec<Text> = {
+        let texts: Vec<Text> = crate::access::as_owner(&*ro, t, || {
             let source = bind_source(&*ro, reg, t, column);
             let storage = crate::storage::of(t)?;
             let ctx = Ctx::new(&*ro, reg, &[]);
@@ -886,8 +886,8 @@ fn round(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<Round> {
                     None => Ok(None),
                 });
             }
-            texts
-        };
+            Ok(texts)
+        })?;
         let asked: Vec<&str> = texts
             .iter()
             .filter_map(|t| t.as_ref().ok().and_then(|t| t.as_deref()))
@@ -916,7 +916,9 @@ fn round(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<Round> {
             }
         });
         round.failed += results.iter().filter(|r| r.is_err()).count();
-        write_back(kv, reg, t, slot, jobs, &texts, results, now, &mut round)?;
+        crate::access::as_owner(&*ro, t, || {
+            write_back(kv, reg, t, slot, jobs, &texts, results, now, &mut round)
+        })?;
     }
     // A column whose next model's vectors are all made takes them.
     for t in tables.values() {

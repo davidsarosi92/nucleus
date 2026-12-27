@@ -1055,7 +1055,66 @@ pub struct ChunkSpec {
     pub model: Option<String>,
 }
 
+/// Columns that are only names and types (a view's).
+pub(crate) fn plain_columns(columns: &[(String, DataType)]) -> Vec<Column> {
+    (columns.iter())
+        .map(|(n, t)| Column::plain(n, *t, None, None))
+        .collect()
+}
+
 impl Table {
+    /// A table that is only a name and columns: what is not stored takes
+    /// its shape (a view written through its triggers).
+    pub(crate) fn shape(name: &str, columns: Vec<Column>) -> Table {
+        Table {
+            id: 0,
+            name: name.to_string(),
+            columns,
+            primary_key: Vec::new(),
+            primary_key_name: None,
+            indexes: Vec::new(),
+            checks: Vec::new(),
+            unchecked: Vec::new(),
+            next_index_id: 1,
+            foreign_keys: Vec::new(),
+            referenced_by: Vec::new(),
+            owner: None,
+            row_security: false,
+            force_row_security: false,
+            comment: None,
+            storage: crate::storage::ROW.into(),
+            columnar: Vec::new(),
+            copy: Default::default(),
+            partition_by: None,
+            partition_of: None,
+            storage_policy: None,
+            statistics: Vec::new(),
+            chunks: None,
+            expiry: None,
+            memory: None,
+            collection: false,
+            stream: None,
+            changefeeds: Vec::new(),
+            queue: None,
+            subject: Vec::new(),
+            converting: None,
+            building: Vec::new(),
+            dropped: Vec::new(),
+            validating: Vec::new(),
+            missing: Vec::new(),
+            gone: Vec::new(),
+            engine: TableEngine::default(),
+            relative_directory: true,
+            next_column: 0,
+            sync_conflict: None,
+            synced: false,
+            every: None,
+            retention: None,
+            materialized: None,
+            aggregates: Vec::new(),
+        }
+    }
+
     /// The position of column `name`.
     pub fn column(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)

@@ -465,6 +465,31 @@ the errors you expect (`EXCEPTION WHEN unique_violation THEN`), not
 `GRANT` call one, `f(integer, text)`); `ALTER FUNCTION f(integer) DISABLE`
 switches one off, `ENABLE` on again.
 
+**Triggers** — a PL/pgSQL function that `RETURNS trigger`, run by a write:
+
+```sql
+CREATE FUNCTION stamped() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN NEW.changed := now(); RETURN NEW; END $$;
+CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON items
+  FOR EACH ROW EXECUTE FUNCTION stamped();
+CREATE FUNCTION summed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO daily SELECT now()::date, sum(quantity) FROM fresh; RETURN NULL; END $$;
+CREATE TRIGGER sums AFTER INSERT ON sales REFERENCING NEW TABLE AS fresh
+  FOR EACH STATEMENT EXECUTE FUNCTION summed();
+```
+
+`BEFORE … FOR EACH ROW` changes `NEW` and must return it (`RETURN OLD` on
+a delete): `RETURN NULL` leaves the row out.  Prefer a constraint, a
+default or a generated column where one does; prefer `FOR EACH STATEMENT`
+with `REFERENCING` where many rows are written; put a condition in `WHEN
+(OLD.x IS DISTINCT FROM NEW.x)`, not in the body.  `CREATE CONSTRAINT
+TRIGGER … DEFERRABLE INITIALLY DEFERRED` runs at the commit, `INSTEAD OF`
+writes for a view, `CREATE EVENT TRIGGER … ON ddl_command_end` runs for
+statements of definitions.  One that writes its own table calls itself:
+bound it by `WHEN` or `nc_trigger_depth()`.  It writes no other system.
+`ALTER TABLE items DISABLE TRIGGER stamp` (or `ALL`) switches off;
+`nc_catalog.triggers`, `nc_catalog.event_triggers` list them.
+
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
 time: `BEGIN READ ONLY AS OF TIMESTAMP now() - interval '1 hour'` (the
@@ -504,7 +529,7 @@ before a generation's queries records what each returned
 | `CREATE TEMPORARY VIEW` or `TABLE` | a `WITH` query |
 | `json_each(…)` in the select list | `SELECT … FROM t, json_each(t.doc) e` |
 | `COPY … TO 'file'`, `COPY … FROM 'file'` | `COPY t TO STDOUT` / `COPY (query) TO STDOUT [(FORMAT csv, HEADER)]` (the lines as rows of one column, `copy`, or a pg driver's copy-out), or a query (`batches` in the drivers); `COPY t FROM STDIN` with the data from the client (a driver's copy, `ncsql \copy`) |
-| user-defined functions, triggers | — |
+| `ENABLE REPLICA` or `ALWAYS TRIGGER`, a trigger on a foreign table, stream or queue | — |
 
 ## Finding your way
 

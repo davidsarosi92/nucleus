@@ -38,6 +38,7 @@ use crate::exec;
 use crate::expr::{Ctx, Expr};
 use crate::ext::Registry;
 use crate::optimizer::choose_access;
+use crate::triggers::{self, Event, Operation};
 use crate::types::{Row, Value};
 
 /// Where a foreign key finds its referenced row: the primary index or a
@@ -287,22 +288,36 @@ pub fn parent_changed(
             // been on the same table).
             let child = catalog::table(&*txn, child_name)?;
             let rows = referencing_rows(&*txn, reg, &child, &fk, &vals)?;
-            if rows.is_empty() {
-                continue;
-            }
             let action = if new.is_some() {
                 fk.on_update
             } else {
                 fk.on_delete
             };
+            // (An action on no row is a statement, for its triggers.)
+            let acts = !matches!(action, FkAction::NoAction | FkAction::Restrict);
+            if rows.is_empty() && !(acts && triggers::armed(&*txn, reg, &child)?.is_some()) {
+                continue;
+            }
             match action {
                 // (`RESTRICT` never waits.)
                 FkAction::NoAction if crate::deferred::keep(&child, &fk, &vals, true)? => {}
                 FkAction::NoAction | FkAction::Restrict => {
                     return Err(violation_parent(&parent.name, &child, &fk));
                 }
-                FkAction::Cascade if new.is_none() => dml::delete_rows(txn, reg, &child, &rows)?,
+                FkAction::Cascade if new.is_none() => {
+                    let _op = Operation::cascade(txn, reg, &child, Event::Delete, Vec::new())?;
+                    let on = triggers::armed(&*txn, reg, &child)?;
+                    let mut gone = Vec::with_capacity(rows.len());
+                    for (key, old) in rows {
+                        if dml::may_delete(txn, reg, on.as_ref(), &old)? {
+                            gone.push((key, old));
+                        }
+                    }
+                    dml::delete_rows(txn, reg, &child, &gone)?;
+                }
                 _ => {
+                    let set = fk.columns.clone();
+                    let _op = Operation::cascade(txn, reg, &child, Event::Update, set)?;
                     let w = Writer::new(&*txn, reg, child.clone())?;
                     let mut changes = Vec::with_capacity(rows.len());
                     {
@@ -321,10 +336,21 @@ pub fn parent_changed(
                                     _ => w.default_of(c, &ctx)?,
                                 };
                             }
-                            w.complete(&mut row, &ctx)?;
                             changes.push((key, old_child, row));
                         }
                     }
+                    let fin = dml::Finish {
+                        check: &None,
+                        via: None,
+                        params: &[],
+                    };
+                    let mut whole = Vec::with_capacity(changes.len());
+                    for (key, old, row) in changes {
+                        if let Some(row) = fin.updated(txn, reg, &w, 0, &old, row)? {
+                            whole.push((key, old, row));
+                        }
+                    }
+                    let changes = whole;
                     dml::update_rows(txn, reg, &w, &changes)?;
                     if action == FkAction::SetDefault {
                         // The defaults must reference rows too (even when

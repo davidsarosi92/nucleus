@@ -2086,6 +2086,34 @@ impl<'a> Binder<'a> {
                     }
                     return Ok(b);
                 }
+                if schema.is_none()
+                    && let Some((fields, f)) = crate::triggers::transition(name)
+                {
+                    self.not_held(&qual, "a transition table")?;
+                    if sample.is_some() {
+                        return Err(not_a_table());
+                    }
+                    let mut scope = Scope {
+                        cols: (fields.iter())
+                            .map(|a| ScopeCol {
+                                table: Some(qual.clone()),
+                                name: a.name.clone(),
+                                ty: Some(a.ty),
+                                hidden: false,
+                                origin: None,
+                                not_null: false,
+                            })
+                            .collect(),
+                    };
+                    rename_columns(&mut scope, &qual, columns)?;
+                    let plan = Plan::Function {
+                        func: TableFunc::Call(f),
+                        args: Vec::new(),
+                        width: fields.len(),
+                        ordinality: false,
+                    };
+                    return Ok(Bound { plan, scope });
+                }
                 if schema.as_deref() == Some("recurring")
                     && let Some(b) = self.recurring_ref(name, &qual, columns)?
                 {
@@ -3861,6 +3889,16 @@ impl<'a> Binder<'a> {
             if cols.is_empty() {
                 return Ok((x, t)); // constants, parameters, outer references
             }
+            if let (A::Column { .. }, Expr::Call(row, fields)) = (e, &x) {
+                let mut grouped = Vec::with_capacity(fields.len());
+                for f in fields {
+                    grouped.push(match f {
+                        Expr::Column(i) => self.grouped_column(g, *i)?,
+                        f => f.clone(),
+                    });
+                }
+                return Ok((Expr::Call(row.clone(), grouped), t));
+            }
             if let A::Column { .. } | A::Variable { .. } = e {
                 return self.grouped_column(g, cols[0]).map(|x| (x, t));
             }
@@ -4310,12 +4348,17 @@ impl<'a> Binder<'a> {
 
     /// Binds a boolean condition.
     pub fn condition(&mut self, e: &ast::Expr, scope: &Scope) -> Result<Expr> {
+        self.condition_of("WHERE", e, scope)
+    }
+
+    /// The same, of the clause `of`.
+    pub fn condition_of(&mut self, of: &str, e: &ast::Expr, scope: &Scope) -> Result<Expr> {
         let (x, t) = self.expr(e, scope)?;
         if let Expr::Param(n) = x {
             self.note_param(n, Some(DataType::Bool));
         } else if t.is_some_and(|t| t != DataType::Bool) {
             return Err(Error::type_mismatch(format!(
-                "argument of WHERE must be type boolean, not type {}",
+                "argument of {of} must be type boolean, not type {}",
                 t.unwrap()
             )));
         }
@@ -4500,6 +4543,37 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// The whole row of the table or alias `name`, a record: what its name
+    /// means where no column has it.
+    fn whole_row(&self, name: &str, scope: &Scope) -> Result<Option<Typed>> {
+        let has = |s: &Scope| s.cols.iter().any(|c| !c.hidden && c.of_table(name));
+        let there = std::iter::once((0, scope))
+            .chain(self.outer.iter().rev().enumerate().map(|(d, s)| (d + 1, s)))
+            .find(|(_, s)| has(s));
+        let Some((depth, s)) = there else {
+            return Ok(None);
+        };
+        let (mut fields, mut names) = (Vec::new(), Vec::new());
+        for (index, c) in s.cols.iter().enumerate() {
+            if c.hidden || !c.of_table(name) {
+                continue;
+            }
+            self.read_column(c)?;
+            fields.push(match depth {
+                0 => Expr::Column(index),
+                depth => Expr::Outer { depth, index },
+            });
+            names.push(crate::composites::Attribute {
+                name: c.name.clone(),
+                ty: c.ty.unwrap_or(DataType::Text),
+                max_len: None,
+                numeric: None,
+            });
+        }
+        let row = crate::rows::whole(fields, names);
+        Ok(Some((row, Some(DataType::Record))))
+    }
+
     fn column(&self, table: Option<&str>, name: &str, scope: &Scope) -> Result<Typed> {
         if let Some(i) = scope.find(table, name)? {
             self.read_column(&scope.cols[i])?;
@@ -4521,6 +4595,11 @@ impl<'a> Binder<'a> {
         if let Some((i, ty)) = crate::routines::frame().and_then(|f| f.argument(table, name)) {
             self.unread_origin();
             return Ok((Expr::Param(i), Some(ty)));
+        }
+        if table.is_none()
+            && let Some(row) = self.whole_row(name, scope)?
+        {
+            return Ok(row);
         }
         // The names that are there, for the hint.
         let visible = |of: Option<&str>| -> Vec<&str> {
@@ -4706,6 +4785,13 @@ impl<'a> Binder<'a> {
             A::Row(fields) => {
                 let mut bound = Vec::with_capacity(fields.len());
                 for f in fields {
+                    if let A::Function { name, args, .. } = f
+                        && name == crate::rows::FIELDS
+                    {
+                        let of = self.fields_of(&args[0], |b, e| sub(e, b))?;
+                        bound.extend(of.into_iter().map(|(x, _, _)| x));
+                        continue;
+                    }
                     bound.push(sub(f, self)?.0);
                 }
                 (crate::rows::record(bound), Some(DataType::Record))

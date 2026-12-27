@@ -13,7 +13,8 @@
 //! constraints and checks; then indexes, statistics objects, foreign keys
 //! (after every table, so cycles need no order), comments, the tables'
 //! settings (storage, expiry, subjects, row security) and policies.  A
-//! routine comes after what it names and before what calls it.
+//! routine comes after what it names and before what calls it; triggers
+//! come last.
 //!
 //! The law ([`tests`] and `crates/sql/tests/definitions.rs`): a schema's
 //! definitions run on an empty database give the same definitions.
@@ -40,8 +41,9 @@ pub struct Definition {
     /// `column`,
     /// `constraint`, `index`, `statistics`, `foreign key`, `comment`,
     /// `storage`, `expiry`, `subject`, `row security`, `policy`,
-    /// `function`, `procedure`, `routine comment`, and `setting` before
-    /// them.
+    /// `function`, `procedure`, `routine comment`, `trigger`, `event
+    /// trigger` (with ` state` and ` comment`), and `setting` before the
+    /// routines.
     pub kind: &'static str,
     /// The object's name (a column's, a constraint's, …; a comment's
     /// object).
@@ -1103,7 +1105,45 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
         }
         def("policy", &p.name, Some(&p.table), sql);
     }
-    with_routines(out, crate::routines::all(txn)?)
+    let mut out = with_routines(out, crate::routines::all(txn)?)?;
+    // Last what runs by itself: nothing above is to run it.
+    let mut def = |kind: &'static str, name: &str, table: Option<&str>, sql: String| {
+        out.push(Definition {
+            kind,
+            name: name.to_string(),
+            table: table.map(str::to_string),
+            sql,
+        });
+    };
+    for g in crate::triggers::all(txn)? {
+        let (name, table) = (ident(&g.name), ident(&g.table));
+        let mut of = |kind, sql| def(kind, &g.name, Some(&g.table), sql);
+        of("trigger", g.definition(txn, false)?);
+        if !g.enabled {
+            let sql = format!("ALTER TABLE {table} DISABLE TRIGGER {name}");
+            of("trigger state", sql);
+        }
+        if let Some(c) = &g.comment {
+            let c = literal(c);
+            of(
+                "trigger comment",
+                format!("COMMENT ON TRIGGER {name} ON {table} IS {c}"),
+            );
+        }
+    }
+    for g in crate::triggers::events::all(txn)?.iter() {
+        let name = ident(&g.name);
+        def("event trigger", &g.name, None, g.definition(txn)?);
+        if !g.enabled {
+            let sql = format!("ALTER EVENT TRIGGER {name} DISABLE");
+            def("event trigger state", &g.name, None, sql);
+        }
+        if let Some(c) = &g.comment {
+            let sql = format!("COMMENT ON EVENT TRIGGER {name} IS {}", literal(c));
+            def("event trigger comment", &g.name, None, sql);
+        }
+    }
+    Ok(out)
 }
 
 /// What comes before the routines' definitions.

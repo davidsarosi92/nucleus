@@ -23151,6 +23151,25 @@ has the feature), DOCS, changelog.
     …]`, `DELETE`, `TRUNCATE`, for each row or statement, `WHEN`,
     transition tables, constraint triggers (over A4's deferral), `ALTER
     TABLE … DISABLE | ENABLE TRIGGER name | ALL`; event triggers for DDL.
+    ✅ 2026-12-27.  From PostgreSQL's documentation, its answers measured
+    on 18 (`slt/128`–`130`, `pg-compat/13`), fresh code.  One `Operation`
+    a statement, opened by every path that writes rows; it asks the
+    catalog's cache, so a table without triggers pays nothing a row.
+    Transition tables are the executor's stashes, read by a table
+    function; waiting triggers go with A4's deferred keys.  Event triggers
+    compare the definitions before and after, so each new kind of object
+    is told without a line for it.  Whole rows in expressions
+    (`to_jsonb(NEW)`, `t.*`) came with them.  Decided here: background
+    work (row expiry, refreshing views, embeddings' texts) runs with the
+    rights of the table's owner, not the system's — else whoever owns a
+    table had the system's rights by a function it calls; `FORGET SUBJECT` looks at every table
+    again after the last delete, so one a trigger kept or copied to a
+    subject table is an error; filling embeddings runs none.
+    Measured (15 000 single-row statements in one transaction, `psql`):
+    0.4.8 0.76 s, before this step 0.84, with triggers 0.87 — a profile
+    showed the catalog's cache asking the transaction range by range, by
+    binary search, whether it wrote the catalog; one look at the first and
+    last key written answers it: 0.69 s.
   - *F4 — PL/pgSQL:* variables, `IF`, `CASE`, loops, cursors, `RETURN
     NEXT | QUERY`, `EXECUTE`, `RAISE`, `EXCEPTION` blocks, `COMMIT` and
     `ROLLBACK` in a procedure, `DO`.  Bounded as every statement is: the
@@ -23191,7 +23210,9 @@ has the feature), DOCS, changelog.
     `server` comes first: both stores are one process's.
   - *F5 — a guide*, `docs/procedures.md`: writing one, calling, listing
     and switching one off, binding it to each event, with examples that
-    CI runs.
+    CI runs.  ✅ 2026-12-27: every block of it runs as it stands, those
+    marked `fails <code>` with that error, and what it shows is compared
+    (`crates/sql/tests/guide.rs`).
     Set apart as warnings there, in `DOCS.md`, `docs/llm.md` and the
     website, not in a subordinate clause (the owner, 2026-12-26): what
     `SECURITY DEFINER` lends to whoever may call the routine, the owner's

@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Dávid Sárosi
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Deferrable foreign keys (PLAN.md §M30 A4): `DEFERRABLE`, `INITIALLY
-//! DEFERRED`, `SET CONSTRAINTS`.
+//! Deferrable constraints (PLAN.md §M30 A4): `DEFERRABLE`, `INITIALLY
+//! DEFERRED`, `SET CONSTRAINTS` — foreign keys, and constraint triggers
+//! ([`crate::triggers`]), whose events all wait, in their order.
 //!
 //! A deferred key's check waits for the transaction's end, or for `SET
 //! CONSTRAINTS … IMMEDIATE`.  The lookup is still made with the
@@ -34,6 +35,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 
@@ -43,7 +45,7 @@ use crate::encoding::encode_key;
 use crate::error::{Error, Result};
 use crate::ext::Registry;
 use crate::schemas;
-use crate::types::Value;
+use crate::types::{Row, Value};
 
 /// The most bytes of broken keys a transaction keeps.
 pub const MOST: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
@@ -77,12 +79,37 @@ struct Modes {
     named: HashMap<(u32, String), bool>,
 }
 
+/// What a constraint trigger waits for.
+#[derive(Clone, Debug)]
+pub(crate) struct Waiting {
+    /// The table (a partition: its table) and trigger, as
+    /// [`Modes::named`] has them.
+    pub(crate) constraint: (u32, String),
+    /// The table written.
+    pub(crate) table: String,
+    pub(crate) event: crate::triggers::Event,
+    pub(crate) old: Option<Row>,
+    pub(crate) new: Option<Row>,
+}
+
+impl Waiting {
+    fn size(&self) -> usize {
+        let rows = [&self.old, &self.new].into_iter().flatten();
+        let rows: usize = rows.map(|r| crate::spill::row_bytes(r)).sum();
+        rows + self.table.len() + self.constraint.1.len() + 160
+    }
+}
+
 /// What a rollback to a savepoint undoes.
 #[derive(Debug)]
 enum Undo {
     Kept(Key),
     Settled(Vec<(Key, Broken)>),
     Set(Modes),
+    /// An event came to wait.
+    Came,
+    /// The one of this place ran.
+    Ran(usize),
 }
 
 /// A transaction's deferred checks.
@@ -91,6 +118,8 @@ pub struct Deferred {
     broken: HashMap<Key, Broken>,
     seq: u64,
     bytes: usize,
+    /// The events that wait, and whether each ran since.
+    events: Vec<(Arc<Waiting>, bool)>,
     modes: Modes,
     /// What was done since the first savepoint, …
     log: Vec<Undo>,
@@ -126,17 +155,36 @@ pub fn alone<T>(
     f: impl FnOnce(&mut dyn KvTxn) -> Result<T>,
 ) -> Result<T> {
     let before = install(Deferred::default());
-    let out = f(txn);
+    let out = f(txn).and_then(|out| {
+        if current(|d| d.events.is_empty()) == Some(false) {
+            set(txn, reg, None, false)?;
+        }
+        Ok(out)
+    });
     let own = uninstall(before);
     let out = out?;
     own.check(&*txn, reg)?;
     Ok(out)
 }
 
+/// What waits, done as the transaction ends: the triggers, and no more
+/// deferred since, then the foreign keys' checks.
+pub(crate) fn finish(txn: &mut dyn KvTxn, reg: &Registry) -> Result<()> {
+    if current(|d| d.is_empty()) != Some(false) {
+        return Ok(());
+    }
+    set(txn, reg, None, false)
+}
+
 impl Deferred {
     /// Whether nothing waits.
     pub fn is_empty(&self) -> bool {
-        self.broken.is_empty()
+        self.broken.is_empty() && !self.has_events()
+    }
+
+    /// Whether a trigger waits.
+    pub(crate) fn has_events(&self) -> bool {
+        self.events.iter().any(|(_, ran)| !ran)
     }
 
     /// How many savepoints there are.
@@ -164,6 +212,16 @@ impl Deferred {
                     }
                 }
                 Undo::Set(modes) => self.modes = modes,
+                Undo::Came => {
+                    if let Some((w, _)) = self.events.pop() {
+                        self.bytes -= w.size();
+                    }
+                }
+                Undo::Ran(i) => {
+                    if let Some(e) = self.events.get_mut(i) {
+                        e.1 = false;
+                    }
+                }
             }
         }
         self.marks.truncate(at + 1);
@@ -196,14 +254,29 @@ impl Deferred {
 
     /// Whether `fk` of the table numbered `child` waits now.
     fn waits(&self, child: u32, fk: &ForeignKey) -> bool {
-        fk.deferrable
-            && self
-                .modes
-                .named
-                .get(&(child, fk.name.clone()))
-                .copied()
-                .or(self.modes.all)
-                .unwrap_or(fk.deferred)
+        fk.deferrable && self.waits_now(&(child, fk.name.clone()), fk.deferred)
+    }
+
+    /// The same of a deferrable constraint, `deferred` if nothing was said.
+    fn waits_now(&self, constraint: &(u32, String), deferred: bool) -> bool {
+        (self.modes.named.get(constraint).copied())
+            .or(self.modes.all)
+            .unwrap_or(deferred)
+    }
+
+    /// The next event of those `of` says, as it is taken to run.
+    fn next_event(&mut self, of: impl Fn(&(u32, String)) -> bool) -> Option<Arc<Waiting>> {
+        let i = (self.events.iter()).position(|(w, ran)| !ran && of(&w.constraint))?;
+        self.events[i].1 = true;
+        let w = self.events[i].0.clone();
+        if !self.marks.is_empty() {
+            self.log.push(Undo::Ran(i));
+        } else if self.events.iter().all(|(_, ran)| *ran) {
+            for (w, _) in std::mem::take(&mut self.events) {
+                self.bytes -= w.size();
+            }
+        }
+        Some(w)
     }
 
     /// What waits of the keys `of` says, the first broken first.
@@ -259,14 +332,40 @@ pub(crate) fn keep(
         d.broken.insert(key.clone(), b);
         d.note(Undo::Kept(key));
         if d.bytes > MOST {
-            return Err(Error::program_limit(format!(
-                "the transaction's deferred foreign key checks hold more than {} MB of keys without their rows",
-                MOST >> 20
-            ))
-            .with_hint("write the referenced rows first, or commit in parts"));
+            return Err(too_many());
         }
         Ok(true)
     })
+}
+
+/// An event of a constraint trigger, `deferred` unless `SET CONSTRAINTS`
+/// said another: kept for later (`true`), or its trigger runs now.
+pub(crate) fn keep_event(deferred: bool, w: impl FnOnce() -> Waiting) -> Result<bool> {
+    LENT.with(|l| {
+        let mut l = l.borrow_mut();
+        let Some(d) = l.as_mut() else {
+            return Ok(false);
+        };
+        let w = w();
+        if !d.waits_now(&w.constraint, deferred) {
+            return Ok(false);
+        }
+        d.bytes += w.size();
+        d.events.push((Arc::new(w), false));
+        d.note(Undo::Came);
+        match d.bytes > MOST {
+            true => Err(too_many()),
+            false => Ok(true),
+        }
+    })
+}
+
+fn too_many() -> Error {
+    Error::program_limit(format!(
+        "the transaction's deferred constraints hold more than {} MB of what they wait for",
+        MOST >> 20
+    ))
+    .with_hint("write the referenced rows first, or commit in parts")
 }
 
 /// Looks at `waiting` again: the first still broken is the error, else
@@ -333,15 +432,16 @@ fn definition(
 /// `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`: until the
 /// transaction ends.  `IMMEDIATE` checks what waited of them first.
 pub(crate) fn set(
-    txn: &dyn KvTxn,
+    txn: &mut dyn KvTxn,
     reg: &Registry,
     names: Option<&[(Option<String>, String)]>,
     deferred: bool,
 ) -> Result<()> {
     let keys = match names {
         None => None,
-        Some(names) => Some(find(txn, names, deferred)?),
+        Some(names) => Some(find(&*txn, names, deferred)?),
     };
+    let meant = |c: &(u32, String)| keys.as_ref().is_none_or(|ks| ks.contains(c));
     if !deferred {
         let waiting = LENT.with(|l| {
             l.borrow().as_ref().map(|d| {
@@ -351,7 +451,7 @@ pub(crate) fn set(
                 })
             })
         });
-        let whole = check(txn, reg, waiting.unwrap_or_default())?;
+        let whole = check(&*txn, reg, waiting.unwrap_or_default())?;
         LENT.with(|l| {
             if let Some(d) = l.borrow_mut().as_mut() {
                 d.settle(whole);
@@ -361,7 +461,7 @@ pub(crate) fn set(
     LENT.with(|l| {
         if let Some(d) = l.borrow_mut().as_mut() {
             d.note(Undo::Set(d.modes.clone()));
-            match keys {
+            match keys.clone() {
                 None => {
                     d.modes = Modes {
                         all: Some(deferred),
@@ -375,6 +475,16 @@ pub(crate) fn set(
             }
         }
     });
+    // (What a trigger does is no longer deferred: each may add to those
+    // that wait of others.)
+    while !deferred && let Some(Some(w)) = current(|d| d.next_event(meant)) {
+        crate::triggers::run_waiting(txn, reg, &w)?;
+    }
+    // (What they wrote may have broken a key.)
+    if !deferred && keys.is_none() {
+        let left = current(|d| d.waiting(|_| true)).unwrap_or_default();
+        check(&*txn, reg, left)?;
+    }
     Ok(())
 }
 
@@ -388,6 +498,7 @@ fn find(
 ) -> Result<Vec<(u32, String)>> {
     let tables = catalog::tables(txn)?;
     let all = catalog::constraints(&tables);
+    let triggers = crate::triggers::all(txn)?;
     let path = schemas::effective(txn, &schemas::current_path())?;
     let mut out = Vec::new();
     for (schema, name) in names {
@@ -397,17 +508,26 @@ fn find(
             None => &path[..],
         };
         let found = within.iter().find_map(|s| {
-            let of: Vec<_> = all
+            let mut of: Vec<(u32, bool)> = all
                 .iter()
                 .filter(|c| c.name == *name && schemas::schema_of(&c.table.name) == s)
+                .map(|c| (c.table.id, c.deferrable))
                 .collect();
+            for t in triggers.iter().filter(|t| t.name == *name) {
+                if let Some(w) = t.constraint
+                    && schemas::schema_of(&t.table) == s
+                    && let Some(table) = tables.iter().find(|x| x.name == t.table)
+                {
+                    of.push((table.id, w.deferrable));
+                }
+            }
             (!of.is_empty()).then_some(of)
         });
-        for c in found.ok_or_else(|| {
+        for (table, deferrable) in found.ok_or_else(|| {
             Error::undefined_object(format!("constraint \"{name}\" does not exist"))
         })? {
-            if c.deferrable {
-                out.push((c.table.id, name.clone()));
+            if deferrable {
+                out.push((table, name.clone()));
             } else if deferred {
                 return Err(Error::wrong_object_type(format!(
                     "constraint \"{name}\" is not deferrable"
@@ -444,6 +564,15 @@ pub(crate) fn refuse_change(txn: &dyn KvTxn, reg: &Registry, stmt: &Statement) -
     let Some(t) = catalog::get_table(txn, table)? else {
         return Ok(());
     };
+    if LENT.with(|l| {
+        (l.borrow().as_ref())
+            .is_some_and(|d| d.events.iter().any(|(w, ran)| !ran && w.table == *table))
+    }) {
+        return Err(Error::object_in_use(format!(
+            "cannot ALTER TABLE \"{table}\" because it has pending trigger events"
+        ))
+        .with_hint("SET CONSTRAINTS ALL IMMEDIATE runs them."));
+    }
     // Its own keys, and those to it.
     let mut ids: Vec<(u32, String)> = t
         .foreign_keys

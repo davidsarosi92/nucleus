@@ -20,13 +20,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
+use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 
 use crate::ast::{self, BinaryOp, MergeAction, MergeKind, MergeWhen, SelectItem, TableRef};
 use crate::binder::{Binder, GivenCte, Scope, ScopeCol, conjunction, conjuncts, default_name};
 use crate::catalog::{self, Table};
-use crate::dml::{self, CHUNK, Writer, Written};
+use crate::dml::{self, CHUNK, Finish, Writer, Written};
 use crate::error::{Error, Result};
 use crate::exec;
 use crate::expr::{Ctx, Expr};
@@ -38,6 +39,7 @@ use crate::privileges::{DELETE, INSERT, Kind, UPDATE};
 use crate::session::OutColumn;
 use crate::spill::{Stash, row_bytes};
 use crate::stats::Stats;
+use crate::triggers::{self, Event, OnTable, Operation};
 use crate::types::{DataType, Row, Value};
 
 /// The table `merge_action()` is a column of, in a `MERGE`'s `RETURNING`
@@ -426,7 +428,7 @@ fn split(
 }
 
 /// `RETURNING` over `scope`, `*` its columns in the order `all`.
-fn returning(
+pub(crate) fn returning(
     binder: &mut Binder,
     items: &[SelectItem],
     scope: &Scope,
@@ -507,7 +509,7 @@ fn given_columns(cols: Vec<OutColumn>) -> Columns {
 }
 
 /// Evaluates `exprs` over each row stashed.
-fn projected(
+pub(crate) fn projected(
     txn: &dyn KvTxn,
     reg: &Registry,
     params: &[Value],
@@ -541,6 +543,7 @@ fn policy(binder: &Binder, t: &Table, command: Command) -> Result<Option<Expr>> 
 /// Takes the rows of an update's or a delete's stash, `CHUNK` at a time.
 fn in_chunks(
     rows: Stash,
+    many: usize,
     mut each: impl FnMut(Vec<(usize, Vec<u8>, Row)>) -> Result<()>,
 ) -> Result<()> {
     let mut chunk = Vec::with_capacity(CHUNK);
@@ -550,7 +553,7 @@ fn in_chunks(
         let key = dml::take_key(&mut r, 1)?;
         r.drain(..2);
         chunk.push((ti, key, r));
-        if chunk.len() == CHUNK {
+        if chunk.len() >= many {
             each(std::mem::take(&mut chunk))?;
         }
     }
@@ -558,36 +561,75 @@ fn in_chunks(
 }
 
 /// An old row and its new one, stashed as `[table, key, old…, new…]`,
-/// written.
+/// written.  Where triggers see them first, what `RETURNING` reads after
+/// the row follows it, and the rows as they were written go to `out`.
+/// How many were not.
 fn write_updates(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     w: &Writer,
-    width: usize,
+    fin: &Finish,
     rows: Stash,
-) -> Result<()> {
-    in_chunks(rows, |chunk| {
-        let changes = chunk
-            .into_iter()
-            .map(|(ti, key, mut old)| {
-                let new = old.split_off(width);
-                (ti, key, old, new)
-            })
-            .collect();
-        dml::apply_updates(txn, reg, w, changes)
-    })
+    out: &mut Stash,
+) -> Result<u64> {
+    let width = w.table.columns.len();
+    let before = w.before(Event::Update);
+    let mut kept = 0;
+    let many = if before { w.together() } else { CHUNK };
+    in_chunks(rows, many, |chunk| {
+        let mut changes = Vec::with_capacity(chunk.len());
+        for (ti, key, mut old) in chunk {
+            let mut new = old.split_off(width);
+            if before {
+                let mut rest = new.split_off(width);
+                match fin.updated(txn, reg, w, ti, &old, new)? {
+                    Some(n) => new = n,
+                    None => {
+                        kept += 1;
+                        continue;
+                    }
+                }
+                if !rest.is_empty() {
+                    let mut r = new.clone();
+                    r.append(&mut rest);
+                    out.push(r)?;
+                }
+            }
+            changes.push((ti, key, old, new));
+        }
+        dml::apply_updates(txn, reg, w, changes, fin)
+    })?;
+    Ok(kept)
 }
 
-/// Rows stashed as `[table, key, row…]`, deleted.
+/// Rows stashed as `[table, key, row…]`, deleted; the same.
 fn write_deletes(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     targets: &[Table],
     rows: Stash,
-) -> Result<()> {
-    in_chunks(rows, |chunk| {
+    out: &mut Stash,
+) -> Result<u64> {
+    let on = (targets.iter())
+        .map(|t| triggers::armed(&*txn, reg, t))
+        .collect::<Result<Vec<_>>>()?;
+    let many = deleting(&on);
+    let mut kept = 0;
+    in_chunks(rows, many.unwrap_or(CHUNK), |chunk| {
         let mut by: Vec<Vec<(Vec<u8>, Row)>> = vec![Vec::new(); targets.len()];
-        for (ti, key, row) in chunk {
+        for (ti, key, mut row) in chunk {
+            if many.is_some() {
+                let mut rest = row.split_off(targets[ti].columns.len());
+                if !dml::may_delete(txn, reg, on[ti].as_ref(), &row)? {
+                    kept += 1;
+                    continue;
+                }
+                if !rest.is_empty() {
+                    let mut r = row.clone();
+                    r.append(&mut rest);
+                    out.push(r)?;
+                }
+            }
             by[ti].push((key, row));
         }
         for (target, rows) in targets.iter().zip(&by) {
@@ -597,7 +639,15 @@ fn write_deletes(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(kept)
+}
+
+/// How many rows are deleted at once where triggers see each first
+/// (`None`: none does).
+fn deleting(on: &[Option<Arc<OnTable>>]) -> Option<usize> {
+    let of = on.iter().flatten().filter(|on| on.before(Event::Delete));
+    of.map(|on| on.together()).min()
 }
 
 /// `[ti, key]`, then `rows`' values.
@@ -635,7 +685,7 @@ pub(crate) fn update(
     given: &[GivenCte],
 ) -> Result<Written> {
     let width = t.columns.len();
-    let (changes, writer, ret, out, count) = {
+    let (changes, writer, check, ret, mut out, count, _op) = {
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
@@ -647,6 +697,9 @@ pub(crate) fn update(
         let check = dml::new_row_check(&binder, t, Command::Update)?;
         let policy = policy(&binder, t, Command::Update)?;
         let writer = Writer::new(ro, reg, t.clone())?;
+        let set = sets.iter().map(|s| s.0).collect();
+        let op = Operation::begin(ro, reg, t, &[Event::Update], set)?;
+        let before = writer.before(Event::Update);
         let ctx = Ctx::new(ro, reg, params);
         let (mut changes, mut out) = (Stash::new(), Stash::new());
         let mut done: HashSet<(usize, Vec<u8>)> = HashSet::new();
@@ -665,6 +718,10 @@ pub(crate) fn update(
                         for (c, e) in &sets {
                             new[*c] = dml::assign(ro, e.eval(&env)?, t, *c)?;
                         }
+                        if before {
+                            let rest: &[Value] = if ret.is_some() { &chunk[j] } else { &[] };
+                            return changes.push(stashed(ti, key, &[old, &new, rest]));
+                        }
                         writer.complete(&mut new, &ctx)?;
                         dml::admit(&check, t, &new, &ctx)?;
                         changes.push(stashed(ti, key, &[old, &new]))?;
@@ -677,12 +734,20 @@ pub(crate) fn update(
                 },
             )?;
         }
-        (changes, writer, ret, out, done.len() as u64)
+        (changes, writer, check, ret, out, done.len() as u64, op)
     };
     crate::routines::settle(txn)?;
-    write_updates(txn, reg, &writer, width, changes)?;
+    let fin = Finish {
+        check: &check,
+        via: None,
+        params,
+    };
+    let kept = write_updates(txn, reg, &writer, &fin, changes, &mut out)?;
     let returning = projected(&*txn, reg, params, ret, out)?;
-    Ok(Written { count, returning })
+    Ok(Written {
+        count: count - kept,
+        returning,
+    })
 }
 
 /// `DELETE FROM t USING …`: each target row that matches some source row.
@@ -699,7 +764,7 @@ pub(crate) fn delete(
     given: &[GivenCte],
 ) -> Result<Written> {
     let width = t.columns.len();
-    let (gone, targets, ret, out, count) = {
+    let (gone, targets, ret, mut out, count, _op) = {
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
@@ -712,6 +777,8 @@ pub(crate) fn delete(
         let ret = returning(&mut binder, items, &sides.scope, &all)?;
         let policy = policy(&binder, t, Command::Delete)?;
         let targets = targets_of(ro, t)?;
+        let op = Operation::begin(ro, reg, t, &[Event::Delete], Vec::new())?;
+        let before = deletes_apart(ro, reg, &targets)?;
         let ctx = Ctx::new(ro, reg, params);
         let (mut gone, mut out) = (Stash::new(), Stash::new());
         let mut done: HashSet<(usize, Vec<u8>)> = HashSet::new();
@@ -724,6 +791,9 @@ pub(crate) fn delete(
                     if !done.insert((ti, key.to_vec())) {
                         return Ok(());
                     }
+                    if before && ret.is_some() {
+                        return gone.push(stashed(ti, key, &[both]));
+                    }
                     gone.push(stashed(ti, key, &[old]))?;
                     if ret.is_some() {
                         out.push(both.clone())?;
@@ -733,12 +803,23 @@ pub(crate) fn delete(
             },
         )?;
         drop(pairs);
-        (gone, targets, ret, out, done.len() as u64)
+        (gone, targets, ret, out, done.len() as u64, op)
     };
     crate::routines::settle(txn)?;
-    write_deletes(txn, reg, &targets, gone)?;
+    let kept = write_deletes(txn, reg, &targets, gone, &mut out)?;
     let returning = projected(&*txn, reg, params, ret, out)?;
-    Ok(Written { count, returning })
+    Ok(Written {
+        count: count - kept,
+        returning,
+    })
+}
+
+/// Whether triggers see `targets`' rows before they are deleted.
+fn deletes_apart(txn: &dyn KvTxn, reg: &Registry, targets: &[Table]) -> Result<bool> {
+    let on = (targets.iter())
+        .map(|t| triggers::armed(txn, reg, t))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(deleting(&on).is_some())
 }
 
 /// The tables `t`'s rows are in: itself, or its partitions.
@@ -921,7 +1002,7 @@ pub(crate) fn merge(
     let mut inserts = Stash::new();
     let mut out = Stash::new();
     let mut count = 0u64;
-    let (m, writer, targets, wide) = {
+    let (m, writer, check, targets, wide, _op) = {
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
@@ -936,6 +1017,27 @@ pub(crate) fn merge(
         let seen = dml::row_policy(&binder, t, Command::Select)?;
         let writer = Writer::new(ro, reg, t.clone())?;
         let targets = targets_of(ro, t)?;
+        let mut events = Vec::new();
+        let mut set: Vec<usize> = Vec::new();
+        for e in [Event::Insert, Event::Update, Event::Delete] {
+            let does = |w: &When| match &w.action {
+                Act::Insert { .. } => e == Event::Insert,
+                Act::Update(_) => e == Event::Update,
+                Act::Delete => e == Event::Delete,
+                _ => false,
+            };
+            if m.whens.iter().any(does) {
+                events.push(e);
+            }
+        }
+        for w in &m.whens {
+            if let Act::Update(sets) = &w.action {
+                set.extend(sets.iter().map(|s| s.0));
+            }
+        }
+        let op = Operation::begin(ro, reg, t, &events, set)?;
+        let updates_apart = writer.before(Event::Update);
+        let deletes_apart = deletes_apart(ro, reg, &targets)?;
         let ctx = Ctx::new(ro, reg, params);
         let orphans = m
             .whens
@@ -983,24 +1085,35 @@ pub(crate) fn merge(
                 )));
             }
             count += 1;
+            let apart = match &when.action {
+                Act::Delete => deletes_apart,
+                _ => updates_apart,
+            };
+            let action = Value::Text(action.into());
+            let rest: Vec<Value> = match apart && returned {
+                true => src.iter().cloned().chain([action.clone()]).collect(),
+                false => Vec::new(),
+            };
             let now = if let Act::Update(sets) = &when.action {
                 let env = exec::env(row, &ctx, None);
                 let mut new = old.clone();
                 for (c, e) in sets {
                     new[*c] = dml::assign(ro, e.eval(&env)?, t, *c)?;
                 }
-                writer.complete(&mut new, &ctx)?;
-                dml::admit(&check, t, &new, &ctx)?;
-                updates.push(stashed(ti, key, &[old, &new]))?;
+                if !apart {
+                    writer.complete(&mut new, &ctx)?;
+                    dml::admit(&check, t, &new, &ctx)?;
+                }
+                updates.push(stashed(ti, key, &[old, &new, &rest]))?;
                 new
             } else {
-                deletes.push(stashed(ti, key, &[old]))?;
+                deletes.push(stashed(ti, key, &[old, &rest]))?;
                 old.clone()
             };
-            if returned {
+            if returned && !apart {
                 let mut r = now;
                 r.extend_from_slice(src);
-                r.push(Value::Text(action.into()));
+                r.push(action);
                 out.push(r)?;
             }
             Ok(())
@@ -1059,29 +1172,32 @@ pub(crate) fn merge(
                 }
             }
         }
-        (m, writer, targets, wide)
+        (m, writer, check, targets, wide, op)
     };
     // The rows gone first, then those changed, then the new: a key given
     // up may be taken.
     crate::routines::settle(txn)?;
-    write_deletes(txn, reg, &targets, deletes)?;
-    write_updates(txn, reg, &writer, width, updates)?;
+    let fin = Finish {
+        check: &check,
+        via: None,
+        params,
+    };
+    count -= write_deletes(txn, reg, &targets, deletes, &mut out)?;
+    count -= write_updates(txn, reg, &writer, &fin, updates, &mut out)?;
     let mut waiting: Vec<Row> = Vec::new();
     let mut clause = 0;
+    // (A row left out by a trigger is told from the others: one at a time.)
+    let many = match writer.before(Event::Insert) {
+        true => 1,
+        false => CHUNK,
+    };
     let mut insert = |txn: &mut dyn KvTxn, i: usize, rows: Vec<Row>| -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        count += rows.len() as u64;
-        let done = insert_clause(
-            txn,
-            reg,
-            t,
-            &m.whens[i].action,
-            &rows,
-            wide,
-            m.ret.is_some(),
-        )?;
+        let action = &m.whens[i].action;
+        let (n, done) = insert_clause(txn, reg, t, action, &rows, wide, m.ret.is_some())?;
+        count += n;
         for (mut r, src) in done.into_iter().zip(rows) {
             r.extend(src.into_iter().take(wide));
             r.push(Value::Text("INSERT".into()));
@@ -1093,7 +1209,7 @@ pub(crate) fn merge(
         let mut r = r?;
         let i = dml::table_number(&r)?;
         r.remove(0);
-        if i != clause || waiting.len() == CHUNK {
+        if i != clause || waiting.len() == many {
             insert(txn, clause, std::mem::take(&mut waiting))?;
             clause = i;
         }
@@ -1105,8 +1221,8 @@ pub(crate) fn merge(
 }
 
 /// Inserts `rows` (each the source's row, `wide` values, then the
-/// clause's) as `INSERT` does; the rows as stored where they are asked
-/// for.
+/// clause's) as `INSERT` does: how many, and the rows as stored where they
+/// are asked for.
 fn insert_clause(
     txn: &mut dyn KvTxn,
     reg: &Registry,
@@ -1115,7 +1231,7 @@ fn insert_clause(
     rows: &[Row],
     wide: usize,
     returned: bool,
-) -> Result<Vec<Row>> {
+) -> Result<(u64, Vec<Row>)> {
     let Act::Insert {
         columns,
         overriding,
@@ -1169,7 +1285,8 @@ fn insert_clause(
         &[],
         &given,
     )?;
-    Ok(w.returning.map_or_else(Vec::new, |(_, rows)| rows))
+    let rows = w.returning.map_or_else(Vec::new, |(_, rows)| rows);
+    Ok((w.count, rows))
 }
 
 /// The columns `stmt` returns, its parameters' types noted: an `UPDATE …

@@ -93,7 +93,7 @@ impl Kind {
     /// The privileges an object of this kind can have.
     pub fn privileges(self) -> u32 {
         match self {
-            Kind::Table => SELECT | INSERT | UPDATE | DELETE | TRUNCATE | REFERENCES,
+            Kind::Table => SELECT | INSERT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER,
             Kind::Schema => USAGE | CREATE,
             Kind::Function => EXECUTE,
             Kind::Type => USAGE,
@@ -137,14 +137,17 @@ pub const EXECUTE: u32 = 256;
 pub const CONNECT: u32 = 512;
 /// `TEMPORARY`.
 pub const TEMPORARY: u32 = 1024;
+/// `TRIGGER`.
+pub const TRIGGER: u32 = 2048;
 
-const NAMES: [(u32, &str, char); 11] = [
+const NAMES: [(u32, &str, char); 12] = [
     (SELECT, "SELECT", 'r'),
     (INSERT, "INSERT", 'a'),
     (UPDATE, "UPDATE", 'w'),
     (DELETE, "DELETE", 'd'),
     (TRUNCATE, "TRUNCATE", 'D'),
     (REFERENCES, "REFERENCES", 'x'),
+    (TRIGGER, "TRIGGER", 't'),
     (USAGE, "USAGE", 'U'),
     (CREATE, "CREATE", 'C'),
     (EXECUTE, "EXECUTE", 'X'),
@@ -1344,6 +1347,7 @@ pub fn authorize_ddl(
                 c.require_owner(txn, Kind::Table, table)?;
             }
         }
+        Statement::Trigger(t) => t.authorize(txn, &c)?,
         Statement::AddColumn { table, column, .. } => {
             if crate::catalog::get_table(txn, table)?.is_some() {
                 c.require_owner(txn, Kind::Table, table)?;

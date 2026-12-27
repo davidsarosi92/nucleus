@@ -76,6 +76,7 @@
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
 | `docs/memory.md` | — | the guide to memory for AI applications: a knowledge base with citations, a memory per user, read records, erasure, backups — in SQL, Python, JavaScript and over MCP | §M14.24 ✅ |
+| `docs/procedures.md` | — | the guide to functions, procedures, PL/pgSQL and triggers: writing, calling, listing, switching off, whose rights they have; its examples run by `crates/sql/tests/guide.rs` | §M30 A8 ✅ |
 | `docs/benchmarks.md`, `bench/` | — | the benchmark suite against PostgreSQL (`bench/run.py`, run in CI, `--engines btree,lsm` a system a table engine; `wamp/wamp.py`, write amplification, `--engine=lsm`, `--values=random`; `crates/sql/tests/ycsb.rs`, YCSB A, B and E on either engine; `tpch.py`, `clickbench.py`; `phases.py`, one build against another step by step; `bench/ann/`, the HNSW storage models on the KV with hnswlib and pgvector as references, and `sql.py`, the index through SQL; `bench/text/`, the full-text data), its latest results and targets | §M14.11, §M14.12 V4, §M14.21 |
 
 `crates/` is the core and the public API crates; `modules/` are modules,
@@ -4850,6 +4851,8 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 2B <name>` | a schema: its owner (§8.54) |
 | `00 2C <name>` | a view (§8.55); `00 2D <name>` a domain, `00 2E <name>` a composite type |
 | `00 2F <name> 00 <n u32>` | a stored function or procedure, the `n`th of its name (§8.56) |
+| `00 30 <table> 00 <name>` | a trigger of a table or view (§8.57) |
+| `00 31 <name>` | an event trigger (§8.57) |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
@@ -7234,6 +7237,8 @@ column, not repeated below (§8.54).
 | `nc_catalog.casts` | `from_type`, `to_type`, `function`, `context` |
 | `nc_catalog.enums` | `type`, `label`, `position`, `sort_key` (hex) |
 | `nc_catalog.routines` | a stored function or procedure (§8.56): `name`, `identity` (`f(integer, text)`: what `ALTER`, `DROP` and `GRANT` call it), `kind`, `language`, `argument_names`, `argument_types`, `argument_modes` (`in`, `out`, `inout`, `variadic`, `table`) and `argument_defaults`, in order, `arguments` (as written), `returns`, `returns_set`, `volatility`, `is_strict`, `is_security_definer`, `reach`, `is_enabled`, `body`, `definition`, `owner`, `comment` |
+| `nc_catalog.triggers` | a trigger of a table or view (§8.57): `table_name`, `name`, `timing` (`BEFORE`, `AFTER`, `INSTEAD OF`), `events` (text[]), `columns` (of `UPDATE OF`), `level` (`ROW`, `STATEMENT`), `condition`, `function`, `arguments`, `old_table`, `new_table`, `is_constraint`, `is_deferrable`, `initially_deferred`, `is_enabled`, `definition`, `comment` |
+| `nc_catalog.event_triggers` | `name`, `event`, `tags` (text[]; empty: all), `function`, `is_enabled`, `definition`, `owner`, `comment` |
 | `nc_catalog.composites` | `name`, `attributes` and `types` (its fields' names and types, in order), `definition`, `owner`, `comment` |
 | `nc_catalog.domains` | `name`, `type` (the base type), `over` (the domain or enum it is made over, or NULL), `not_null`, `default_expr`, `checks`, `definition`, `owner`, `comment` |
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
@@ -7275,7 +7280,7 @@ PostgreSQL's catalog names, so the same catalog is also shown as
 `pg_statistic_ext` (each `CREATE STATISTICS`, its columns by
 `pg_get_statisticsobjdef_columns`), `pg_sequence`, `pg_sequences`
 (`last_value` the last handed out), `pg_depend` (only a sequence's on
-the column owning it: `a`, `i` for an identity's), and empty `pg_policy`, `pg_trigger`,
+the column owning it: `a`, `i` for an identity's), `pg_trigger`, `pg_event_trigger`, and empty `pg_policy`,
 `pg_inherits`, `pg_publication*`, `pg_description`, `pg_auth_members`) and
 `information_schema` (`schemata`, `tables`, `columns`,
 `table_constraints`, `key_column_usage`, `sequences`), with the functions their queries
@@ -9502,9 +9507,10 @@ on a partitioned table, not a partition, `0A000`) — makes rows whose
 value has passed be deleted in the background; `DROP EXPIRY` stops it.
 `expiry::expire(kv, registry, table, now)` runs `DELETE FROM t WHERE
 column <= now` for each table with an expiry, each in a transaction of
-its own as the system (row-level security does not hide a row from its
-expiry), tried again on a conflict (`40001`), a table dropped meanwhile
-skipped: ordinary deletes, so foreign keys' actions, indexes and derived
+its own with the rights of the table's owner (row-level security does not
+hide a row from its expiry), tried again on a conflict (`40001`), a table
+dropped meanwhile skipped, one table's error not keeping the others:
+ordinary deletes, so foreign keys' actions, triggers, indexes and derived
 rows follow.  The server's maintenance thread runs it every minute after
 the storage policies (`nucleus_server::maintain_with`, which takes the
 edition's registry — so a module's types and models are known;
@@ -9537,9 +9543,10 @@ subject tables; a cycle in no particular order), so a `RESTRICT` key
 between two of them does not stop it; a key from a table without
 subject columns acts as declared (`RESTRICT`: `23503`, the erasure
 undone — mark that table, or make its key cascade).  **All or
-nothing**: after each delete the rows of the subject left are counted
-as the system; any — row security hid them from the caller — refuses
-the statement (`42501`) and nothing is deleted.  It returns one row,
+nothing**: after the last delete the rows of the subject left are counted
+as the system; any — row security hid them from the caller, or a trigger
+kept or copied them — refuses the statement (`42501`) and nothing is
+deleted.  It returns one row,
 `erasure` (the record's number), `rows` (deleted, not counting what
 the foreign keys' actions deleted), `scrubbed` and `found` (below).
 
@@ -12179,7 +12186,11 @@ REFRESH MATERIALIZED VIEW hourly;                              -- the changed ho
 - **Refreshed:** `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v` (its
   owner's) deletes its rows and writes the query's, in one transaction:
   readers see the old rows or the new, never none, so `CONCURRENTLY`
-  changes nothing.
+  changes nothing.  The query runs with the rights of the view's owner,
+  whoever refreshes it, the server's maintenance too.
+
+  > **Changed in 0.5.0.** It ran with the rights of who asked.
+
 - **Continuous:** `WITH (continuous)` (also TimescaleDB's
   `timescaledb.continuous`) takes a query of one table or partitioned
   table — no join, `WITH`, `DISTINCT`, window, grouping sets, `ORDER BY`
@@ -13083,7 +13094,7 @@ table or a column they read be dropped.  Such a view fails with `42P01` or
 ### 8.56 Stored functions and procedures (`routines`, §M30 A8)
 
 What the database does on being called by name, in SQL, as PostgreSQL has
-it:
+it (the guide, with examples: `docs/procedures.md`):
 
 ```sql
 CREATE FUNCTION price_with_tax(item integer, rate numeric DEFAULT 0.27)
@@ -13302,6 +13313,140 @@ kept; a call that reads a row by its key takes 3 µs.
 > FUNCTION`, `CREATE PROCEDURE`, `CALL`, `ALTER DEFAULT PRIVILEGES … ON
 > FUNCTIONS`, `check_function_bodies`, `REACH`, `routine_reach`,
 > `nc_catalog.routines`.
+
+### 8.57 Triggers (`triggers`, §M30 A8 F3)
+
+(The guide, with examples: `docs/procedures.md`.)  A function that runs by itself when a table is written, or when a
+statement changes the database's definitions, as PostgreSQL has them:
+
+```sql
+CREATE FUNCTION stamped() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.changed := now();
+    RETURN NEW;
+END $$;
+CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON items
+    FOR EACH ROW EXECUTE FUNCTION stamped();
+```
+
+> **New in 0.5.0.** `CREATE TRIGGER`, `CREATE CONSTRAINT TRIGGER`,
+> `CREATE EVENT TRIGGER`, `ALTER TABLE … ENABLE | DISABLE TRIGGER`,
+> `nc_catalog.triggers`, `nc_catalog.event_triggers`.
+
+- `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER name BEFORE | AFTER | INSTEAD
+  OF event [OR …] ON table [REFERENCING OLD TABLE AS a NEW TABLE AS b]
+  [FOR EACH ROW | STATEMENT] [WHEN (condition)] EXECUTE FUNCTION f('text',
+  …)`.  An event is `INSERT`, `UPDATE [OF column, …]`, `DELETE` or
+  `TRUNCATE`.  The function is PL/pgSQL, takes no arguments and `RETURNS
+  trigger`; the texts reach it as `TG_ARGV`.
+- **For each row, before**: it may change `NEW`, and what it returns is
+  what is written; `RETURN NULL` leaves the row out.  Several run by name,
+  each given what the one before returned.  Defaults come first,
+  generated columns, checks and keys after.
+- **For each row, after**: once the statement has written all, one row
+  after another; what it returns is not read.
+- **For each statement**: once, also where no row was written.  With
+  `REFERENCING` it reads the statement's rows, as they were and as they
+  are, as tables — the way to sum up many rows at once.
+- `WHEN` leaves out rows (or statements) before the function is called,
+  which costs far less than an `IF` within.
+- **Constraint triggers** run after each row, and, `DEFERRABLE INITIALLY
+  DEFERRED` or by `SET CONSTRAINTS`, wait for the commit: an error there
+  takes the whole transaction back.
+- **`INSTEAD OF`**, on a view, for each row: the function does the writing,
+  so any view may be written.
+- What a function sees: `NEW`, `OLD`, `TG_OP`, `TG_NAME`, `TG_WHEN`,
+  `TG_LEVEL`, `TG_TABLE_NAME`, `TG_TABLE_SCHEMA`, `TG_RELNAME`,
+  `TG_RELID`, `TG_NARGS`, `TG_ARGV`; `nc_trigger_depth()` says how many
+  run within one another (0 outside).
+- `ALTER TRIGGER name ON table RENAME TO`, `DROP TRIGGER [IF EXISTS] name
+  ON table`, `COMMENT ON TRIGGER name ON table`, `ALTER TABLE … DISABLE |
+  ENABLE TRIGGER name | ALL | USER`: one switched off stays, and does
+  nothing.
+
+Triggers run whichever way a row is written: `INSERT`, `ON CONFLICT`,
+`UPDATE`, `DELETE`, `MERGE`, `COPY`, a foreign key's `CASCADE` or `SET
+NULL`, through a view, on a partition (its own and its parent's), by a
+device's sync, by `FORGET SUBJECT` and by a row's expiry — there with the
+rights of the table's owner.  Embeddings filled in the background run
+none.  They
+belong to the statement: what they write is committed or rolled back with
+it, an error of theirs is its error.  They run with the rights of who
+writes the table, those of the function's owner where it is `SECURITY
+DEFINER`.  Making one takes the table's `TRIGGER` privilege and the
+function's `EXECUTE`; the rest is the table's owner's.
+
+> **WARNING — other systems.**  A trigger may read a foreign table or an
+> attached server, never write one (`0A000`): that write would not roll
+> back with the statement, and a repeated transaction would send it
+> twice.  Write a row into a queue or a table here, and let a program
+> carry it over.
+
+> **WARNING — triggers that call themselves.**  One that writes its own
+> table runs again for that write.  Nothing but the stack ends it
+> (`54001`, all taken back): leave such rows out by `WHEN`, or by
+> `nc_trigger_depth()`.
+
+> **WARNING — copies of personal data.**  A trigger that keeps old rows
+> elsewhere keeps them past `FORGET SUBJECT` too, unless that table has
+> subject columns (§8.29).  One that keeps a row from being deleted makes
+> `FORGET SUBJECT` fail, and an expired row stay.
+
+> **WARNING — each row costs a call.**  A trigger for each row runs once a
+> row.  For writes of many rows prefer one for the statement with
+> `REFERENCING`.
+
+**Event triggers** run for statements of definitions (`CREATE`, `ALTER`,
+`DROP`, `COMMENT`, `GRANT`, …): `CREATE EVENT TRIGGER name ON
+ddl_command_start | ddl_command_end | sql_drop [WHEN TAG IN ('DROP
+TABLE', …)] EXECUTE FUNCTION f()`, `ALTER EVENT TRIGGER name DISABLE |
+ENABLE | RENAME TO | OWNER TO`, `DROP EVENT TRIGGER`; an administrator's
+all.  The function `RETURNS event_trigger` and is given `TG_EVENT` and
+`TG_TAG`.  `nc_ddl_commands()` tells at the end what was made or changed
+(`command_tag`, `object_type`, `schema_name`, `object_name`,
+`object_identity`), `nc_dropped_objects()` in `sql_drop` what is gone,
+`original` for what the statement named.
+
+```sql
+CREATE FUNCTION no_drops() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION '% is not allowed here', tg_tag;
+END $$;
+CREATE EVENT TRIGGER keep ON ddl_command_start WHEN TAG IN ('DROP TABLE')
+    EXECUTE FUNCTION no_drops();
+```
+
+Statements about event triggers, roles and databases run none, so one that
+forbids too much can be switched off.
+
+**Seen.**  `nc_catalog.triggers` and `nc_catalog.event_triggers` (§8.11).
+For PostgreSQL's clients `pg_trigger`, `pg_event_trigger`,
+`information_schema.triggers`, `pg_get_triggerdef()`,
+`pg_trigger_depth()`, `pg_event_trigger_ddl_commands()` and
+`pg_event_trigger_dropped_objects()`.  `nc_catalog.definitions` has them
+after the tables, and restoring a dump runs none.
+
+A trigger keeps its function and the columns it names: dropping either is
+refused (`2BP01`), `CASCADE` takes the trigger along.  A table renamed, or
+a column, is renamed in them too.
+
+**Whole rows.**  In any expression a table's name stands for its row:
+`SELECT to_jsonb(i) FROM items i`, `to_jsonb(NEW)`, `OLD IS DISTINCT FROM
+NEW`, `ROW(t.*, 5)`.
+
+Not there: triggers on foreign tables, streams, queues, materialized
+views, memory stores and chunk tables; `ENABLE REPLICA | ALWAYS`, the
+`table_rewrite` and `login` events, `pg_event_trigger_table_rewrite_oid`.
+`NOTICE`s of `DROP … CASCADE` do not name what went.
+
+How it is done: a trigger is a record `00 30`, an event trigger `00 31`
+(§8.2), kept in the catalog's cache, so a table without one pays a look
+into memory a statement.  Every path that writes rows opens one
+`triggers::Operation`, which runs what goes before, gathers rows for what
+goes after — only where some trigger asks for them — and runs those at
+the statement's end.  Transition tables are the executor's stashes, on
+disk past the memory limit.  What waits for the commit is kept as the
+deferred foreign keys are (§M30 A4).
 
 ## 9. Server (`nucleus-server`)
 

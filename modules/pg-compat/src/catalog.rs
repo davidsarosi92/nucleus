@@ -44,11 +44,12 @@ use nucleus_sql::ext::routines::{self, Mode, Routine, RoutineKind};
 use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::sequences::{self, Sequence};
 use nucleus_sql::ext::sessions;
+use nucleus_sql::ext::triggers::{self, Event, Object, On, Timing, Trigger};
 use nucleus_sql::ext::usertypes;
 use nucleus_sql::ext::views::{self, View};
 use nucleus_sql::ext::{
     Arg, ArgInfo, CallContext, CatalogView, DataType, Error, Module, Registry, Result, Returns,
-    Row, ScalarFunction, Signature, Value, Volatility,
+    Row, ScalarFunction, Signature, TableFunction, TableSignature, Value, Volatility,
 };
 
 /// The `pg_catalog` namespace.
@@ -455,7 +456,46 @@ const DEFS: &[Def] = &[
             ("tginitdeferred", B),
             ("tgnargs", I),
             ("tgattr", IA),
+            ("tgargs", DataType::Bytea),
             ("tgqual", T),
+            ("tgoldtable", T),
+            ("tgnewtable", T),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_event_trigger",
+        cols: &[
+            ("oid", I),
+            ("evtname", T),
+            ("evtevent", T),
+            ("evtowner", I),
+            ("evtfoid", I),
+            ("evtenabled", T),
+            ("evttags", TA),
+        ],
+    },
+    Def {
+        ns: NS_INFO,
+        name: "triggers",
+        cols: &[
+            ("trigger_catalog", T),
+            ("trigger_schema", T),
+            ("trigger_name", T),
+            ("event_manipulation", T),
+            ("event_object_catalog", T),
+            ("event_object_schema", T),
+            ("event_object_table", T),
+            ("action_order", I),
+            ("action_condition", T),
+            ("action_statement", T),
+            ("action_orientation", T),
+            ("action_timing", T),
+            ("action_reference_old_table", T),
+            ("action_reference_new_table", T),
+            ("action_reference_old_row", T),
+            ("action_reference_new_row", T),
+            ("created", DataType::TimestampTz),
         ],
     },
     Def {
@@ -853,6 +893,10 @@ fn proc_oid(f: &Routine) -> i64 {
 /// The oid of what `f` returns.
 fn result_oid(f: &Routine) -> i64 {
     match (f.kind, f.returns) {
+        (RoutineKind::Function, _) if f.fires.is_some() => match f.fires {
+            Some(routines::Fires::Event) => 3838,
+            _ => 2279,
+        },
         (RoutineKind::Function, Some(t)) => type_oid(t),
         (RoutineKind::Function, None) | (RoutineKind::Procedure, None) => 2278,
         (RoutineKind::Procedure, Some(_)) => 2249,
@@ -1172,6 +1216,9 @@ impl Module for PgCompat {
             &["pg_notify"],
             Arc::new(nucleus_sql::ext::notify::NotifyFn("pg_notify")),
         )?;
+        for on in [On::End, On::Drop] {
+            r.add_table_function(Arc::new(EventDid(on)))?;
+        }
         crate::tsearch::register(r)
     }
 }
@@ -1352,6 +1399,7 @@ const TYPES: &[(i64, &str, i64, &str, i64, i64, i64)] = &[
     (2249, "record", -1, "P", 0, 2287, 0),
     (2278, "void", 4, "P", 0, 0, 0),
     (2279, "trigger", 4, "P", 0, 0, 0),
+    (3838, "event_trigger", 4, "P", 0, 0, 0),
     (1043, "varchar", -1, "S", 0, 1015, 100),
     (1082, "date", 4, "D", 0, 1182, 0),
     (1083, "time", 8, "D", 0, 1183, 0),
@@ -1461,6 +1509,7 @@ pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
         2249 => "record".into(),
         2278 => "void".into(),
         2279 => "trigger".into(),
+        3838 => "event_trigger".into(),
         2950 => "uuid".into(),
         // pgvector's typmod is the dimension count itself.
         VECTOR => match typmod.filter(|n| *n > 0) {
@@ -1550,7 +1599,11 @@ struct Rel {
 
 /// A view's oid: past the schemas'.
 fn view_oid(v: &View) -> i64 {
-    1_700_000_000 + name_hash(&v.name) % (1 << 28)
+    view_oid_of(&v.name)
+}
+
+fn view_oid_of(name: &str) -> i64 {
+    1_700_000_000 + name_hash(name) % (1 << 28)
 }
 
 /// `pg_get_viewdef`'s text.
@@ -1588,6 +1641,8 @@ fn catalog_oid(k: usize) -> i64 {
         "pg_description" => 2609,
         "pg_depend" => 2608,
         "pg_sequence" => 2224,
+        "pg_trigger" => 2620,
+        "pg_event_trigger" => 3466,
         _ => 12_000 + k as i64,
     }
 }
@@ -1597,8 +1652,125 @@ fn seq_oid(s: &Sequence) -> i64 {
     1_000_000_000 + s.id as i64
 }
 
+/// A trigger's oid, or an event trigger's (`table`: `None`).
+fn trigger_oid(table: Option<&str>, name: &str) -> i64 {
+    let of = table.map_or_else(String::new, |t| format!("{t}\0"));
+    1_350_000_000 + name_hash(&format!("{of}{name}")) % 100_000_000
+}
+
+/// The oid of the function kept as `object`.
+fn object_oid(object: &str) -> i64 {
+    1_500_000_000 + name_hash(object) % 500_000_000
+}
+
+/// `pg_trigger`'s `tgtype`.
+fn trigger_type(g: &Trigger) -> i64 {
+    let events = [
+        (Event::Insert, 4),
+        (Event::Delete, 8),
+        (Event::Update, 16),
+        (Event::Truncate, 32),
+    ];
+    let of = |(e, bit): &(Event, i64)| if g.runs_for(*e) { *bit } else { 0 };
+    let when = match g.timing {
+        Timing::Before => 2,
+        Timing::After => 0,
+        Timing::Instead => 64,
+    };
+    i64::from(g.each_row) + when + events.iter().map(of).sum::<i64>()
+}
+
+/// `pg_event_trigger_ddl_commands()`, `pg_event_trigger_dropped_objects()`.
+struct EventDid(On);
+
+impl TableFunction for EventDid {
+    fn name(&self) -> &str {
+        match self.0 {
+            On::Drop => "pg_event_trigger_dropped_objects",
+            _ => "pg_event_trigger_ddl_commands",
+        }
+    }
+
+    fn arity(&self) -> RangeInclusive<usize> {
+        0..=0
+    }
+
+    fn resolve(&self, _: &[ArgInfo]) -> Result<TableSignature> {
+        let columns: &[(&str, DataType)] = match self.0 {
+            On::Drop => &[
+                ("classid", I),
+                ("objid", I),
+                ("objsubid", I),
+                ("original", B),
+                ("normal", B),
+                ("is_temporary", B),
+                ("object_type", T),
+                ("schema_name", T),
+                ("object_name", T),
+                ("object_identity", T),
+            ],
+            _ => &[
+                ("classid", I),
+                ("objid", I),
+                ("objsubid", I),
+                ("command_tag", T),
+                ("object_type", T),
+                ("schema_name", T),
+                ("object_identity", T),
+                ("in_extension", B),
+            ],
+        };
+        Ok(TableSignature {
+            args: Vec::new(),
+            columns: (columns.iter())
+                .map(|(n, t)| ((*n).to_string(), Some(*t)))
+                .collect(),
+        })
+    }
+
+    fn rows(&self, _: &CallContext<'_>, _: &[Value]) -> Result<Vec<Row>> {
+        let d = triggers::did(self.0, self.name())?;
+        let opt = |s: &Option<String>| s.clone().map_or(Value::Null, Value::Text);
+        let ids = || [Value::Int(0), Value::Int(0), Value::Int(0)].into_iter();
+        let kind = |o: &Object| Value::Text(o.kind.into());
+        let identity = |o: &Object| Value::Text(o.identity.clone());
+        Ok(match self.0 {
+            On::Drop => (d.dropped.iter())
+                .map(|o| {
+                    ids()
+                        .chain([
+                            Value::Bool(o.original),
+                            Value::Bool(!o.original),
+                            Value::Bool(false),
+                            kind(o),
+                            opt(&o.schema),
+                            opt(&o.name),
+                            identity(o),
+                        ])
+                        .collect()
+                })
+                .collect(),
+            _ => (d.commands.iter())
+                .map(|o| {
+                    ids()
+                        .chain([
+                            Value::Text(d.tag.into()),
+                            kind(o),
+                            opt(&o.schema),
+                            identity(o),
+                            Value::Bool(false),
+                        ])
+                        .collect()
+                })
+                .collect(),
+        })
+    }
+}
+
 fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<Vec<Rel>> {
     let mut out = Vec::new();
+    let triggered: std::collections::HashSet<String> =
+        triggers::all(txn)?.into_iter().map(|g| g.table).collect();
     // Sequences: relkind S, PostgreSQL's three columns.
     for s in sequences::all(txn)? {
         out.push(Rel {
@@ -1635,7 +1807,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
                 .collect(),
             checks: 0,
             has_index: false,
-            has_triggers: false,
+            has_triggers: triggered.contains(&v.name),
             table: None,
             view: Some(v),
         });
@@ -1650,7 +1822,9 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
             cols: (0..t.columns.len()).map(|c| column_attrs(t, c)).collect(),
             checks: t.checks.len() as i64,
             has_index: !t.primary_key.is_empty() || !t.indexes.is_empty(),
-            has_triggers: !t.foreign_keys.is_empty() || !t.referenced_by.is_empty(),
+            has_triggers: !t.foreign_keys.is_empty()
+                || !t.referenced_by.is_empty()
+                || triggered.contains(&t.name),
             table: Some((t.clone(), None)),
             view: None,
         });
@@ -1919,8 +2093,14 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "views" => {
+            let there = triggers::all(txn)?;
             for v in views::all(txn)? {
-                let no = || text("NO");
+                let instead = |e: Event| {
+                    let does = |g: &Trigger| {
+                        g.table == v.name && g.timing == Timing::Instead && g.runs_for(e)
+                    };
+                    text(if there.iter().any(does) { "YES" } else { "NO" })
+                };
                 let updatable = views::updatable(txn, registry, &v)?;
                 let written = || text(if updatable { "YES" } else { "NO" });
                 out.push(r(&[
@@ -1938,13 +2118,133 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ),
                     ("is_updatable", written()),
                     ("is_insertable_into", written()),
-                    ("is_trigger_updatable", no()),
-                    ("is_trigger_deletable", no()),
-                    ("is_trigger_insertable_into", no()),
+                    ("is_trigger_updatable", instead(Event::Update)),
+                    ("is_trigger_deletable", instead(Event::Delete)),
+                    ("is_trigger_insertable_into", instead(Event::Insert)),
                 ]));
             }
         }
+        "pg_trigger" => {
+            for g in triggers::all(txn)? {
+                let table = tables.iter().find(|t| t.name == g.table);
+                let relation = match table {
+                    Some(t) => rel_oid(t),
+                    None => view_oid_of(&g.table),
+                };
+                let columns = g.columns.iter().filter_map(|c| table?.column(c));
+                let waits = g.constraint.unwrap_or_default();
+                let args: Vec<u8> = (g.args.iter()).flat_map(|a| a.bytes().chain([0])).collect();
+                let opt = |s: &Option<String>| s.clone().map_or(Value::Null, text);
+                out.push(r(&[
+                    ("oid", int(trigger_oid(Some(&g.table), &g.name))),
+                    ("tgrelid", int(relation)),
+                    ("tgparentid", int(0)),
+                    ("tgname", text(g.name.clone())),
+                    ("tgfoid", int(object_oid(&g.function))),
+                    ("tgtype", int(trigger_type(&g))),
+                    ("tgenabled", text(if g.enabled { "O" } else { "D" })),
+                    ("tgisinternal", Value::Bool(false)),
+                    ("tgconstrrelid", int(0)),
+                    ("tgconstrindid", int(0)),
+                    ("tgconstraint", int(0)),
+                    ("tgdeferrable", Value::Bool(waits.deferrable)),
+                    ("tginitdeferred", Value::Bool(waits.deferred)),
+                    ("tgnargs", int(g.args.len() as i64)),
+                    (
+                        "tgattr",
+                        Value::Array(columns.map(|c| int(c as i64 + 1)).collect()),
+                    ),
+                    ("tgargs", Value::Bytea(args.into())),
+                    ("tgqual", opt(&g.when)),
+                    ("tgoldtable", opt(&g.old_table)),
+                    ("tgnewtable", opt(&g.new_table)),
+                ]));
+            }
+        }
+        "pg_event_trigger" => {
+            for g in triggers::all_events(txn)?.iter() {
+                let tags = g.tags.iter().cloned().map(text).collect();
+                out.push(r(&[
+                    ("oid", int(trigger_oid(None, &g.name))),
+                    ("evtname", text(g.name.clone())),
+                    ("evtevent", text(g.on.word())),
+                    ("evtowner", int(role_oid(&g.owner))),
+                    ("evtfoid", int(object_oid(&g.function))),
+                    ("evtenabled", text(if g.enabled { "O" } else { "D" })),
+                    (
+                        "evttags",
+                        if g.tags.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Array(tags)
+                        },
+                    ),
+                ]));
+            }
+        }
+        "triggers" => {
+            let all = triggers::all(txn)?;
+            for g in &all {
+                // (TRUNCATE is none of the standard's.)
+                let events = (triggers::EVENTS.iter()).filter(|e| **e != Event::Truncate);
+                for &e in events.filter(|e| g.runs_for(**e)) {
+                    let beside = all.iter().filter(|o| {
+                        o.table == g.table
+                            && o.timing == g.timing
+                            && o.each_row == g.each_row
+                            && o.runs_for(e)
+                            && o.name <= g.name
+                    });
+                    let definition = g.definition(txn, false)?;
+                    let action = definition.rfind("EXECUTE FUNCTION").unwrap_or(0);
+                    let opt = |s: &Option<String>| s.clone().map_or(Value::Null, text);
+                    let schema = || text(schemas::schema_of(&g.table));
+                    out.push(r(&[
+                        ("trigger_catalog", text("nucleus")),
+                        ("trigger_schema", schema()),
+                        ("trigger_name", text(g.name.clone())),
+                        ("event_manipulation", text(e.word())),
+                        ("event_object_catalog", text("nucleus")),
+                        ("event_object_schema", schema()),
+                        ("event_object_table", text(schemas::plain(&g.table))),
+                        ("action_order", int(beside.count() as i64)),
+                        (
+                            "action_condition",
+                            (g.when.as_ref()).map_or(Value::Null, |w| text(format!("({w})"))),
+                        ),
+                        ("action_statement", text(&definition[action..])),
+                        (
+                            "action_orientation",
+                            text(if g.each_row { "ROW" } else { "STATEMENT" }),
+                        ),
+                        ("action_timing", text(g.timing.word())),
+                        ("action_reference_old_table", opt(&g.old_table)),
+                        ("action_reference_new_table", opt(&g.new_table)),
+                    ]));
+                }
+            }
+        }
         "pg_description" => {
+            for g in triggers::all(txn)? {
+                if let Some(c) = &g.comment {
+                    out.push(r(&[
+                        ("objoid", int(trigger_oid(Some(&g.table), &g.name))),
+                        ("classoid", int(2620)),
+                        ("objsubid", int(0)),
+                        ("description", text(c)),
+                    ]));
+                }
+            }
+            for g in triggers::all_events(txn)?.iter() {
+                if let Some(c) = &g.comment {
+                    out.push(r(&[
+                        ("objoid", int(trigger_oid(None, &g.name))),
+                        ("classoid", int(3466)),
+                        ("objsubid", int(0)),
+                        ("description", text(c)),
+                    ]));
+                }
+            }
             for f in routines::all(txn)? {
                 if let Some(c) = &f.comment {
                     out.push(r(&[
@@ -3133,7 +3433,9 @@ enum PgFn {
     StatisticsObjColumns,
     /// `pg_relation_is_publishable(oid)` (always false).
     RelationIsPublishable,
-    /// `pg_get_triggerdef(oid [, pretty])` (always NULL).
+    /// `pg_trigger_depth()`.
+    TriggerDepth,
+    /// `pg_get_triggerdef(oid [, pretty])`.
     GetTriggerdef,
     /// `pg_encoding_to_char(encoding)`.
     EncodingToChar,
@@ -3227,6 +3529,7 @@ const FUNCTIONS: &[(PgFn, &[&str], RangeInclusive<usize>)] = &[
         1..=4,
     ),
     (PgFn::BackendPid, &["pg_backend_pid"], 0..=0),
+    (PgFn::TriggerDepth, &["pg_trigger_depth"], 0..=0),
     (PgFn::CancelBackend, &["pg_cancel_backend"], 1..=1),
     (PgFn::TerminateBackend, &["pg_terminate_backend"], 1..=2),
     (PgFn::TypeOf, &["pg_typeof"], 1..=1),
@@ -3275,7 +3578,7 @@ impl ScalarFunction for PgFunction {
                 vec![Arg::Untyped(I)],
                 Returns::Type(Some(I)),
             )),
-            PgFn::BackendPid | PgFn::ToRegType => keep(I),
+            PgFn::BackendPid | PgFn::ToRegType | PgFn::TriggerDepth => keep(I),
             PgFn::TypeOf => Ok(Signature::new(
                 vec![Arg::Keep],
                 Returns::Constant(Value::Text(match args[0].ty {
@@ -3502,6 +3805,16 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 Some(oid) if class == Some("pg_proc") => routine_of(txn, Some(oid))?
                     .and_then(|f| f.comment)
                     .map_or(Value::Null, Value::Text),
+                Some(oid) if class == Some("pg_trigger") => triggers::all(txn)?
+                    .into_iter()
+                    .find(|g| trigger_oid(Some(&g.table), &g.name) == oid)
+                    .and_then(|g| g.comment)
+                    .map_or(Value::Null, Value::Text),
+                Some(oid) if class == Some("pg_event_trigger") => triggers::all_events(txn)?
+                    .iter()
+                    .find(|g| trigger_oid(None, &g.name) == oid)
+                    .and_then(|g| g.comment.clone())
+                    .map_or(Value::Null, Value::Text),
                 Some(oid) if class.is_none_or(|c| c == "pg_class") => catalog::tables(txn)?
                     .into_iter()
                     .find(|t| rel_oid(t) == oid)
@@ -3545,7 +3858,16 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 })
                 .unwrap_or(Value::Null)
         }
-        PgFn::GetTriggerdef | PgFn::ShobjDescription => Value::Null,
+        PgFn::GetTriggerdef => {
+            let all = triggers::all(txn)?;
+            let is = |g: &&Trigger| Some(trigger_oid(Some(&g.table), &g.name)) == as_int(0);
+            match all.iter().find(is) {
+                Some(g) => Value::Text(g.definition(txn, args.get(1) != Some(&Value::Bool(true)))?),
+                None => Value::Null,
+            }
+        }
+        PgFn::ShobjDescription => Value::Null,
+        PgFn::TriggerDepth => Value::Int(triggers::depth() as i64),
         PgFn::RelationIsPublishable => Value::Bool(false),
         PgFn::EncodingToChar => {
             if as_int(0) == Some(6) {

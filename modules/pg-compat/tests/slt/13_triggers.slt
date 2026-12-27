@@ -1,0 +1,365 @@
+# Event triggers, and triggers as PostgreSQL has them in its catalogs
+# (PLAN.md §M30 A8 F3): each result as PostgreSQL 18 has it.
+
+statement ok
+create table lg (n serial, what text)
+
+statement ok
+create function note() returns trigger language plpgsql as $$ begin
+ insert into lg(what) values (concat_ws(' ', tg_name, tg_when, tg_level, tg_op, tg_table_name, tg_nargs, tg_argv[0], case when tg_level='ROW' and tg_op<>'INSERT' then old::text end, case when tg_level='ROW' and tg_op<>'DELETE' then new::text end));
+ if tg_op='DELETE' then return old; end if; return new; end $$
+
+statement ok
+create function seen() returns text language sql as $$ select string_agg(what, ' / ' order by n) from lg $$
+
+statement ok
+create procedure clean() language sql as $$ delete from lg $$
+
+statement ok
+create function ev() returns event_trigger language plpgsql as $$ declare r record; begin
+ insert into lg(what) values (concat_ws(' ', tg_event, tg_tag));
+ if tg_event='ddl_command_end' then for r in select command_tag, object_type, schema_name, object_identity, in_extension from pg_event_trigger_ddl_commands() loop insert into lg(what) values ('  '||r::text); end loop; end if;
+ if tg_event='sql_drop' then for r in select original, normal, object_type, schema_name, object_name, object_identity from pg_event_trigger_dropped_objects() where original order by original desc, object_type, object_identity loop insert into lg(what) values ('  '||r::text); end loop; end if;
+end $$
+
+statement ok
+create event trigger e1 on ddl_command_start execute function ev()
+
+statement ok
+create event trigger e2 on ddl_command_end execute function ev()
+
+statement ok
+create event trigger e3 on sql_drop execute function ev()
+
+statement ok
+create table t (id int, a text)
+
+query T
+select seen()
+----
+ddl_command_start CREATE TABLE / ddl_command_end CREATE TABLE /   ("CREATE TABLE",table,public,public.t,f)
+
+statement ok
+call clean()
+
+statement ok
+alter table t add column z int
+
+query T
+select seen()
+----
+ddl_command_start ALTER TABLE / ddl_command_end ALTER TABLE /   ("ALTER TABLE",table,public,public.t,f)
+
+statement ok
+call clean()
+
+statement ok
+create index ti on t(a)
+
+query T
+select seen()
+----
+ddl_command_start CREATE INDEX / ddl_command_end CREATE INDEX /   ("CREATE INDEX",index,public,public.ti,f)
+
+statement ok
+call clean()
+
+statement ok
+create view v as select * from t
+
+query T
+select seen()
+----
+ddl_command_start CREATE VIEW / ddl_command_end CREATE VIEW /   ("CREATE VIEW",view,public,public.v,f)
+
+statement ok
+call clean()
+
+statement ok
+create function f() returns int language sql as 'select 1'
+
+query T
+select seen()
+----
+ddl_command_start CREATE FUNCTION / ddl_command_end CREATE FUNCTION /   ("CREATE FUNCTION",function,public,"public.f()",f)
+
+statement ok
+call clean()
+
+statement ok
+drop view v
+
+query T
+select seen()
+----
+ddl_command_start DROP VIEW / sql_drop DROP VIEW /   (t,f,view,public,v,public.v) / ddl_command_end DROP VIEW
+
+statement ok
+call clean()
+
+statement ok
+drop index ti
+
+query T
+select seen()
+----
+ddl_command_start DROP INDEX / sql_drop DROP INDEX /   (t,f,index,public,ti,public.ti) / ddl_command_end DROP INDEX
+
+statement ok
+call clean()
+
+statement ok
+drop table t
+
+query T
+select seen()
+----
+ddl_command_start DROP TABLE / sql_drop DROP TABLE /   (t,f,table,public,t,public.t) / ddl_command_end DROP TABLE
+
+statement ok
+call clean()
+
+statement ok
+insert into lg(what) values ('no')
+
+statement ok
+call clean()
+
+statement ok
+create event trigger e4 on ddl_command_start when tag in ('CREATE TABLE','DROP TABLE') execute function ev()
+
+statement ok
+create table t (id int)
+
+query T
+select seen()
+----
+ddl_command_start CREATE TABLE / ddl_command_start CREATE TABLE / ddl_command_end CREATE TABLE /   ("CREATE TABLE",table,public,public.t,f)
+
+statement ok
+call clean()
+
+statement ok
+alter table t add column b int
+
+query T
+select seen()
+----
+ddl_command_start ALTER TABLE / ddl_command_end ALTER TABLE /   ("ALTER TABLE",table,public,public.t,f)
+
+statement ok
+call clean()
+
+statement error 42601
+create event trigger e5 on nosuch execute function ev()
+
+statement error 42601
+create event trigger e5 on ddl_command_start when tag in ('NO SUCH') execute function ev()
+
+statement error 42601
+create event trigger e5 on ddl_command_start when foo in ('CREATE TABLE') execute function ev()
+
+statement error 42710
+create event trigger e1 on ddl_command_start execute function ev()
+
+statement error 42P17
+create event trigger e5 on ddl_command_start execute function note()
+
+statement ok
+alter event trigger e1 disable
+
+statement ok
+alter event trigger e2 disable
+
+statement ok
+alter event trigger e3 disable
+
+statement ok
+create table t9 (id int)
+
+query T
+select seen()
+----
+ddl_command_start CREATE TABLE
+
+statement ok
+call clean()
+
+statement ok
+alter event trigger e4 rename to e9
+
+statement ok
+comment on event trigger e9 is 'x'
+
+statement error 42710
+alter event trigger e1 rename to e9
+
+statement error 42704
+alter event trigger nosuch disable
+
+query TTTT
+select evtname, evtevent, evtenabled, evttags from pg_event_trigger order by 1
+----
+e1 ddl_command_start D NULL
+e2 ddl_command_end D NULL
+e3 sql_drop D NULL
+e9 ddl_command_start O {"CREATE TABLE","DROP TABLE"}
+
+statement ok
+create function deny() returns event_trigger language plpgsql as $$ begin raise exception 'no % today', tg_tag; end $$
+
+statement ok
+create event trigger deny on ddl_command_end when tag in ('CREATE TABLE') execute function deny()
+
+statement error P0001
+create table t10 (id int)
+
+query T
+select count(*) from pg_class where relname='t10'
+----
+0
+
+statement error 2BP01
+drop function deny()
+
+statement ok
+drop event trigger deny
+
+statement error 42704
+drop event trigger deny
+
+statement ok
+drop event trigger if exists deny
+
+statement error 0A000
+select ev()
+
+statement error 39P03
+select command_tag from pg_event_trigger_ddl_commands()
+
+statement error 39P03
+select object_type from pg_event_trigger_dropped_objects()
+
+statement ok
+drop event trigger e1
+
+statement ok
+drop event trigger e2
+
+statement ok
+drop event trigger e3
+
+statement ok
+drop event trigger e9
+
+# Triggers in the catalogs.
+
+statement ok
+create table ct (id int primary key, a int, b text)
+
+statement ok
+create view cv as select id from ct
+
+statement ok
+create trigger t1 before insert or update of a, b on ct for each row when (new.a > 1) execute function note('x', 'y')
+
+statement ok
+create trigger t2 after update on ct referencing old table as o new table as n for each statement execute function note()
+
+statement ok
+create trigger t0 after delete or truncate on ct for each statement execute function note()
+
+statement ok
+create constraint trigger t3 after insert on ct deferrable initially deferred for each row execute function note()
+
+statement ok
+create trigger t4 instead of insert or update on cv for each row execute function note()
+
+statement ok
+create trigger t5 after delete on ct for each statement execute function note()
+
+statement ok
+alter table ct disable trigger t2
+
+statement ok
+comment on trigger t1 on ct is 'first'
+
+query TTTTTTTTTTTTT
+select c.relname, tgname, tgtype, tgenabled, tgisinternal, tgdeferrable, tginitdeferred, tgnargs, encode(tgargs,'hex'), tgoldtable, tgnewtable, tgfoid = 'note()'::regprocedure, tgparentid from pg_trigger t join pg_class c on c.oid = tgrelid where not tgisinternal order by 1, 2
+----
+ct t0 40 O f f f 0 (empty) NULL NULL t 0
+ct t1 23 O f f f 2 78007900 NULL NULL t 0
+ct t2 16 D f f f 0 (empty) o n t 0
+ct t3 5 O f t t 0 (empty) NULL NULL t 0
+ct t5 8 O f f f 0 (empty) NULL NULL t 0
+cv t4 85 O f f f 0 (empty) NULL NULL t 0
+
+query TT
+select tgname, pg_get_triggerdef(oid) from pg_trigger where not tgisinternal and tgname <> 't1' order by 1
+----
+t0 CREATE TRIGGER t0 AFTER DELETE OR TRUNCATE ON public.ct FOR EACH STATEMENT EXECUTE FUNCTION note()
+t2 CREATE TRIGGER t2 AFTER UPDATE ON public.ct REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION note()
+t3 CREATE CONSTRAINT TRIGGER t3 AFTER INSERT ON public.ct DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note()
+t4 CREATE TRIGGER t4 INSTEAD OF INSERT OR UPDATE ON public.cv FOR EACH ROW EXECUTE FUNCTION note()
+t5 CREATE TRIGGER t5 AFTER DELETE ON public.ct FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+query TT
+select tgname, pg_get_triggerdef(oid, true) from pg_trigger where not tgisinternal and tgname <> 't1' order by 1
+----
+t0 CREATE TRIGGER t0 AFTER DELETE OR TRUNCATE ON ct FOR EACH STATEMENT EXECUTE FUNCTION note()
+t2 CREATE TRIGGER t2 AFTER UPDATE ON ct REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION note()
+t3 CREATE CONSTRAINT TRIGGER t3 AFTER INSERT ON ct DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note()
+t4 CREATE TRIGGER t4 INSTEAD OF INSERT OR UPDATE ON cv FOR EACH ROW EXECUTE FUNCTION note()
+t5 CREATE TRIGGER t5 AFTER DELETE ON ct FOR EACH STATEMENT EXECUTE FUNCTION note()
+
+query TT
+select tgname, obj_description(oid, 'pg_trigger') from pg_trigger where not tgisinternal order by 1
+----
+t0 NULL
+t1 first
+t2 NULL
+t3 NULL
+t4 NULL
+t5 NULL
+
+query TTTTTTTTTTT
+select trigger_schema, trigger_name, event_manipulation, event_object_schema, event_object_table, action_order, action_statement, action_orientation, action_timing, action_reference_old_table, action_reference_new_table from information_schema.triggers order by 2, 3
+----
+public t0 DELETE public ct 1 EXECUTE FUNCTION note() STATEMENT AFTER NULL NULL
+public t1 INSERT public ct 1 EXECUTE FUNCTION note('x', 'y') ROW BEFORE NULL NULL
+public t1 UPDATE public ct 1 EXECUTE FUNCTION note('x', 'y') ROW BEFORE NULL NULL
+public t2 UPDATE public ct 1 EXECUTE FUNCTION note() STATEMENT AFTER o n
+public t3 INSERT public ct 1 EXECUTE FUNCTION note() ROW AFTER NULL NULL
+public t4 INSERT public cv 1 EXECUTE FUNCTION note() ROW INSTEAD OF NULL NULL
+public t4 UPDATE public cv 1 EXECUTE FUNCTION note() ROW INSTEAD OF NULL NULL
+public t5 DELETE public ct 2 EXECUTE FUNCTION note() STATEMENT AFTER NULL NULL
+
+query TTTT
+select table_name, is_trigger_updatable, is_trigger_deletable, is_trigger_insertable_into from information_schema.views where table_schema = 'public' order by 1
+----
+cv YES NO YES
+
+query TT
+select relname, relhastriggers from pg_class where relname in ('ct', 'cv', 't9') order by 1
+----
+ct t
+cv t
+t9 f
+
+query TTT
+select proname, prorettype::regtype, pg_get_function_result(oid) from pg_proc where proname in ('note', 'ev') order by 1
+----
+ev event_trigger event_trigger
+note trigger trigger
+
+# What psql's \d asks.
+
+query TTTTT
+SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal, CASE WHEN t.tgparentid != 0 THEN 'parent' END AS parent FROM pg_catalog.pg_trigger t WHERE t.tgrelid = 'cv'::regclass AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D') ) ORDER BY 1
+----
+t4 CREATE TRIGGER t4 INSTEAD OF INSERT OR UPDATE ON cv FOR EACH ROW EXECUTE FUNCTION note() O f NULL
+
+query T
+select pg_trigger_depth()
+----
+0

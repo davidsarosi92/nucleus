@@ -1563,5 +1563,53 @@ fn routines_on_a_cluster() {
     wait("the other server has the new one", || {
         one(&mut b, "SELECT count(*) FROM stock WHERE big(id)") == 5
     });
+    // Triggers: made through one server, run by a write through the other,
+    // whose rows are on every range; one that waits runs in the commit and
+    // takes all of it back.
+    for sql in [
+        "CREATE TABLE audit (id INT, was INT, now INT)",
+        "CREATE TABLE totals (what TEXT, n BIGINT)",
+        "CREATE FUNCTION noted() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.n = 77 THEN NEW.n := 78; END IF;
+           INSERT INTO audit VALUES (OLD.id, OLD.n, NEW.n);
+           RETURN NEW;
+         END $$",
+        "CREATE FUNCTION summed() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO totals SELECT tg_op, sum(n) FROM fresh;
+           RETURN NULL;
+         END $$",
+        "CREATE FUNCTION held() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF (SELECT count(*) FROM stock WHERE n = 99) > 1 THEN
+             RAISE EXCEPTION 'one alone' USING ERRCODE = '23514';
+           END IF;
+           RETURN NULL;
+         END $$",
+        "CREATE TRIGGER noted BEFORE UPDATE ON stock FOR EACH ROW EXECUTE FUNCTION noted()",
+        "CREATE TRIGGER summed AFTER UPDATE ON stock REFERENCING NEW TABLE AS fresh
+         FOR EACH STATEMENT EXECUTE FUNCTION summed()",
+        "CREATE CONSTRAINT TRIGGER held AFTER UPDATE ON stock DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION held()",
+    ] {
+        run(&mut a, sql);
+    }
+    wait("the other server has the triggers", || {
+        one(&mut b, "SELECT count(*) FROM nc_catalog.triggers") == 3
+    });
+    run(&mut b, "UPDATE stock SET n = 77 WHERE id IN (10, 150, 290)");
+    assert_eq!(one(&mut b, "SELECT count(*) FROM audit WHERE now = 78"), 3);
+    assert_eq!(one(&mut b, "SELECT n FROM totals"), 3 * 78);
+    for sql in [
+        "BEGIN",
+        "UPDATE stock SET n = 99 WHERE id = 11",
+        "UPDATE stock SET n = 99 WHERE id = 291",
+    ] {
+        run(&mut b, sql);
+    }
+    assert!(b.execute("COMMIT", &[]).is_err());
+    assert_eq!(one(&mut b, "SELECT count(*) FROM stock WHERE n = 99"), 0);
+    assert_eq!(one(&mut b, "SELECT count(*) FROM audit"), 3);
     let _ = std::fs::remove_dir_all(&root);
 }
