@@ -23517,6 +23517,56 @@ has the feature), DOCS, changelog.
   engines for phones have no TLS and do not grow.  tonic (nucleus-grpc's
   tests) went to 0.13 for the same library, and rustls-pemfile with 0.12.
 
+- **A14 — a statement writes to another database** (the owner, 2026-12-27:
+  both levels, by a setting).  After A12.  Oracle (database links) and SQL
+  Server (three-part names) have both; PostgreSQL neither, but for
+  `postgres_fdw`, which commits one after the other.
+  - *one database a transaction:* `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+    `COPY` into `db.schema.table`, reading any.  Its constraints, defaults,
+    triggers and policies run there, by the role's privileges there.  The
+    transaction commits in that store alone; having written in one, it is
+    refused in another.  A routine or a view still writes in no other
+    database;
+  - *several, whole or not at all:* two-phase commit between the stores of
+    one server (Gray, 1978; Mohan, Lindsay and Obermarck, 1986, on presumed
+    abort): each store's log keeps what it has prepared, one of them the
+    decision, and a start after a crash finishes what was decided.  One
+    process: no network leaves a transaction in doubt, a crash alone does.
+    To be answered: the order the stores are opened and recovered in, a
+    deadlock through two stores, a backup, a replica or a branch taken
+    between the two commits, `DROP DATABASE`, a store restored without the
+    other.  Tried by crashes at every step in the simulator, before
+    anything else is built on it;
+  - *the setting:* how far a transaction may write: nowhere else, in one
+    other database, in several; the server's, and narrower for a database.
+    Its name and default to be shown to the owner;
+  - no `CREATE`, `ALTER` or `DROP` there.  Tables of a foreign server stay
+    as they are (§M24.5 Y4: committed just before the local transaction).
+- **A15 — other systems' tables** (the owner, 2026-12-27: the known ones).
+  After A14.  Modules, as `pg-fdw` is; each tried against the real server,
+  none written from another's source.  Reads first in each, then writes.
+  - *what they share:* the types, conditions, limits and aggregates sent
+    over in the other's SQL, each system's own quoting and collations
+    minded (what cannot be said the same way stays here);
+  - *encryption, set by one option* `tls` for all of them: `verify` (the
+    certificate checked; the default), a pin, `unverified`, `off`; the last
+    two an administrator's to write, logged as the server starts, shown in
+    `nc_catalog.foreign_servers.secured`.  A server's setting says the least
+    it takes, from anyone.  Between two nucleus servers nothing changes:
+    encrypted, or not sent (A13);
+  - *MySQL and MariaDB:* one module, their documented client protocol;
+  - *ClickHouse, Trino:* over HTTP, by `nucleus-http`;
+  - *SQL Server:* TDS, as Microsoft publishes it ([MS-TDS]); TLS from the
+    first byte (TDS 8.0) where the server has it;
+  - *Oracle, DB2 and whatever else has an ODBC driver:* a program of its
+    own, the bridge, which loads the vendor's driver, installed by whoever
+    uses it.  A driver that fails takes the bridge with it, not the
+    database, and the engine keeps `unsafe_code = "forbid"`.  Which drivers
+    and sources it opens is an administrator's to say.  How the driver
+    secures its own link the bridge cannot see: `secured` says so.
+  *Later, not in 0.5.0:* DuckDB's own file format.  It has no server;
+  Parquet files go both ways today.
+
 **B — drivers and distribution.**
 
 - **B1 — TLS in the Swift driver**, by the system's Network framework:
