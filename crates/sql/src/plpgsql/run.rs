@@ -156,7 +156,7 @@ pub(crate) fn program(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<Ar
             let key = format!("\u{3}\0{path}\0{}\0{:x}", who.user, h.finish());
             return made(txn, reg, r, key);
         }
-        false => format!("\u{3}{}\0{path}\0{}", r.object(), who.user),
+        false => crate::routines::body_key("\u{3}", r, &path, &who.user),
     };
     crate::catalog_cache::memo(txn, crate::catalog_cache::Part::Body, &key, || {
         made(txn, reg, r, key.clone())
@@ -407,8 +407,22 @@ struct Piece {
     expr: Option<(Expr, Option<DataType>)>,
     /// That calls a routine that may write.
     writes: bool,
+    /// That reads its parameters alone: it calls nothing that may read or
+    /// write, so it needs no statement of its own around it.
+    alone: bool,
     /// Where a `CALL` puts what each of the procedure's `OUT` arguments is.
     outs: Vec<Option<Slot>>,
+}
+
+/// Whether `x` reads its parameters alone ([`Piece::alone`]).
+fn by_itself(x: &Expr) -> bool {
+    let mut alone = !x.has_subquery();
+    x.walk(&mut |x| {
+        if let Expr::Call(f, _) = x {
+            alone &= f.volatility() == Volatility::Immutable && f.routine().is_none();
+        }
+    });
+    alone
 }
 
 /// A variable a piece reads, or a field of one.
@@ -808,12 +822,8 @@ pub(crate) fn fired(
     rest: Vec<Value>,
 ) -> Result<Option<Value>> {
     // (Its pieces are read for the fields of the table's rows.)
-    let key = format!(
-        "\u{3}{}\0{}\0{}\0{of}",
-        r.object(),
-        crate::schemas::current_path(),
-        crate::access::current().user
-    );
+    let (path, who) = (crate::schemas::current_path(), crate::access::current());
+    let key = crate::routines::body_key("\u{3}", r, &path, &who.user) + "\0" + of;
     let part = crate::catalog_cache::Part::Body;
     let program =
         crate::catalog_cache::memo(&*txn, part, &key, || made(&*txn, reg, r, key.clone()))?;
@@ -970,7 +980,7 @@ impl<'r> Run<'r> {
         {
             return Ok(p.clone());
         }
-        let key = format!("{}\0{}", self.program.key, s.id);
+        let key = crate::routines::numbered(&self.program.key, s.id);
         let key = match crate::triggers::has_transitions() {
             true => key + "\0\u{1}",
             false => key,
@@ -1019,6 +1029,7 @@ impl<'r> Run<'r> {
                 |(x, _): &(Expr, _)| !crate::triggers::has_transitions() || !x.has_subquery();
             expr = bound.ok().filter(kept);
         }
+        let alone = expr.as_ref().is_some_and(|(x, _)| by_itself(x));
         let mut outs = Vec::new();
         if let ast::Statement::Call { name, args } = &stmt {
             outs = frame.enter(|| self.outs(txn, name, args, &used))?;
@@ -1032,6 +1043,7 @@ impl<'r> Run<'r> {
             key: Some(key),
             expr,
             writes,
+            alone,
             outs,
         }))
     }
@@ -1111,10 +1123,14 @@ impl<'r> Run<'r> {
                 crate::routines::room(p.height)?;
                 let params = self.params(&p.used);
                 let reg = self.reg;
-                crate::routines::statement(txn, reg, |txn| {
+                let value = |txn: &mut dyn KvTxn| {
                     let ctx = Ctx::new(&*txn, reg, &params);
                     x.eval(&crate::exec::env(&Vec::new(), &ctx, None))
-                })?
+                };
+                match p.alone {
+                    true => value(txn)?,
+                    false => crate::routines::statement(txn, reg, value)?,
+                }
             }
         };
         let fields = match (x, ty) {
@@ -1269,6 +1285,7 @@ impl<'r> Run<'r> {
                 key: None,
                 expr: None,
                 writes: false,
+                alone: false,
                 outs: Vec::new(),
             };
             let mut sink = Keep::default();

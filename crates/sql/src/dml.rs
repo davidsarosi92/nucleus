@@ -1100,6 +1100,14 @@ impl Writer {
         })
     }
 
+    /// What [`Writer::new`] asks of each transaction that writes: the
+    /// definitions it was made of are still so at its commit.
+    fn validated(&self, txn: &dyn KvTxn) -> Result<()> {
+        catalog::validate_table(txn, &self.table.name)?;
+        let parts = self.partitions.iter().flat_map(|(_, parts)| parts);
+        parts.into_iter().try_for_each(|p| p.validated(txn))
+    }
+
     /// The writers its rows go to: its partitions', or itself.
     pub(crate) fn parts(&self) -> &[Writer] {
         match &self.partitions {
@@ -1472,7 +1480,7 @@ pub fn insert_source<'q>(
 /// new row and the row-level security check.
 pub struct RowBuilder {
     /// The table's writer.
-    pub writer: Writer,
+    pub writer: Arc<Writer>,
     /// The columns given, in order.
     targets: Vec<usize>,
     /// The columns not given (their defaults taken).
@@ -1567,7 +1575,8 @@ pub(crate) fn may_delete(
 impl RowBuilder {
     /// A builder of rows given `targets`' values, checked by `check` (the
     /// policies' condition for new rows).
-    pub fn new(writer: Writer, targets: Vec<usize>, check: Option<Expr>) -> Self {
+    pub fn new(writer: impl Into<Arc<Writer>>, targets: Vec<usize>, check: Option<Expr>) -> Self {
+        let writer = writer.into();
         let rest = (0..writer.table.columns.len())
             .filter(|c| !targets.contains(c))
             .collect();
@@ -1951,33 +1960,77 @@ pub fn insert(
     };
     let via = via.as_ref();
     let t = written_table(&*txn, table, via)?;
-    crate::chunk_tables::refuse(&t, "insert into")?;
-    crate::matview::refuse(&t, "insert into")?;
-    let targets = if crate::stream::is_stream(&t) {
-        // Without a column list, a stream's own columns (seq, time) are
-        // left to the commit.
-        let targets = match columns {
-            None => (2..t.columns.len()).collect(),
-            Some(_) => targets_through(&t, columns, via)?,
+    let b = InsertBound::new(
+        &*txn,
+        reg,
+        t,
+        alias,
+        columns,
+        overriding,
+        source,
+        on_conflict,
+        returning_items,
+        given,
+        via,
+    )?;
+    b.run(txn, reg, via, params)
+}
+
+/// An `INSERT` bound: what it does, but for its parameters.
+struct InsertBound {
+    writer: Arc<Writer>,
+    targets: Vec<usize>,
+    ignored: Vec<usize>,
+    plan: Plan,
+    ret: Returned,
+    upsert: Option<Upsert>,
+    check: Option<Expr>,
+}
+
+/// `RETURNING` bound: its expressions, and its columns.
+type Returned = Option<(Vec<Expr>, Vec<(String, Option<DataType>)>)>;
+
+impl InsertBound {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        txn: &dyn KvTxn,
+        reg: &Registry,
+        t: Table,
+        alias: Option<&str>,
+        columns: &Option<Vec<String>>,
+        overriding: Option<ast::Overriding>,
+        source: &ast::Query,
+        on_conflict: Option<&ast::OnConflict>,
+        returning_items: &[SelectItem],
+        given: &[GivenCte],
+        via: Option<&Through>,
+    ) -> Result<Self> {
+        crate::chunk_tables::refuse(&t, "insert into")?;
+        crate::matview::refuse(&t, "insert into")?;
+        let targets = if crate::stream::is_stream(&t) {
+            // Without a column list, a stream's own columns (seq, time) are
+            // left to the commit.
+            let targets = match columns {
+                None => (2..t.columns.len()).collect(),
+                Some(_) => targets_through(&t, columns, via)?,
+            };
+            let targets = match (via, columns) {
+                (Some(v), None) => v.targets(columns)?,
+                _ => targets,
+            };
+            crate::stream::check_insert(
+                &t,
+                &targets,
+                !returning_items.is_empty(),
+                on_conflict.is_some(),
+            )?;
+            targets
+        } else {
+            targets_through(&t, columns, via)?
         };
-        let targets = match (via, columns) {
-            (Some(v), None) => v.targets(columns)?,
-            _ => targets,
-        };
-        crate::stream::check_insert(
-            &t,
-            &targets,
-            !returning_items.is_empty(),
-            on_conflict.is_some(),
-        )?;
-        targets
-    } else {
-        targets_through(&t, columns, via)?
-    };
-    let (source, ignored) = insert_source(&*txn, &t, &targets, overriding, source)?;
-    let source = &*source;
-    let (mut rows, writer, check, ret, upsert, _op) = {
-        let ro: &dyn KvTxn = &*txn;
+        let (source, ignored) = insert_source(txn, &t, &targets, overriding, source)?;
+        let source = &*source;
+        let ro = txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         // INSERT on each target column (or the table).
@@ -2016,90 +2069,120 @@ pub fn insert(
         let check = as_writer(via, || {
             new_row_check(&binder, &t, crate::policies::Command::Insert)
         })?;
-        let set = |u: &Upsert| Some(u.update.as_ref()?.0.iter().map(|s| s.0).collect());
-        let op = match upsert.as_ref().and_then(set) {
-            Some(set) => Operation::begin(ro, reg, &t, &[Event::Insert, Event::Update], set)?,
-            None => Operation::begin(ro, reg, &t, &[Event::Insert], Vec::new())?,
-        };
-        let builder =
-            RowBuilder::new(Writer::new(ro, reg, t.clone())?, targets, check).ignoring(ignored);
-        let ctx = Ctx::new(ro, reg, params);
-        // Collected before anything is written (the source may read the
-        // table), in bounded memory.
-        let mut rows = crate::spill::Stash::new();
-        for src in exec::build(&plan, &ctx, None)? {
-            let row = builder.build_values(&ctx, src?)?;
-            if let Some(v) = via.filter(|_| !builder.bare) {
-                v.admit(&row, &ctx)?;
-            }
-            rows.push(row)?;
-        }
-        let rows = std::rc::Rc::new(rows.seal()?);
-        (rows, builder.writer, builder.check, ret, upsert, op)
-    };
-    crate::routines::settle(txn)?;
-    // A table partitioned EVERY a width: the partitions its rows need,
-    // made first (§M17 TS4).
-    let writer = if crate::partition::make_missing(
-        txn,
-        reg,
-        &writer.table,
-        rows.iter().map(|r| r.map(std::borrow::Cow::Owned)),
-    )? {
-        Writer::new(&*txn, reg, catalog::table(&*txn, &writer.table.name)?)?
-    } else {
-        writer
-    };
-    let fin = Finish {
-        check: &check,
-        via,
-        params,
-    };
-    if let Some(up) = upsert {
-        return up.run(txn, reg, &writer, &rows, ret, &fin);
+        Ok(Self {
+            writer: Arc::new(Writer::new(ro, reg, t)?),
+            targets,
+            ignored,
+            plan,
+            ret,
+            upsert,
+            check,
+        })
     }
-    let mut chunk = Vec::with_capacity(CHUNK);
-    let mut count = rows.len() as u64;
-    if writer.before(Event::Insert) {
-        let together = writer.together();
-        let mut out = crate::spill::Stash::new();
-        count = 0;
-        for r in rows.iter() {
-            let Some(row) = fin.inserted(txn, reg, &writer, r?)? else {
-                continue;
+
+    fn run(
+        &self,
+        txn: &mut dyn KvTxn,
+        reg: &Registry,
+        via: Option<&Through>,
+        params: &[Value],
+    ) -> Result<Written> {
+        let Self {
+            plan,
+            upsert,
+            check,
+            ..
+        } = self;
+        let ret = self.ret.clone();
+        let (mut rows, writer, _op) = {
+            let ro: &dyn KvTxn = &*txn;
+            let t = &self.writer.table;
+            let set = |u: &Upsert| Some(u.update.as_ref()?.0.iter().map(|s| s.0).collect());
+            let op = match upsert.as_ref().and_then(set) {
+                Some(set) => Operation::begin(ro, reg, t, &[Event::Insert, Event::Update], set)?,
+                None => Operation::begin(ro, reg, t, &[Event::Insert], Vec::new())?,
             };
-            if ret.is_some() {
-                out.push(row.clone())?;
+            let builder = RowBuilder::new(
+                Arc::clone(&self.writer),
+                self.targets.clone(),
+                check.clone(),
+            )
+            .ignoring(self.ignored.clone());
+            let ctx = Ctx::new(ro, reg, params);
+            // Collected before anything is written (the source may read the
+            // table), in bounded memory.
+            let mut rows = crate::spill::Stash::new();
+            for src in exec::build(plan, &ctx, None)? {
+                let row = builder.build_values(&ctx, src?)?;
+                if let Some(v) = via.filter(|_| !builder.bare) {
+                    v.admit(&row, &ctx)?;
+                }
+                rows.push(row)?;
             }
-            count += 1;
-            chunk.push(row);
-            if chunk.len() >= together {
-                insert_rows(txn, &writer, std::mem::take(&mut chunk))?;
+            let rows = std::rc::Rc::new(rows.seal()?);
+            (rows, builder.writer, op)
+        };
+        crate::routines::settle(txn)?;
+        // A table partitioned EVERY a width: the partitions its rows need,
+        // made first (§M17 TS4).
+        let writer = if crate::partition::make_missing(
+            txn,
+            reg,
+            &writer.table,
+            rows.iter().map(|r| r.map(std::borrow::Cow::Owned)),
+        )? {
+            let t = catalog::table(&*txn, &writer.table.name)?;
+            Arc::new(Writer::new(&*txn, reg, t)?)
+        } else {
+            writer
+        };
+        let fin = Finish { check, via, params };
+        if let Some(up) = upsert {
+            return up.run(txn, reg, &writer, &rows, ret, &fin);
+        }
+        let mut chunk = Vec::with_capacity(CHUNK);
+        let mut count = rows.len() as u64;
+        if writer.before(Event::Insert) {
+            let together = writer.together();
+            let mut out = crate::spill::Stash::new();
+            count = 0;
+            for r in rows.iter() {
+                let Some(row) = fin.inserted(txn, reg, &writer, r?)? else {
+                    continue;
+                };
+                if ret.is_some() {
+                    out.push(row.clone())?;
+                }
+                count += 1;
+                chunk.push(row);
+                if chunk.len() >= together {
+                    insert_rows(txn, &writer, std::mem::take(&mut chunk))?;
+                }
+            }
+            rows = std::rc::Rc::new(out.seal()?);
+        } else {
+            for r in rows.iter() {
+                chunk.push(r?);
+                if chunk.len() == CHUNK {
+                    insert_rows(txn, &writer, std::mem::take(&mut chunk))?;
+                }
             }
         }
-        rows = std::rc::Rc::new(out.seal()?);
-    } else {
-        for r in rows.iter() {
-            chunk.push(r?);
-            if chunk.len() == CHUNK {
-                insert_rows(txn, &writer, std::mem::take(&mut chunk))?;
+        insert_rows(txn, &writer, chunk)?;
+        let returning = match ret {
+            None => None,
+            Some((exprs, cols)) => {
+                let ctx = Ctx::new(&*txn, reg, params);
+                Some((
+                    cols,
+                    rows.iter()
+                        .map(|r| project(&exprs, &r?, &ctx))
+                        .collect::<Result<_>>()?,
+                ))
             }
-        }
+        };
+        Ok(Written { count, returning })
     }
-    insert_rows(txn, &writer, chunk)?;
-    let returning = match ret {
-        None => None,
-        Some((exprs, cols)) => {
-            let ctx = Ctx::new(&*txn, reg, params);
-            Some((
-                cols,
-                rows.iter()
-                    .map(|r| project(&exprs, &r?, &ctx))
-                    .collect::<Result<_>>()?,
-            ))
-        }
-    };
-    Ok(Written { count, returning })
 }
 
 /// Binds an `ON CONFLICT` for a statement's description (its parameters'
@@ -2823,8 +2906,45 @@ pub fn update(
             crate::chunk_tables::refuse(&t, &format!("update column \"{name}\" of"))?;
         }
     }
-    let (changes, writer, check, ret, _op) = {
-        let ro: &dyn KvTxn = &*txn;
+    let b = UpdateBound::new(
+        &*txn,
+        reg,
+        t,
+        alias,
+        assignments,
+        filter,
+        returning_items,
+        given,
+        via,
+    )?;
+    b.run(txn, reg, via, params)
+}
+
+/// An `UPDATE` of one table bound: what it does, but for its parameters.
+struct UpdateBound {
+    writer: Arc<Writer>,
+    sets: Vec<(usize, Expr)>,
+    access: Access,
+    pred: Option<Expr>,
+    /// What a row must pass to be updated, and once it is.
+    using: Option<Expr>,
+    check: Option<Expr>,
+    ret: Returned,
+}
+
+impl UpdateBound {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ro: &dyn KvTxn,
+        reg: &Registry,
+        t: Table,
+        alias: Option<&str>,
+        assignments: &[(String, ast::Expr)],
+        filter: Option<&ast::Expr>,
+        returning_items: &[SelectItem],
+        given: &[GivenCte],
+        via: Option<&Through>,
+    ) -> Result<Self> {
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         let scope = scope_of(via, &t, alias);
@@ -2837,103 +2957,130 @@ pub fn update(
                 new_row_check(&binder, &t, crate::policies::Command::Update)?,
             ))
         })?;
-        let using = shown(via, using);
-        let writer = Writer::new(ro, reg, t.clone())?;
-        let set = sets.iter().map(|s| s.0).collect();
-        let op = Operation::begin(ro, reg, &t, &[Event::Update], set)?;
-        let before = writer.before(Event::Update);
-        let ctx = Ctx::new(ro, reg, params);
-        // Each change kept as key, old row, new row — stashed, so every
-        // row is chosen before any is written, in bounded memory.
-        let mut changes = crate::spill::Stash::new();
-        // Each change is the table's (a partition's, by number).
-        for (ti, target) in writer.targets().iter().enumerate() {
-            for r in secure_rows(target, &access, using.as_ref(), pred.as_ref(), &ctx)?.into_iter()
-            {
-                let (key, old) = exec::unkeyed(r?)?;
-                let env = Env {
-                    row: &old,
-                    outer: None,
-                    ctx: &ctx,
-                };
-                let mut new = old.clone();
-                for (c, e) in &sets {
-                    new[*c] = assign(ctx.txn, e.eval(&env)?, &t, *c)?;
-                }
-                if !before {
-                    writer.complete(&mut new, &ctx)?;
-                    admit(&check, &t, &new, &ctx)?;
-                    if let Some(v) = via {
-                        v.admit(&new, &ctx)?;
+        Ok(Self {
+            using: shown(via, using),
+            writer: Arc::new(Writer::new(ro, reg, t)?),
+            sets,
+            access,
+            pred,
+            check,
+            ret,
+        })
+    }
+
+    fn run(
+        &self,
+        txn: &mut dyn KvTxn,
+        reg: &Registry,
+        via: Option<&Through>,
+        params: &[Value],
+    ) -> Result<Written> {
+        let Self {
+            writer,
+            sets,
+            access,
+            pred,
+            using,
+            check,
+            ..
+        } = self;
+        let ret = self.ret.clone();
+        let t = &writer.table;
+        let (changes, _op) = {
+            let ro: &dyn KvTxn = &*txn;
+            let set = sets.iter().map(|s| s.0).collect();
+            let op = Operation::begin(ro, reg, t, &[Event::Update], set)?;
+            let before = writer.before(Event::Update);
+            let ctx = Ctx::new(ro, reg, params);
+            // Each change kept as key, old row, new row — stashed, so every
+            // row is chosen before any is written, in bounded memory.
+            let mut changes = crate::spill::Stash::new();
+            // Each change is the table's (a partition's, by number).
+            for (ti, target) in writer.targets().iter().enumerate() {
+                for r in
+                    secure_rows(target, access, using.as_ref(), pred.as_ref(), &ctx)?.into_iter()
+                {
+                    let (key, old) = exec::unkeyed(r?)?;
+                    let env = Env {
+                        row: &old,
+                        outer: None,
+                        ctx: &ctx,
+                    };
+                    let mut new = old.clone();
+                    for (c, e) in sets {
+                        new[*c] = assign(ctx.txn, e.eval(&env)?, t, *c)?;
                     }
+                    if !before {
+                        writer.complete(&mut new, &ctx)?;
+                        admit(check, t, &new, &ctx)?;
+                        if let Some(v) = via {
+                            v.admit(&new, &ctx)?;
+                        }
+                    }
+                    let mut change = vec![Value::Int(ti as i64)];
+                    change.extend(exec::keyed(key, old));
+                    change.extend(new);
+                    changes.push(change)?;
                 }
-                let mut change = vec![Value::Int(ti as i64)];
-                change.extend(exec::keyed(key, old));
-                change.extend(new);
-                changes.push(change)?;
+            }
+            (changes.seal()?, op)
+        };
+        crate::routines::settle(txn)?;
+        let fin = Finish { check, via, params };
+        let before = writer.before(Event::Update);
+        let width = t.columns.len();
+        let mut count = changes.len() as u64;
+        let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row, Row)> {
+            let ti = table_number(&r)?;
+            let key = take_key(&mut r, 1)?;
+            r.drain(..2);
+            let new = r.split_off(width);
+            Ok((ti, key, r, new))
+        };
+        let (each, mut kept) = consume_or_keep(changes, ret.is_some() && !before);
+        let mut chunk = Vec::with_capacity(CHUNK);
+        let together = if before { writer.together() } else { CHUNK };
+        let mut out = crate::spill::Stash::new();
+        for r in each {
+            let mut r = r?;
+            if before {
+                let (ti, key, old, new) = split(r)?;
+                let Some(new) = fin.updated(txn, reg, writer, ti, &old, new)? else {
+                    count -= 1;
+                    continue;
+                };
+                r = vec![Value::Int(ti as i64)];
+                r.extend(exec::keyed(key, old));
+                r.extend(new);
+                if ret.is_some() {
+                    out.push(r.clone())?;
+                }
+            }
+            chunk.push(split(r)?);
+            if chunk.len() >= together {
+                apply_updates(txn, reg, writer, std::mem::take(&mut chunk), &fin)?;
             }
         }
-        (changes.seal()?, writer, check, ret, op)
-    };
-    crate::routines::settle(txn)?;
-    let fin = Finish {
-        check: &check,
-        via,
-        params,
-    };
-    let before = writer.before(Event::Update);
-    let width = t.columns.len();
-    let mut count = changes.len() as u64;
-    let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row, Row)> {
-        let ti = table_number(&r)?;
-        let key = take_key(&mut r, 1)?;
-        r.drain(..2);
-        let new = r.split_off(width);
-        Ok((ti, key, r, new))
-    };
-    let (each, mut kept) = consume_or_keep(changes, ret.is_some() && !before);
-    let mut chunk = Vec::with_capacity(CHUNK);
-    let together = if before { writer.together() } else { CHUNK };
-    let mut out = crate::spill::Stash::new();
-    for r in each {
-        let mut r = r?;
+        apply_updates(txn, reg, writer, chunk, &fin)?;
         if before {
-            let (ti, key, old, new) = split(r)?;
-            let Some(new) = fin.updated(txn, reg, &writer, ti, &old, new)? else {
-                count -= 1;
-                continue;
-            };
-            r = vec![Value::Int(ti as i64)];
-            r.extend(exec::keyed(key, old));
-            r.extend(new);
-            if ret.is_some() {
-                out.push(r.clone())?;
+            kept = Some(std::rc::Rc::new(out.seal()?));
+        }
+        let returning = match ret {
+            None => None,
+            Some((exprs, cols)) => {
+                let ctx = Ctx::new(&*txn, reg, params);
+                let changes = kept.ok_or_else(|| Error::internal("the rows RETURNING reads"))?;
+                Some((
+                    cols,
+                    changes
+                        .iter()
+                        .map(|r| project(&exprs, &split(r?)?.3, &ctx))
+                        .collect::<Result<_>>()?,
+                ))
             }
-        }
-        chunk.push(split(r)?);
-        if chunk.len() >= together {
-            apply_updates(txn, reg, &writer, std::mem::take(&mut chunk), &fin)?;
-        }
+        };
+        Ok(Written { count, returning })
     }
-    apply_updates(txn, reg, &writer, chunk, &fin)?;
-    if before {
-        kept = Some(std::rc::Rc::new(out.seal()?));
-    }
-    let returning = match ret {
-        None => None,
-        Some((exprs, cols)) => {
-            let ctx = Ctx::new(&*txn, reg, params);
-            let changes = kept.ok_or_else(|| Error::internal("the rows RETURNING reads"))?;
-            Some((
-                cols,
-                changes
-                    .iter()
-                    .map(|r| project(&exprs, &split(r?)?.3, &ctx))
-                    .collect::<Result<_>>()?,
-            ))
-        }
-    };
-    Ok(Written { count, returning })
 }
 
 /// Applies changes `(table number, key, old, new)` of [`Writer::targets`]:
@@ -3427,8 +3574,33 @@ pub fn delete(
             given,
         );
     }
-    let (rows, ret, targets, _op) = {
-        let ro: &dyn KvTxn = &*txn;
+    let b = DeleteBound::new(&*txn, reg, t, alias, filter, returning_items, given, via)?;
+    b.run(txn, reg, params)
+}
+
+/// A `DELETE` from one table bound: what it does, but for its parameters.
+struct DeleteBound {
+    table: Table,
+    /// The tables its rows are in: a partitioned one's partitions.
+    targets: Vec<Table>,
+    access: Access,
+    pred: Option<Expr>,
+    using: Option<Expr>,
+    ret: Returned,
+}
+
+impl DeleteBound {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ro: &dyn KvTxn,
+        reg: &Registry,
+        t: Table,
+        alias: Option<&str>,
+        filter: Option<&ast::Expr>,
+        returning_items: &[SelectItem],
+        given: &[GivenCte],
+        via: Option<&Through>,
+    ) -> Result<Self> {
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         if let Some(v) = via {
@@ -3441,121 +3613,312 @@ pub fn delete(
         let using = as_writer(via, || {
             row_policy(&binder, &t, crate::policies::Command::Delete)
         })?;
-        let using = shown(via, using);
-        let op = Operation::begin(ro, reg, &t, &[Event::Delete], Vec::new())?;
-        let mut ctx = Ctx::new(ro, reg, params);
-        // Only the rows' keys wanted: found so.
-        if ret.is_none()
-            && using.is_none()
-            && triggers::armed(ro, reg, &t)?.is_none()
-            && deletes_by_key(ro, &t)?
-            && let Some(keys) = matching_keys(&t, &access, pred.as_ref(), &mut ctx)?
+        Ok(Self {
+            using: shown(via, using),
+            // A partitioned table's rows are its partitions'.
+            targets: match &t.partition_by {
+                None => vec![t.clone()],
+                Some(_) => crate::partition::partitions(ro, &t)?,
+            },
+            table: t,
+            access,
+            pred,
+            ret,
+        })
+    }
+
+    fn run(&self, txn: &mut dyn KvTxn, reg: &Registry, params: &[Value]) -> Result<Written> {
+        let Self {
+            table: t,
+            targets,
+            access,
+            pred,
+            using,
+            ..
+        } = self;
+        let ret = self.ret.clone();
+        let (rows, _op) = {
+            let ro: &dyn KvTxn = &*txn;
+            let op = Operation::begin(ro, reg, t, &[Event::Delete], Vec::new())?;
+            let mut ctx = Ctx::new(ro, reg, params);
+            // Only the rows' keys wanted: found so.
+            if ret.is_none()
+                && using.is_none()
+                && triggers::armed(ro, reg, t)?.is_none()
+                && deletes_by_key(ro, t)?
+                && let Some(keys) = matching_keys(t, access, pred.as_ref(), &mut ctx)?
+            {
+                let count = keys.len() as u64;
+                crate::routines::settle(txn)?;
+                let mut chunk = Vec::with_capacity(CHUNK);
+                for r in keys {
+                    chunk.push(take_key(&mut r?, 0)?);
+                    if chunk.len() == CHUNK {
+                        delete_keys(txn, t, &mut chunk)?;
+                    }
+                }
+                delete_keys(txn, t, &mut chunk)?;
+                return Ok(Written {
+                    count,
+                    returning: None,
+                });
+            }
+            let ctx = ctx;
+            // One table: its rows as found (each its key, then its values);
+            // partitions': each also with its partition's number first.
+            let rows = if let [target] = &targets[..] {
+                secure_rows(target, access, using.as_ref(), pred.as_ref(), &ctx)?
+            } else {
+                let mut rows = crate::spill::Stash::new();
+                for (ti, target) in targets.iter().enumerate() {
+                    for r in secure_rows(target, access, using.as_ref(), pred.as_ref(), &ctx)?
+                        .into_iter()
+                    {
+                        let mut row = vec![Value::Int(ti as i64)];
+                        row.extend(r?);
+                        rows.push(row)?;
+                    }
+                }
+                rows.seal()?
+            };
+            (rows, op)
+        };
+        crate::routines::settle(txn)?;
+        let on: Vec<Option<Arc<OnTable>>> = targets
+            .iter()
+            .map(|t| triggers::armed(&*txn, reg, t))
+            .collect::<Result<_>>()?;
+        let armed = || on.iter().flatten().filter(|on| on.before(Event::Delete));
+        let before = armed().next().is_some();
+        let together = armed().map(|on| on.together()).min().unwrap_or(CHUNK);
+        let mut count = rows.len() as u64;
+        let one = targets.len() == 1;
+        let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row)> {
+            let (ti, at) = if one { (0, 0) } else { (table_number(&r)?, 1) };
+            let key = take_key(&mut r, at)?;
+            r.drain(..=at);
+            Ok((ti, key, r))
+        };
+        let mut by: Vec<Vec<(Vec<u8>, Row)>> = vec![Vec::new(); targets.len()];
+        let flush = |txn: &mut dyn KvTxn, by: &mut Vec<Vec<(Vec<u8>, Row)>>| -> Result<()> {
+            for (target, chunk) in targets.iter().zip(by.iter_mut()) {
+                if !chunk.is_empty() {
+                    crate::routines::untouched(target, chunk.iter().map(|(k, _)| &k[..]))?;
+                    delete_rows(txn, reg, target, chunk)?;
+                    chunk.clear();
+                }
+            }
+            Ok(())
+        };
+        let (each, mut kept) = consume_or_keep(rows, ret.is_some() && !before);
+        let mut out = crate::spill::Stash::new();
+        let mut n = 0;
+        for r in each {
+            let r = r?;
+            let again = (before && ret.is_some()).then(|| r.clone());
+            let (ti, key, row) = split(r)?;
+            if before && !may_delete(txn, reg, on[ti].as_ref(), &row)? {
+                count -= 1;
+                continue;
+            }
+            if let Some(r) = again {
+                out.push(r)?;
+            }
+            by[ti].push((key, row));
+            n += 1;
+            if n % together == 0 {
+                flush(txn, &mut by)?;
+            }
+        }
+        flush(txn, &mut by)?;
+        if before {
+            kept = Some(std::rc::Rc::new(out.seal()?));
+        }
+        let returning = match ret {
+            None => None,
+            Some((exprs, cols)) => {
+                let ctx = Ctx::new(&*txn, reg, params);
+                let rows = kept.ok_or_else(|| Error::internal("the rows RETURNING reads"))?;
+                Some((
+                    cols,
+                    rows.iter()
+                        .map(|r| project(&exprs, &split(r?)?.2, &ctx))
+                        .collect::<Result<_>>()?,
+                ))
+            }
+        };
+        Ok(Written { count, returning })
+    }
+}
+
+/// A write bound, checked and planned: what a session keeps of it by its
+/// text while the catalog holds ([`crate::catalog_cache`]), as it keeps a
+/// query's plan (gh #74: a routine's `INSERT` spent four fifths of its
+/// time binding the same again).
+pub(crate) struct KeptWrite {
+    /// The statement (an entry is used for the same one only).
+    stmt: ast::Statement,
+    /// `None`: it is bound each time (through a view, by other tables'
+    /// rows, a table whose definition is being changed, …).
+    bound: Option<OneTable>,
+    /// The tables its privilege checks looked at.
+    touched: Vec<String>,
+}
+
+enum OneTable {
+    Insert(Box<InsertBound>),
+    Update(Box<UpdateBound>),
+    Delete(Box<DeleteBound>),
+}
+
+impl KeptWrite {
+    /// `stmt`, kept by `text`.
+    pub(crate) fn of(
+        txn: &dyn KvTxn,
+        reg: &Registry,
+        stmt: &ast::Statement,
+        text: &str,
+    ) -> Result<Arc<Self>> {
+        crate::catalog_cache::memo_fitting(
+            txn,
+            crate::catalog_cache::Part::Write,
+            text,
+            |k: &Arc<Self>| k.stmt == *stmt,
+            || {
+                let before = crate::audit::noted();
+                let (bound, once) = crate::matview::binding(|| OneTable::bind(txn, reg, stmt));
+                let mut touched = crate::audit::noted();
+                touched.retain(|t| !before.contains(t));
+                Ok(Arc::new(Self {
+                    stmt: stmt.clone(),
+                    bound: bound?.filter(|_| !once),
+                    touched: touched.into_iter().collect(),
+                }))
+            },
+        )
+    }
+
+    /// Runs it (`None`: it is to be bound).
+    pub(crate) fn run(
+        &self,
+        txn: &mut dyn KvTxn,
+        reg: &Registry,
+        params: &[Value],
+    ) -> Result<Option<Written>> {
+        let Some(bound) = &self.bound else {
+            return Ok(None);
+        };
+        // What its checks looked at (for the audit log).
+        for t in &self.touched {
+            crate::audit::touched(t);
+        }
+        match bound {
+            OneTable::Insert(b) => {
+                b.writer.validated(&*txn)?;
+                b.run(txn, reg, None, params)
+            }
+            OneTable::Update(b) => {
+                b.writer.validated(&*txn)?;
+                b.run(txn, reg, None, params)
+            }
+            OneTable::Delete(b) => b.run(txn, reg, params),
+        }
+        .map(Some)
+    }
+}
+
+impl OneTable {
+    fn bind(txn: &dyn KvTxn, reg: &Registry, stmt: &ast::Statement) -> Result<Option<Self>> {
+        use ast::Statement::{Delete, Insert, Update};
+        let table = match stmt {
+            Insert { table, .. } => table,
+            Update { table, from, .. } if from.is_empty() => table,
+            Delete { table, using, .. } if using.is_empty() => table,
+            _ => return Ok(None),
+        };
+        // (No table: a view, a foreign table, or an error to be said.)
+        let Some(t) = catalog::get_table(txn, table)? else {
+            return Ok(None);
+        };
+        if t.converting.is_some()
+            || !t.building.is_empty()
+            || !t.validating.is_empty()
+            || t.collection
+            || t.materialized.is_some()
+            || crate::stream::is_stream(&t)
+            || crate::embedding::columns_of(&t).next().is_some()
         {
-            let count = keys.len() as u64;
-            crate::routines::settle(txn)?;
-            let mut chunk = Vec::with_capacity(CHUNK);
-            for r in keys {
-                chunk.push(take_key(&mut r?, 0)?);
-                if chunk.len() == CHUNK {
-                    delete_keys(txn, &t, &mut chunk)?;
+            return Ok(None);
+        }
+        Ok(Some(match stmt {
+            Insert {
+                alias,
+                columns,
+                overriding,
+                source,
+                on_conflict,
+                returning,
+                ..
+            } => Self::Insert(Box::new(InsertBound::new(
+                txn,
+                reg,
+                t,
+                alias.as_deref(),
+                columns,
+                *overriding,
+                source,
+                on_conflict.as_deref(),
+                returning,
+                &[],
+                None,
+            )?)),
+            Update {
+                alias,
+                assignments,
+                filter,
+                returning,
+                ..
+            } => {
+                for (name, _) in assignments {
+                    if let Some(c) = t.column(name)
+                        && crate::chunk_tables::derives(&t, c)
+                    {
+                        return Ok(None);
+                    }
                 }
+                Self::Update(Box::new(UpdateBound::new(
+                    txn,
+                    reg,
+                    t,
+                    alias.as_deref(),
+                    assignments,
+                    filter.as_ref(),
+                    returning,
+                    &[],
+                    None,
+                )?))
             }
-            delete_keys(txn, &t, &mut chunk)?;
-            return Ok(Written {
-                count,
-                returning: None,
-            });
-        }
-        let ctx = ctx;
-        // A partitioned table's rows are its partitions'.
-        let targets: Vec<Table> = match &t.partition_by {
-            None => vec![t.clone()],
-            Some(_) => crate::partition::partitions(ro, &t)?,
-        };
-        // One table: its rows as found (each its key, then its values);
-        // partitions': each also with its partition's number first.
-        let rows = if let [target] = &targets[..] {
-            secure_rows(target, &access, using.as_ref(), pred.as_ref(), &ctx)?
-        } else {
-            let mut rows = crate::spill::Stash::new();
-            for (ti, target) in targets.iter().enumerate() {
-                for r in
-                    secure_rows(target, &access, using.as_ref(), pred.as_ref(), &ctx)?.into_iter()
-                {
-                    let mut row = vec![Value::Int(ti as i64)];
-                    row.extend(r?);
-                    rows.push(row)?;
-                }
+            Delete {
+                alias,
+                filter,
+                returning,
+                ..
+            } => {
+                crate::chunk_tables::refuse(&t, "delete from")?;
+                Self::Delete(Box::new(DeleteBound::new(
+                    txn,
+                    reg,
+                    t,
+                    alias.as_deref(),
+                    filter.as_ref(),
+                    returning,
+                    &[],
+                    None,
+                )?))
             }
-            rows.seal()?
-        };
-        (rows, ret, targets, op)
-    };
-    crate::routines::settle(txn)?;
-    let on: Vec<Option<Arc<OnTable>>> = targets
-        .iter()
-        .map(|t| triggers::armed(&*txn, reg, t))
-        .collect::<Result<_>>()?;
-    let armed = || on.iter().flatten().filter(|on| on.before(Event::Delete));
-    let before = armed().next().is_some();
-    let together = armed().map(|on| on.together()).min().unwrap_or(CHUNK);
-    let mut count = rows.len() as u64;
-    let one = targets.len() == 1;
-    let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row)> {
-        let (ti, at) = if one { (0, 0) } else { (table_number(&r)?, 1) };
-        let key = take_key(&mut r, at)?;
-        r.drain(..=at);
-        Ok((ti, key, r))
-    };
-    let mut by: Vec<Vec<(Vec<u8>, Row)>> = vec![Vec::new(); targets.len()];
-    let flush = |txn: &mut dyn KvTxn, by: &mut Vec<Vec<(Vec<u8>, Row)>>| -> Result<()> {
-        for (target, chunk) in targets.iter().zip(by.iter_mut()) {
-            if !chunk.is_empty() {
-                crate::routines::untouched(target, chunk.iter().map(|(k, _)| &k[..]))?;
-                delete_rows(txn, reg, target, chunk)?;
-                chunk.clear();
-            }
-        }
-        Ok(())
-    };
-    let (each, mut kept) = consume_or_keep(rows, ret.is_some() && !before);
-    let mut out = crate::spill::Stash::new();
-    let mut n = 0;
-    for r in each {
-        let r = r?;
-        let again = (before && ret.is_some()).then(|| r.clone());
-        let (ti, key, row) = split(r)?;
-        if before && !may_delete(txn, reg, on[ti].as_ref(), &row)? {
-            count -= 1;
-            continue;
-        }
-        if let Some(r) = again {
-            out.push(r)?;
-        }
-        by[ti].push((key, row));
-        n += 1;
-        if n % together == 0 {
-            flush(txn, &mut by)?;
-        }
+            _ => return Ok(None),
+        }))
     }
-    flush(txn, &mut by)?;
-    if before {
-        kept = Some(std::rc::Rc::new(out.seal()?));
-    }
-    let returning = match ret {
-        None => None,
-        Some((exprs, cols)) => {
-            let ctx = Ctx::new(&*txn, reg, params);
-            let rows = kept.ok_or_else(|| Error::internal("the rows RETURNING reads"))?;
-            Some((
-                cols,
-                rows.iter()
-                    .map(|r| project(&exprs, &split(r?)?.2, &ctx))
-                    .collect::<Result<_>>()?,
-            ))
-        }
-    };
-    Ok(Written { count, returning })
 }
 
 /// Whether a `DELETE` from `t` needs no more of a row than its key: a

@@ -1935,6 +1935,51 @@ fn early_passes(
     early.iter().all(|c| !matches!(c.holds(&e), Ok(false)))
 }
 
+/// Whether `access` is a value for each column of `table`'s primary key: a
+/// row at most, kept under that key alone.
+pub(crate) fn by_whole_key(table: &Table, access: &Access) -> bool {
+    matches!(
+        access,
+        Access::Key {
+            index: None,
+            prefix,
+            any,
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            marked: None,
+            ..
+        } if any.is_empty()
+            && !prefix.is_empty()
+            && prefix.len() == table.primary_key.len()
+            && table.storage == crate::storage::ROW
+    )
+}
+
+/// The row under `ranges`, [`by_whole_key`]'s, where that key is one
+/// (`None`: they are to be scanned).
+#[allow(clippy::type_complexity)]
+fn one_row(
+    table: &Table,
+    access: &Access,
+    ranges: &[KeyRange],
+    exact: bool,
+    ctx: &Ctx,
+    wanted: Option<&[bool]>,
+) -> Result<Option<Option<(Vec<u8>, Row)>>> {
+    let [(key, ..)] = ranges else {
+        return Ok(None);
+    };
+    if !exact || ctx.validated || ctx.txn.takes_fragments() || !by_whole_key(table, access) {
+        return Ok(None);
+    }
+    let mut labels = crate::enums::Labels::default();
+    let row = crate::storage::of(table)?.get(ctx.txn, table, key, wanted, &mut labels)?;
+    if row.is_some() {
+        crate::budget::charge_scan()?;
+    }
+    Ok(Some(row.map(|r| (key.clone(), r))))
+}
+
 /// A table's rows through an access path, with each row's primary key.
 pub fn scan<'a>(
     table: &'a Table,
@@ -1957,9 +2002,12 @@ fn scan_where<'a>(
     filter: Option<&Expr>,
     keys: &[(usize, std::sync::Arc<crate::keyfilter::KeyFilter>)],
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((mut ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
+    let Some((mut ranges, exact)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    if let Some(row) = one_row(table, access, &ranges, exact, ctx, wanted)? {
+        return Ok(Box::new(row.map(Ok).into_iter()));
+    }
     // A multi-valued condition out of the filter: checked here, on the
     // rows of entries that do not answer it (gh #22).
     let marked = access.marked();
@@ -2036,9 +2084,12 @@ pub fn scan_some<'a>(
     outer: Option<&'a Env<'a>>,
     wanted: Option<&'a [bool]>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((mut ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
+    let Some((mut ranges, exact)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    if let Some(row) = one_row(table, access, &ranges, exact, ctx, wanted)? {
+        return Ok(Box::new(row.map(Ok).into_iter()));
+    }
     if access.is_backward() {
         ranges.reverse();
         return in_turn(ranges, move |(start, end, index)| {
@@ -3109,7 +3160,7 @@ fn matching_stash_vectorized(
     filter: Option<&Expr>,
     ctx: &Ctx,
 ) -> Result<Option<crate::spill::Stored>> {
-    if table.primary_key.is_empty() {
+    if table.primary_key.is_empty() || by_whole_key(table, access) {
         return Ok(None);
     }
     let plan = Plan::Scan {

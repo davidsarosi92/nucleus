@@ -4113,6 +4113,17 @@ pub(crate) fn modify(
     {
         return crate::beside_write::modify(txn, reg, database, statement, params, given);
     }
+    // Bound once: kept by its text once the text came again.  (A write
+    // given CTEs' rows has none; what a trigger is given is that run's.)
+    let text = crate::catalog_cache::statement_text()
+        .filter(|_| given.is_empty() && !crate::triggers::has_transitions())
+        .filter(|t| crate::catalog_cache::admits(crate::catalog_cache::Part::Write, t));
+    if let Some(text) = text {
+        let kept = dml::KeptWrite::of(&*txn, reg, stmt, &text)?;
+        if let Some(w) = kept.run(txn, reg, params)? {
+            return Ok(w);
+        }
+    }
     if let Some(w) = crate::foreign_write::modify(txn, reg, stmt, params, given)? {
         return Ok(w);
     }

@@ -171,6 +171,32 @@ struct Shared {
     writes_until: AtomicU64,
 }
 
+/// The key ranges watched ([`Engine::watch`]), and the keys they all lie
+/// between: what most transactions' writes are held against alone.
+#[derive(Default)]
+struct Watched {
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    low: Vec<u8>,
+    high: Vec<u8>,
+}
+
+impl Watched {
+    /// Adds a range; whether it was not there.
+    fn add(&mut self, start: &[u8], end: &[u8]) -> bool {
+        if self.ranges.iter().any(|(s, e)| s == start && e == end) {
+            return false;
+        }
+        if self.ranges.is_empty() || start < self.low.as_slice() {
+            self.low = start.to_vec();
+        }
+        if end > self.high.as_slice() {
+            self.high = end.to_vec();
+        }
+        self.ranges.push((start.to_vec(), end.to_vec()));
+        true
+    }
+}
+
 type Registry = Arc<Shared>;
 
 pub(crate) struct Inner {
@@ -251,7 +277,7 @@ pub(crate) struct Inner {
     /// Key ranges watched ([`Engine::watch`]), `[start, end)`: a commit
     /// writing into one raises `watched_at`.  Changed under the commit
     /// lock (taken first).
-    watched: RwLock<Vec<(Vec<u8>, Vec<u8>)>>,
+    watched: RwLock<Watched>,
     /// The highest commit timestamp that wrote into a watched range (or
     /// at which a range began to be watched) — raised under the commit
     /// lock before the commit is visible.
@@ -1340,7 +1366,7 @@ impl Engine {
                 preparing: AtomicUsize::new(0),
                 doubts: Mutex::new(BTreeMap::new()),
                 unlogged: Mutex::new(Vec::new()),
-                watched: RwLock::new(Vec::new()),
+                watched: RwLock::default(),
                 watched_at: AtomicU64::new(recovery.meta),
                 mirrors: RwLock::new(Arc::new(Vec::new())),
                 stream_last: Mutex::new(HashMap::new()),
@@ -1592,8 +1618,7 @@ impl Engine {
     pub fn watch(&self, start: &[u8], end: &[u8]) {
         let last = lock(&self.inner.commit);
         let mut watched = write(&self.inner.watched);
-        if !watched.iter().any(|(s, e)| s == start && e == end) {
-            watched.push((start.to_vec(), end.to_vec()));
+        if watched.add(start, end) {
             // What was derived before is not known to be current.
             self.inner.watched_at.fetch_max(*last, Ordering::SeqCst);
         }
@@ -4456,17 +4481,14 @@ impl Transaction {
         // between the first watched key and the last (the catalog's): one
         // look says so, whatever the number of ranges and of writes.
         if self.spans.ranges.is_empty() && self.fresh.is_empty() {
-            let Some(low) = watched.iter().map(|(s, _)| s).min() else {
-                return false;
-            };
-            let high = watched.iter().map(|(_, e)| e).max().unwrap_or(low);
+            let Watched { low, high, .. } = &*watched;
             if self.writes.first_key().is_none_or(|k| k >= high)
                 || self.writes.last_key().is_none_or(|k| k < low)
             {
                 return false;
             }
         }
-        watched.iter().any(|(s, e)| self.writes_in(s, e))
+        (watched.ranges.iter()).any(|(s, e)| self.writes_in(s, e))
     }
 
     /// Whether this transaction writes a key in `[s, e)`: one of its

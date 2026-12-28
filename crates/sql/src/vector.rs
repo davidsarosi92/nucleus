@@ -3754,7 +3754,7 @@ pub fn rows_spare<'a>(
     outer: Option<&'a Env<'a>>,
     spare: usize,
 ) -> Result<Option<Rows<'a>>> {
-    if outer.is_some() && looks_up(plan) {
+    if outer.is_some() && looks_up(plan) || reads_one(plan) {
         return Ok(None);
     }
     let tables = prepare(plan, ctx, outer)?;
@@ -3788,6 +3788,14 @@ pub fn rows_spare<'a>(
         err: None,
         done: false,
     })))
+}
+
+/// Whether `plan` is a chain over a scan that reads one row at most, by its
+/// whole key: got, not scanned, by the row path (gh #74).
+fn reads_one(plan: &Plan) -> bool {
+    chain(plan, None).is_some_and(|(scan, _)| {
+        matches!(scan, Plan::Scan { table, access, .. } if crate::exec::by_whole_key(table, access))
+    })
 }
 
 /// Whether `plan` is a chain over a scan by key values read from the row

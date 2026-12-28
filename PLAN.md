@@ -25995,3 +25995,34 @@ has the feature), DOCS, changelog.
   0.03 at 100,000.
   *Open*: only a row's changed columns sent, and shapes past 100,000 rows
   with the first copy in parts.
+- **2026-12-28** — **0.5.2: gh #74, statements run again in a routine.**
+  A profile of the `INSERT` loop: four fifths of it bound, checked and
+  planned the same statement again.  Taken: what is kept for a query's
+  plan, for writes too (PostgreSQL keeps a routine's plans of all kinds
+  for the session, by its documentation of PL/pgSQL's plan caching;
+  nucleus's key is the text and its validity the catalog's watch); a row
+  by its whole key got, not scanned by a pipeline (set up for one row it
+  was a third of the read); a routine's keys put together, not formatted
+  (a fifth of a call); no level of its own for an expression that calls
+  nothing that reads or writes; the watched ranges' two ends kept, not
+  looked for at each lookup.  Not needed: a flag kept as a watched key is
+  written.  Measured in the process, medians of 7, before and after run in
+  turn on a busy machine (ms):
+
+  | | before | after | PostgreSQL 18, as in #74 |
+  |---|---:|---:|---:|
+  | 50,000 calls of a SQL function by key | 165 | 104 | 67 |
+  | 20,000 `LATERAL` calls | 74 | 49 | 31 |
+  | 50,000 `SELECT … INTO` by key | 136 | 83 | 66 |
+  | 20,000 `UPDATE` by key | 285 | 86 | 84 |
+  | 20,000 `INSERT` | 178 | 67 | 38 |
+  | 20,000 `DELETE` by key | 200 | 86 | – |
+  | 120,000 calls of a PL/pgSQL function | 137 | 111 | 18 |
+  | 1,000,000 × `s := s + i` | 166 | 131 | 32 |
+
+  *Checked*: 30 seeds of 220 random writes and changes of columns,
+  defaults, checks, indexes, triggers, policies, rights, roles and
+  partitions, by two sessions: the same as with each write bound anew; a
+  definition changed by another before the commit ends it.
+  *Open*: a PL/pgSQL call and expression are still four to six times
+  PostgreSQL's: a `Run` made a call, a `Ctx` an expression.

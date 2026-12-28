@@ -1518,11 +1518,42 @@ struct Body {
     key: String,
 }
 
+/// What a body of `r` read under `path` by `user` is kept by.  (Made at
+/// each call: put together, not formatted.)
+pub(crate) fn body_key(of: &str, r: &Routine, path: &str, user: &str) -> String {
+    let mut key = String::with_capacity(r.name.len() + path.len() + user.len() + 16);
+    key.push_str(of);
+    key.push_str(&r.name);
+    key.push(OBJECT);
+    push_number(&mut key, r.number as usize);
+    for part in [path, user] {
+        key.push('\0');
+        key.push_str(part);
+    }
+    key
+}
+
+/// The key of the `n`th piece of the body kept by `key`.
+pub(crate) fn numbered(key: &str, n: usize) -> String {
+    let mut out = String::with_capacity(key.len() + 32);
+    out.push_str(key);
+    out.push('\0');
+    push_number(&mut out, n);
+    out
+}
+
+fn push_number(to: &mut String, n: usize) {
+    if n >= 10 {
+        push_number(to, n / 10);
+    }
+    to.push(char::from(b'0' + (n % 10) as u8));
+}
+
 /// The body of `r`, its names looked up by the path in force.
 fn body(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<Arc<Body>> {
     let who = crate::access::current();
     let path = crate::schemas::current_path();
-    let key = format!("\u{2}{}\0{path}\0{}", r.object(), who.user);
+    let key = body_key("\u{2}", r, &path, &who.user);
     crate::catalog_cache::memo(txn, crate::catalog_cache::Part::Body, &key, || {
         let given = who
             .settings
@@ -1746,7 +1777,7 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
                             .with_hint("Declare it VOLATILE."));
                         }
                         let mut sink = Collect::default();
-                        let key = format!("{}\0{i}", b.key);
+                        let key = numbered(&b.key, i);
                         let out = crate::catalog_cache::with_text(s, Some(&key), || {
                             crate::session::execute(txn, reg, s, args, &mut sink)
                         })?;

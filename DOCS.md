@@ -4994,9 +4994,23 @@ serves an equal one only; a kept plan replays the tables its privilege
 checks looked at (`audit_tables`).  A text is kept the second time it
 comes (its hash remembered the first, up to 4 096), at most 512 of them,
 all dropped past that; the cache empties when the session's identity
-changes (`SET ROLE`, a login).  Only the statement a session runs is
-kept by its text (`catalog_cache::with_text`), not those a function runs
-inside it.
+changes (`SET ROLE`, a login).  A statement of a
+routine's body is kept by the body's key and its number there
+(`catalog_cache::with_text`).
+
+**A write is kept bound the same way** (`dml::KeptWrite`, gh #74): an
+`INSERT`, `UPDATE` or `DELETE` of one table, by its text — its plan or
+access path, its `SET` list, `RETURNING`, the policies' conditions and the
+table's writer.  Each run asks again only what is its transaction's: that
+the table's definition is still so at its commit.  Bound each time as
+before: a write through a view, by other tables' rows (`FROM`, `USING`,
+`MERGE`), given a `WITH`'s rows, to a stream, a collection or a foreign
+table, a table with an embedding column, one whose definition is being
+changed online, and one in a trigger that reads transition tables.
+
+**A row by its whole primary key** (`exec::by_whole_key`) is got from the
+store row by row, no pipeline set up for it: a table stored in rows, a
+value given for each column of the key.
 
 **A read by key is kept by its shape** (`shape::by_key`, PLAN.md §M14.33
 R2): a key inline makes every text new, so such a read was bound and

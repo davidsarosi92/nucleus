@@ -97,6 +97,9 @@ pub(crate) enum Part {
     Roles,
     /// A query's plan, by its text ([`statement_text`]).
     Plan,
+    /// An `INSERT`, `UPDATE` or `DELETE` bound, by its text
+    /// (`crate::dml::KeptWrite`).
+    Write,
     /// A statement's parameter types and result columns, by its text.
     Describe,
     /// What a table's writer binds of its definition, by the table's
@@ -121,8 +124,9 @@ pub struct CatalogCache {
     /// What was read of the catalog, by part and name (a map a part, so
     /// a name is looked up as it is borrowed: no key built a lookup).
     entries: HashMap<Part, HashMap<String, Box<dyn Any + Send>>>,
-    /// Plans and descriptions, by their statements' texts.
+    /// Plans, writes bound and descriptions, by their statements' texts.
     plans: ByText,
+    writes: ByText,
     descriptions: ByText,
 }
 
@@ -131,6 +135,7 @@ impl CatalogCache {
     fn by_text(&mut self, part: Part) -> Option<&mut ByText> {
         match part {
             Part::Plan => Some(&mut self.plans),
+            Part::Write => Some(&mut self.writes),
             Part::Describe => Some(&mut self.descriptions),
             _ => None,
         }
@@ -139,6 +144,7 @@ impl CatalogCache {
     fn get(&mut self, part: Part, name: &str) -> Option<&(dyn Any + Send)> {
         match part {
             Part::Plan => self.plans.get(name),
+            Part::Write => self.writes.get(name),
             Part::Describe => self.descriptions.get(name),
             _ => self.entries.get(&part).and_then(|e| e.get(name)),
         }
@@ -181,6 +187,7 @@ impl CatalogCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.plans.clear();
+        self.writes.clear();
         self.descriptions.clear();
     }
 }
@@ -192,15 +199,18 @@ thread_local! {
 }
 
 /// Runs `f` (the statement `stmt`'s execution) with its text known to
-/// [`statement_text`] — a query's: its plan is kept by it.
+/// [`statement_text`] — a query's or a write's: its plan is kept by it.
 pub(crate) fn with_text<T>(
     stmt: &crate::ast::Statement,
     text: Option<&str>,
     f: impl FnOnce() -> T,
 ) -> T {
     let text = text.filter(|_| {
-        use crate::ast::Statement::{Locking, Query};
-        matches!(stmt, Query(_) | Locking(_))
+        use crate::ast::Statement::{Delete, Insert, Locking, Query, Update};
+        matches!(
+            stmt,
+            Query(_) | Locking(_) | Insert { .. } | Update { .. } | Delete { .. }
+        )
     });
     let before = TEXT.with(|t| t.replace(text.map(str::to_string)));
     let out = f();

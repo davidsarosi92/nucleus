@@ -10,6 +10,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Faster: an `INSERT`, `UPDATE` or `DELETE` that comes again by the same
+  text — in a routine, or prepared — is bound once, as a query's plan is
+  kept; a row read by its whole primary key is fetched, not scanned; a call
+  of a PL/pgSQL function and an expression in one cost less.  A loop in
+  `DO` of 20,000 `UPDATE`s by key: 285 → 85 ms, `INSERT`s 178 → 67,
+  `DELETE`s 200 → 86, 50,000 `SELECT … INTO` 138 → 83 (gh #74).
+
 ## 0.5.1 — 2026-12-28 (preview)
 
 - The .NET driver's package is `NucleusDB.Data` (0.5.0's notes call it
