@@ -1857,10 +1857,15 @@ impl Node {
     /// driver taken for silent — paused, cut off, its node killed — so
     /// the next ask goes elsewhere ([`time_at`](Self::time_at)) rather
     /// than waiting out the heartbeats that would show it (three, 1.5 s
-    /// on a server).  (Its own driver is asked here, as ever.)
-    pub fn time_unanswered(&mut self) {
-        if self.driver.is_none() {
-            self.driver_silent = self.driver_silent.or_else(|| self.driver_at());
+    /// on a server).  Only if one of the unanswered was sent to it
+    /// (`asked`: where they were): a driver just heard of, not asked yet,
+    /// is asked next, not passed over (found by Jepsen's kills: each time
+    /// a heartbeat found the driver, the requests out — sent before that —
+    /// had it taken for silent, and no login got its timestamp).  (Its own
+    /// driver is asked here, as ever.)
+    pub fn time_unanswered(&mut self, asked: &[NodeId]) {
+        if self.driver.is_none() && self.driver_silent.is_none() {
+            self.driver_silent = self.driver_at().filter(|d| asked.contains(d));
         }
     }
 
@@ -1871,17 +1876,15 @@ impl Node {
     /// never answered), else the system range's leader if another, else
     /// another node it knows — which answers where the driver is (its
     /// answer, [`Control::NotDriver`], ends the silence: asked there
-    /// next, even the same).
+    /// next, even the same).  No driver known at all: the others in turn
+    /// too, not the next heartbeat waited for.
     fn time_at(&mut self) -> Option<NodeId> {
-        let Some(silent) = self.driver_silent else {
-            return self.driver_at();
-        };
+        let silent = self.driver_silent;
         if let Some(d) = self.driver_at()
-            && d != silent
+            && Some(d) != silent
         {
             return Some(d);
         }
-        let silent = Some(silent);
         let me = self.id();
         if let Some(l) = self.groups.raft(SYSTEM).and_then(Raft::leader)
             && l != me
@@ -2549,6 +2552,7 @@ impl Node {
             Control::Timestamps { id, first, count } => {
                 // (The driver, answering.)
                 self.driver_hint = Some(from);
+                self.unanswered = 0;
                 self.driver_silent = None;
                 self.events.push(Event::Timestamps { id, first, count });
                 Vec::new()
@@ -2559,8 +2563,23 @@ impl Node {
                 {
                     self.addresses.insert(*h, address.clone());
                 }
-                self.driver_hint = hint.map(|h| h.0);
-                self.driver_silent = None;
+                match hint {
+                    Some((h, _)) => {
+                        self.driver_hint = Some(h);
+                        self.driver_silent = None;
+                    }
+                    // It is not the driver and knows none (a node without
+                    // a member of the system range): that says something
+                    // of itself only — what another told stands.
+                    None => {
+                        if self.driver_hint == Some(from) {
+                            self.driver_hint = None;
+                        }
+                        if self.driver_silent == Some(from) {
+                            self.driver_silent = None;
+                        }
+                    }
+                }
                 Vec::new()
             }
         }
@@ -2763,6 +2782,89 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::TooOld { why: w } if *w == why))
         );
+    }
+
+    /// A node without a member of the system range goes on asking the
+    /// driver it heard of for timestamps: not passed over before it was
+    /// asked, not forgotten because another node knows none; one asked in
+    /// vain is, and with none known the others are asked in turn (found
+    /// by Jepsen's kills: a node got no timestamps, its logins no answer,
+    /// for minutes after another was killed).
+    #[test]
+    fn a_driver_heard_of_is_asked_for_timestamps() {
+        let fs = SimFs::new(1);
+        let store =
+            LogStore::open(Arc::new(fs.clone()), Path::new("/raft"), 1 << 20).expect("opens");
+        let platform = Arc::new(SimPlatform::with_fs(1, fs.clone()));
+        let db = Database::open_on(platform, Path::new("/db"), nucleus_kv::Options::default())
+            .expect("opens");
+        let mut cfg = Config::new(1, &[]);
+        let groups = MultiNode::new(1, store, cfg.election_ticks, false);
+        cfg.voters = Vec::new();
+        let setup = Setup {
+            config: cfg,
+            initial: Vec::new(),
+            compact_every: u64::MAX,
+            quiescence: false,
+            keep_history: false,
+            system_records: Vec::new(),
+            timing: Timing::default(),
+            address: Vec::new(),
+            locality: Vec::new(),
+            shape: Shape::OFF,
+            slow_sync: 0,
+            build: crate::driver::NodeBuild::default(),
+        };
+        let mut n = Node::open(groups, Engine::new(db), &setup).expect("opens");
+        n.source = Some(Source::Oracle);
+        for other in 2..=4 {
+            n.addresses.insert(other, b"there".to_vec());
+            n.heard.insert(other, n.ticks);
+        }
+        let to = |n: &mut Node| n.ask_time(1, 1).and_then(|(to, _)| to);
+        let not = |h: Option<NodeId>| Control::NotDriver {
+            hint: h.map(|h| (h, b"there".to_vec())),
+        };
+
+        // None known: every other in turn.
+        let mut turn: Vec<_> = (0..3).map(|_| to(&mut n)).collect();
+        turn.sort_unstable();
+        assert_eq!(turn, [Some(2), Some(3), Some(4)]);
+
+        // Heard of while requests to others are out: asked next.
+        n.control(3, not(Some(2)));
+        n.time_unanswered(&[3, 4]);
+        assert_eq!(to(&mut n), Some(2));
+        // One that knows none says nothing of it.
+        n.control(3, not(None));
+        assert_eq!(to(&mut n), Some(2));
+
+        // Asked in vain: another, until one says where it is.
+        n.time_unanswered(&[2]);
+        n.control(3, not(None));
+        let turn: Vec<_> = (0..3).map(|_| to(&mut n)).collect();
+        assert!(
+            turn.contains(&Some(3)) && turn.contains(&Some(4)),
+            "{turn:?}"
+        );
+        n.control(3, not(Some(4)));
+        assert_eq!(to(&mut n), Some(4));
+
+        // It says itself that it is not, and knows none: no longer known.
+        n.control(4, not(None));
+        assert_eq!(n.driver_hint(), None);
+        // The driver's answer: known, whatever its heartbeats came to.
+        n.unanswered = 6;
+        let first = Hybrid::at(1);
+        n.control(
+            3,
+            Control::Timestamps {
+                id: 1,
+                first,
+                count: 1,
+            },
+        );
+        assert_eq!(to(&mut n), Some(3));
     }
 
     /// A split applied where a message made the new group's member before:

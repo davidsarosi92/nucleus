@@ -3802,7 +3802,10 @@ init … --timestamps oracle|hlc[:ms]` and kept in its record:
   one taken for silent among them, as it may be a driver slow to
   start —, which says
   where the driver is, gh #41: a node whose driver's node was cut off
-  from what comes in once asked only it, for the call's 5 s).
+  from what comes in once asked only it, for the call's 5 s).  Only a
+  driver that was asked is passed over so, and a node that answers it
+  knows none does not make another's word forgotten; with no driver
+  known the others are asked in turn at once.
   It never hands one out at or above a
   **ceiling** the system range holds (`00 28 07`), raised 3 s of
   timestamps ahead, half a window early, and only once it is asked (an

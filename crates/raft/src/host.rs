@@ -622,6 +622,8 @@ struct TimeAsk {
     deadline: Instant,
     /// The tick it was last sent at.
     sent: u64,
+    /// The node it was last sent to (`None`: to none, no driver known).
+    to: Option<NodeId>,
 }
 
 /// A request for timestamps unanswered goes again after this many ticks.
@@ -871,6 +873,7 @@ impl Run {
                         reply,
                         deadline: Instant::now() + self.config.call_timeout,
                         sent: self.ticks,
+                        to: None,
                     },
                 );
                 self.ask_time(id, count);
@@ -886,9 +889,14 @@ impl Run {
 
     /// Request `id` for timestamps sent (or answered here).
     fn ask_time(&mut self, id: u64, count: u32) {
-        // (No driver known: the heartbeat finds one; asked again then.)
+        // (No other node known: the heartbeat finds one; asked again then.)
+        let mut at = None;
         if let Some((Some(to), msg)) = self.node.ask_time(id, count) {
             self.send_control(to, msg);
+            at = Some(to);
+        }
+        if let Some(t) = self.times.get_mut(&id) {
+            t.to = at;
         }
     }
 
@@ -991,19 +999,21 @@ impl Run {
             }
             live
         });
+        let mut asked = Vec::new();
         let again: Vec<(u64, u32)> = self
             .times
             .iter_mut()
             .filter(|(_, t)| self.ticks >= t.sent + TIME_RETRY_TICKS)
             .map(|(&id, t)| {
                 t.sent = self.ticks;
+                asked.extend(t.to);
                 (id, t.count)
             })
             .collect();
-        // Unanswered in time: the driver taken for silent, asked elsewhere
-        // (gh #41).
+        // Unanswered in time: the driver, if it was asked, taken for
+        // silent, and another asked (gh #41).
         if !again.is_empty() {
-            self.node.time_unanswered();
+            self.node.time_unanswered(&asked);
         }
         for (id, count) in again {
             self.ask_time(id, count);

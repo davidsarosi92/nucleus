@@ -32,6 +32,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   transaction alone fails, with `53100` instead of `58030`, and the next
   may succeed.  After a failed sync of the log writes are refused as
   before, but reads go on (gh #81).
+- Fixed: in a cluster, after the server that hands out the timestamps was
+  killed, one that holds no copy of the system range could go without them
+  for minutes: its logins and statements failed (`58030`, "the cluster's
+  ranges could not be reached in time") while the others went on.
 
 ## 0.5.1 — 2026-12-28 (preview)
 

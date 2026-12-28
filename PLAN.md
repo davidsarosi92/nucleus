@@ -26077,3 +26077,17 @@ has the feature), DOCS, changelog.
   `graphql` package's `Store`, a package of its own so that the driver
   stays without dependencies (its interface `Store` read, MIT; the class
   written fresh).
+- **2026-12-28** — **0.5.2: a server of a cluster without timestamps.**
+  CI's Jepsen job on 32-bit Linux: a login unanswered for 120 s, on a
+  server no fault had touched, after another was killed.  With kills alone,
+  runs in GitHub's 32-bit machines failed 13 times of 520 — and 0.5.1's 12
+  of 483: an old fault, of gh #41's step 4.  Stacks of every server at that
+  moment: the login waits for a timestamp.  A trace of who was asked: a
+  request unanswered for 200 ms had the driver taken for silent, also one a
+  heartbeat had found since and nobody had asked yet; so another was asked
+  in its place, and one without a member of the system range answers "not
+  I, and I know none" — which wiped the driver's address, until the next
+  heartbeat found it and all began again.  Now a driver is silent only if
+  it was asked; a node that knows none says so of itself only; with none
+  known the others are asked in turn at once.  Kills alone on a Mac, eight
+  runs at a time: 5 stuck of about 460 before, none of 484 after.
