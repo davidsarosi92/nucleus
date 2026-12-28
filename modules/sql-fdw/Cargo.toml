@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-sql-fdw"
 description = "What nucleus's connectors to other SQL systems share: conditions, joins, aggregates and changes in the other's SQL, the remote transaction, how the link is secured"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true
@@ -14,7 +14,7 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-sql = { version = "0.5.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.5.1", path = "../../crates/sql" }
 # The `Tls` trait, how a certificate is checked, a connection's steps: TLS
 # itself is a module's (`nucleus-tls-client`).
 nucleus-client = { version = "0.5.0", path = "../../crates/client" }

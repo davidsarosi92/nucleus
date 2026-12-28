@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.1 — 2026-12-28 (preview)
+
+- The engine is nucleus 0.5.1: killed while it committed and then cut from
+  its power, a database opens again; a device's round of `SYNC` and its
+  writes that conflict (the repository's CHANGELOG).
+
 ## 0.5.0 — 2026-12-27 (preview)
 
 - The engine is nucleus 0.5.0: schemas, views, functions, triggers, row locks,

@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-pg-fdw"
 description = "Federation with PostgreSQL for nucleus: a client of PostgreSQL's frontend/backend protocol v3, and its text values read as nucleus's"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true
@@ -16,7 +16,7 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-sql = { version = "0.5.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.5.1", path = "../../crates/sql" }
 # SCRAM-SHA-256 and MD5.
 nucleus-crypto = { version = "0.5.0", path = "../../crates/crypto" }
 # The `Tls` trait only: TLS itself is a module's (`nucleus-tls`), so this

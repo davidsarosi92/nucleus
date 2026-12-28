@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.5 — 2026-12-28 (preview)
+
+- The database in the process is nucleus 0.5.1: killed while it committed
+  and then cut from its power, it opens again (the end of its log was not
+  synced as it opened).
+
 ## 0.3.4 — 2026-12-27 (preview)
 
 - `to_arrow` of an array of json or uuid (nucleus 0.5.0): its elements as

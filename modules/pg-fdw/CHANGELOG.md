@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-28 (preview)
+
 - `Connector::writes`: its servers may be attached to be written
   (`ATTACH SERVER … OPTIONS (writable 'true')`, nucleus 0.5.1).
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-28 (preview)
+
+- The database in the process is nucleus 0.5.1: killed while it committed
+  and then cut from its power, it opens again (the end of its log was not
+  synced as it opened).
+
 ## 0.2.0 — 2026-12-27 (preview)
 
 - Fixed (security, in the C driver): a server that asked for the password and

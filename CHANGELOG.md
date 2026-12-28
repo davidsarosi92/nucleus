@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.1 — 2026-12-28 (preview)
+
 - The .NET driver's package is `NucleusDB.Data` (0.5.0's notes call it
   `Nucleus.Data`, a name it was never published under: names that begin
   with `Nucleus.` are another owner's on nuget.org).  Its namespace stays

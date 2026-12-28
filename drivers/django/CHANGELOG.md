@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.5 — 2026-12-28 (preview)
+
+- Released with the Python driver 0.3.5 (nucleus 0.5.1).
+
 ## 0.2.4 — 2026-12-27 (preview)
 
 - `select_for_update(skip_locked=True)` on nucleus 0.5.0 and later.

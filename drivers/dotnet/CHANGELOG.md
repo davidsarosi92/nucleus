@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-28 (preview)
+
+- Released with nucleus 0.5.1; the driver is 0.1.0's.
+
 ## 0.1.0 — 2026-12-27 (preview)
 
 - 0.1.0, the first version: an ADO.NET provider for nucleus over its own

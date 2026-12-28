@@ -17,7 +17,7 @@
   <PropertyGroup>
     <!-- Not the namespace: ids that begin with "Nucleus." are another owner's on nuget.org. -->
     <PackageId>NucleusDB.Data</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Dávid Sárosi</Authors>
     <Copyright>Copyright (c) 2026 Dávid Sárosi</Copyright>
     <Description>The ADO.NET driver for nucleus, the database: its own protocol, async throughout, no dependencies.</Description>
