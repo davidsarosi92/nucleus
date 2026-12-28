@@ -1,13 +1,15 @@
 # The .NET driver
 
-`Nucleus.Data`: [nucleus](https://github.com/davidsarosi92/nucleus) for
+`NucleusDB.Data`: [nucleus](https://github.com/davidsarosi92/nucleus) for
 .NET 8 and later, as an ADO.NET provider over the database's own
 protocol. Asynchronous down to the socket (and synchronous where you ask
 for it), no dependencies.
 
 ```sh
-dotnet add package Nucleus.Data
+dotnet add package NucleusDB.Data
 ```
+
+The package is `NucleusDB.Data`, its namespace `Nucleus.Data`:
 
 ```csharp
 using Nucleus.Data;

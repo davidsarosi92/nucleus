@@ -80,7 +80,7 @@ test vectors, which every driver's tests check.  A key comes from a
 | JavaScript / TypeScript | [`js/`](js) — `nucleus-db` (Node 18+) | `number`/`bigint`, `Decimal`, `Date`, … |
 | Java | [`java/`](java) — `org.nucleusdb` (Java 17+; Android 8+), a JDBC driver too | `Long`, `BigDecimal`, `java.time`, … |
 | Swift | [`swift/`](swift) — package `Nucleus` (iOS 15+, macOS 12+, Linux; over the C driver) | `Value` enum: `Int64`, `Numeric`, `Date`, `UUID`, … |
-| .NET | [`dotnet/`](dotnet) — package `Nucleus.Data` (.NET 8+), an ADO.NET provider | `int`/`long`, `decimal` or `NucleusNumeric`, `DateTime`, `DateOnly`, `Guid`, … |
+| .NET | [`dotnet/`](dotnet) — package `NucleusDB.Data` (.NET 8+), an ADO.NET provider | `int`/`long`, `decimal` or `NucleusNumeric`, `DateTime`, `DateOnly`, `Guid`, … |
 | Go | [`go/`](go) — module `github.com/davidsarosi92/nucleus-go` (Go 1.24+), a `database/sql` driver too | `int64`, `Numeric`, `time.Time`, `UUID`, … |
 | Dart / Flutter | [`dart/`](dart) — package `nucleus_db` (Dart 3.10+; Flutter on phones, desktops and the web; the database in the app, Hive-like boxes) | `int`, `Decimal`, `DateTime`, `Uuid`, … |
 

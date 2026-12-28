@@ -15,7 +15,8 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <PackageId>Nucleus.Data</PackageId>
+    <!-- Not the namespace: ids that begin with "Nucleus." are another owner's on nuget.org. -->
+    <PackageId>NucleusDB.Data</PackageId>
     <Version>0.1.0</Version>
     <Authors>Dávid Sárosi</Authors>
     <Copyright>Copyright (c) 2026 Dávid Sárosi</Copyright>

@@ -123,7 +123,7 @@ def versions():
         ("pub", "nucleus_db", driver_version("dart")),
         ("swift", "nucleus-swift", driver_version("swift")),
         ("go", "nucleus-go", driver_version("go")),
-        ("nuget", "Nucleus.Data", driver_version("dotnet")),
+        ("nuget", "NucleusDB.Data", driver_version("dotnet")),
     ]
     return out
 

@@ -7,6 +7,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # The .NET driver alone, from a tag dotnet-v<its version>: nuget.org's
+  # trusted publishing names this workflow.  Every other job is skipped
+  # (all come after `versions`).
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,6 +26,7 @@ jobs:
   # docs/compatibility.md).
   versions:
     name: versions
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -801,7 +806,9 @@ jobs:
   # environment release).
   nuget:
     needs: release
-    if: ${{ vars.PUBLISH_NUGET == 'true' }}
+    if: >-
+      ${{ !cancelled() && vars.PUBLISH_NUGET == 'true'
+      && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
@@ -833,7 +840,9 @@ jobs:
           KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           dotnet pack -c Release -o "$RUNNER_TEMP/nuget" drivers/dotnet/src/Nucleus.Data
-          dotnet nuget push "$RUNNER_TEMP/nuget/*.nupkg" --api-key "$KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          # (No --skip-duplicate: nuget.org answers a name reserved for another
+          # owner with the same 409, and 0.5.0's push failed unseen.)
+          dotnet nuget push "$RUNNER_TEMP/nuget/*.nupkg" --api-key "$KEY" --source https://api.nuget.org/v3/index.json
 
   # pub.dev: nucleus_db, by publish-dart.yml (pub.dev takes a package
   # only from the workflow its admin page names; started here, with
