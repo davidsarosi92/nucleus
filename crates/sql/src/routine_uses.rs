@@ -93,6 +93,9 @@ pub enum User {
     DomainCheck(String, String),
     /// A type's ordering.
     Ordering(String, String),
+    /// What a table does with a device's write that conflicts
+    /// ([`crate::sync`]).
+    SyncRule(String),
     /// A routine: its body, or an argument's default.
     Routine(Arc<Routine>),
 }
@@ -113,6 +116,7 @@ impl User {
             User::DomainDefault(d) => format!("default value of domain {}", shown(d)),
             User::DomainCheck(d, c) => format!("constraint {c} of domain {}", shown(d)),
             User::Ordering(t, o) => format!("ordering {o} of type {}", shown(t)),
+            User::SyncRule(t) => format!("sync_conflict of table {}", shown(t)),
             User::Routine(r) => format!("{} {}", r.kind.word(), r.signature()),
         }
     }
@@ -148,6 +152,12 @@ impl User {
                 format!("ALTER DOMAIN {} DROP CONSTRAINT {}", ident(d), ident(c))
             }
             User::Ordering(t, o) => format!("ALTER TYPE {} DROP ORDERING {}", ident(t), ident(o)),
+            User::SyncRule(t) => {
+                format!(
+                    "ALTER TABLE {} SET (sync_conflict = 'server_wins')",
+                    ident(t)
+                )
+            }
             User::Routine(r) => format!("DROP ROUTINE IF EXISTS {} CASCADE", r.identity()),
         }
     }
@@ -385,6 +395,11 @@ pub fn users(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine) -> Result<Vec<Use
             out.push(User::Ordering(o.type_name, o.name));
         }
     }
+    for t in crate::catalog::tables(&*txn)? {
+        if crate::sync::calls(&t, r) {
+            out.push(User::SyncRule(t.name));
+        }
+    }
     for g in crate::triggers::all(&*txn)? {
         if g.function == object {
             out.push(User::Trigger(g.table, g.name));
@@ -434,7 +449,14 @@ pub fn rename(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, to: &str) -> Res
             )));
         }
         Ok(Some(renamed(text, &r.name, to)))
-    })
+    })?;
+    for mut t in crate::catalog::tables(&*txn)? {
+        if crate::sync::calls(&t, r) {
+            t.sync_conflict = Some(crate::sync::rule_calling(to));
+            crate::catalog::update_table(txn, &t)?;
+        }
+    }
+    Ok(())
 }
 
 /// The text of a body of SQL itself with every name in it qualified, so

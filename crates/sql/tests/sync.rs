@@ -905,3 +905,235 @@ fn a_merge_function_resolves_what_conflicts() {
     assert_eq!(outcome(&mut s, "a", 4, bad), "4 refused 23514");
     assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["20"]);
 }
+
+/// The columns of a row changed here and there, merged (DOCS.md's
+/// example): two that changed one column, and a row deleted on one side,
+/// are refused.
+const MERGE_COLUMNS: &str = include_str!("merge_columns.sql");
+
+/// A write of device `a` to `t`'s row 1, `(v, note)` before and after.
+fn both(seq: u64, before: Option<(i64, &str)>, after: Option<(i64, &str)>) -> String {
+    let row = |r: (i64, &str)| format!(r#"{{"id": 1, "v": {}, "note": "{}"}}"#, r.0, r.1);
+    let op = match (before, after) {
+        (None, _) => "insert",
+        (_, Some(_)) => "update",
+        _ => "delete",
+    };
+    let mut w =
+        format!(r#"{{"seq": {seq}, "table": "t", "op": "{op}", "key": {{"id": 1}}, "clock": 1"#);
+    for (name, r) in [("before", before), ("after", after)] {
+        if let Some(r) = r {
+            w += &format!(r#", "{name}": {}"#, row(r));
+        }
+    }
+    w + "}"
+}
+
+#[test]
+fn a_stored_function_resolves_what_conflicts() {
+    let kv = db(1_000_000);
+    let (mut w, mut s) = (Session::new(kv.clone()), Session::new(kv));
+    run(&mut w, MERGE_COLUMNS);
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, v int, note text, twice int GENERATED ALWAYS AS (v * 2) STORED); \
+         INSERT INTO t VALUES (1, 10, 'x'); \
+         ALTER TABLE t SET (sync_conflict = 'merge:merge_columns')",
+    );
+    let q = "SELECT id, v, note FROM t";
+    let go = |s: &mut Session, seq: u64, w: String| {
+        let a = push(s, "a", q, &[w], seq - 1);
+        results(s, &a).remove(0)
+    };
+    let row =
+        |w: &mut Session| texts(w, "SELECT concat_ws(' ', v, note, twice) FROM t", &[]).join("");
+    // Another column there: both kept.
+    run(&mut w, "UPDATE t SET note = 'there'");
+    let r = go(&mut s, 1, both(1, Some((10, "x")), Some((11, "x"))));
+    assert!(r.starts_with("1 applied"), "{r}");
+    assert_eq!(row(&mut w), "11 there 22");
+    // The same column, the same value: nothing to choose.
+    let r = go(&mut s, 2, both(2, Some((11, "x")), Some((12, "there"))));
+    assert!(r.starts_with("2 applied"), "{r}");
+    assert_eq!(row(&mut w), "12 there 24");
+    // The same column, two values: the whole write is refused.
+    let r = go(&mut s, 3, both(3, Some((9, "there")), Some((8, "here"))));
+    assert!(r.starts_with("3 refused 23N01"), "{r}");
+    assert_eq!(row(&mut w), "12 there 24");
+    // Deleted here, changed there; and the other way round.
+    let r = go(&mut s, 4, both(4, Some((9, "there")), None));
+    assert!(r.starts_with("4 refused 23N01"), "{r}");
+    run(&mut w, "DELETE FROM t");
+    let r = go(&mut s, 5, both(5, Some((12, "there")), Some((13, "there"))));
+    assert!(r.starts_with("5 refused 23N01"), "{r}");
+    assert_eq!(row(&mut w), "");
+}
+
+/// The writes a device made one after another, the server's row changed
+/// meanwhile, end the same however they are cut into requests.
+#[test]
+fn a_merge_does_not_depend_on_how_the_writes_are_cut() {
+    use nucleus_platform::{Rng, SplitMix64};
+    let rng = SplitMix64::new(75);
+    let mut refused = 0;
+    for round in 0..40 {
+        let word = |n: u64| ["x", "y", "z"][n as usize];
+        let there = (rng.below(3) as i64, word(rng.below(3)));
+        let mut now = (0, "x");
+        let writes: Vec<String> = (1..=6)
+            .map(|seq| {
+                let before = now;
+                match rng.below(3) {
+                    0 => now.0 = rng.below(4) as i64,
+                    1 => now.1 = word(rng.below(3)),
+                    _ => now = (rng.below(4) as i64, word(rng.below(3))),
+                }
+                both(seq, Some(before), Some(now))
+            })
+            .collect();
+        let ends: Vec<(String, Vec<String>)> = [6, 1, 2, 4]
+            .map(|cut| {
+                let kv = db(1_000_000);
+                let (mut w, mut s) = (Session::new(kv.clone()), Session::new(kv));
+                run(&mut w, MERGE_COLUMNS);
+                run(
+                    &mut w,
+                    &format!(
+                        "CREATE TABLE t (id int PRIMARY KEY, v int, note text); \
+                         INSERT INTO t VALUES (1, {}, '{}'); \
+                         ALTER TABLE t SET (sync_conflict = 'merge:merge_columns')",
+                        there.0, there.1
+                    ),
+                );
+                let mut said = Vec::new();
+                for (i, part) in writes.chunks(cut).enumerate() {
+                    let a = push(&mut s, "a", "SELECT * FROM t", part, (i * cut) as u64);
+                    said.extend(
+                        results(&mut s, &a)
+                            .iter()
+                            .map(|r| r.split(' ').take(2).collect::<Vec<_>>().join(" ")),
+                    );
+                }
+                let end = texts(&mut w, "SELECT v || ' ' || note FROM t", &[]).remove(0);
+                (end, said)
+            })
+            .into();
+        refused += ends[0].1.iter().filter(|r| r.ends_with("refused")).count();
+        assert!(
+            ends.iter().all(|e| *e == ends[0]),
+            "round {round}: {ends:?}"
+        );
+    }
+    assert!((20..220).contains(&refused), "{refused} of 240 refused");
+}
+
+#[test]
+fn a_rule_keeps_the_function_it_calls() {
+    let kv = db(1_000_000);
+    let mut s = Session::new(kv.clone());
+    let err = |s: &mut Session, sql: &str| s.execute(sql).unwrap_err();
+    run(
+        &mut s,
+        "CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v int); \
+         CREATE FUNCTION app.\"Mine\"(before json, server json, device json) RETURNS json \
+         LANGUAGE sql AS 'SELECT server'; \
+         CREATE FUNCTION app.\"Mine\"(x json) RETURNS json LANGUAGE sql AS 'SELECT x'; \
+         CREATE FUNCTION wrong(json, json, json) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION many(json, json, json) RETURNS SETOF json LANGUAGE sql AS 'SELECT $1'",
+    );
+    for (f, code) in [
+        ("nothing", "42883"),
+        ("app.nothing", "42883"),
+        ("wrong", "42P17"),
+        ("many", "42P17"),
+    ] {
+        let e = err(
+            &mut s,
+            &format!("ALTER TABLE app.t SET (sync_conflict = 'merge:{f}')"),
+        );
+        assert_eq!(e.code, code, "{f}: {e}");
+    }
+    run(
+        &mut s,
+        "ALTER TABLE app.t SET (sync_conflict = 'merge:app.\"Mine\"')",
+    );
+    let rule = |kv: &Arc<dyn Kv>| {
+        let t = kv.begin(nucleus_kv::TxnOptions::read_only()).unwrap();
+        nucleus_sql::definitions::all(&*t)
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                ["sync", "function"].contains(&d.kind)
+                    && d.sql.contains("Mine") | (d.kind == "sync")
+            })
+            .map(|d| d.sql)
+            .collect::<Vec<_>>()
+    };
+    let r = rule(&kv);
+    // Written after the function it calls.
+    assert_eq!(
+        r.last().unwrap(),
+        "ALTER TABLE app.t SET (sync_conflict = 'merge:app.\"Mine\"')",
+        "{r:?}"
+    );
+    // The other one of the name is not it.
+    run(&mut s, "DROP FUNCTION app.\"Mine\"(json)");
+    let e = err(&mut s, "DROP FUNCTION app.\"Mine\"(json, json, json)");
+    assert_eq!(e.code, "2BP01", "{e}");
+    assert!(e.message.contains("sync_conflict of table app.t"), "{e}");
+    // It follows a new name, its own and its schema's.
+    run(
+        &mut s,
+        "ALTER FUNCTION app.\"Mine\"(json, json, json) RENAME TO ours; ALTER SCHEMA app RENAME TO lib",
+    );
+    assert_eq!(
+        rule(&kv).last().unwrap(),
+        "ALTER TABLE lib.t SET (sync_conflict = 'merge:lib.ours')"
+    );
+    run(&mut s, "DROP FUNCTION lib.ours CASCADE");
+    assert!(rule(&kv).iter().all(|r| !r.contains("sync_conflict")));
+}
+
+/// What the server makes itself — a generated column, an identity — a
+/// device's row holds as it saw it: not written, under any rule.
+#[test]
+fn a_devices_write_leaves_the_servers_own_columns() {
+    for rule in ["server_wins", "last_writer_wins", "merge:merge_columns"] {
+        let kv = db(1_000_000);
+        let (mut w, mut s) = (Session::new(kv.clone()), Session::new(kv));
+        run(&mut w, MERGE_COLUMNS);
+        run(
+            &mut w,
+            &format!(
+                "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v int, \
+                                 twice int GENERATED ALWAYS AS (v * 2) STORED); \
+                 INSERT INTO t (v) VALUES (1); \
+                 ALTER TABLE t SET (sync_conflict = '{rule}')"
+            ),
+        );
+        let clock = r#""clock": 900000000000000000"#;
+        let row =
+            |id: i64, v: i64, twice: i64| format!(r#"{{"id": {id}, "v": {v}, "twice": {twice}}}"#);
+        let mut go = |seq: u64, op: &str, id: i64, after: String, before: &str| {
+            let w = write(seq, op, &format!(r#"{{"id": {id}}}"#), &after, before)
+                .replacen('{', &format!("{{{clock}, "), 1)
+                .replace("900000000000000000", &format!("{}", 1_000_000 * seq));
+            let a = push(&mut s, "a", "SELECT * FROM t", &[w], seq - 1);
+            results(&mut s, &a).remove(0)
+        };
+        // (The server's clock would win over the device's: its own row.)
+        let r = go(1, "insert", 7, row(7, 3, 6), "");
+        assert!(r.starts_with("1 applied"), "{rule}: {r}");
+        let r = go(2, "update", 7, row(7, 5, 6), &row(7, 3, 6));
+        assert!(r.starts_with("2 applied"), "{rule}: {r}");
+        assert_eq!(
+            texts(
+                &mut w,
+                "SELECT concat_ws(' ', id, v, twice) FROM t ORDER BY id",
+                &[]
+            ),
+            ["1 1 2", "7 5 10"],
+            "{rule}"
+        );
+    }
+}

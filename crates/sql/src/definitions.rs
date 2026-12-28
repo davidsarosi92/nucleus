@@ -1054,14 +1054,6 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 }),
             );
         }
-        if let Some(rule) = &t.sync_conflict {
-            def(
-                "sync",
-                &t.name,
-                Some(&t.name),
-                alter(format!("SET (sync_conflict = {})", literal(rule))),
-            );
-        }
         if t.row_security {
             def(
                 "row security",
@@ -1115,6 +1107,17 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             sql,
         });
     };
+    // (After the function its rule may name.)
+    for t in catalog::tables(txn)? {
+        if let Some(rule) = &t.sync_conflict {
+            let rule = literal(&crate::sync::rule_text(rule));
+            let sql = format!(
+                "ALTER TABLE {} SET (sync_conflict = {rule})",
+                ident(&t.name)
+            );
+            def("sync", &t.name, Some(&t.name), sql);
+        }
+    }
     for g in crate::triggers::all(txn)? {
         let (name, table) = (ident(&g.name), ident(&g.table));
         let mut of = |kind, sql| def(kind, &g.name, Some(&g.table), sql);

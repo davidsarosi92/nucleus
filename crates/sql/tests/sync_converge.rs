@@ -19,6 +19,7 @@ use nucleus_platform::{Rng, SplitMix64};
 use nucleus_sql::parser::parse;
 use nucleus_sql::{Output, Session, Value};
 
+const MERGE_COLUMNS: &str = include_str!("merge_columns.sql");
 const DEVICES: usize = 3;
 const STEPS: usize = 400;
 const KEYS: u64 = 6;
@@ -164,10 +165,11 @@ fn settle(d: &mut Node, server: &mut Node) {
 fn converge(seed: u64, rule: &str, history: u64) {
     let rng = SplitMix64::new(seed);
     let mut server = Node::new(seed, history, None);
+    server.exec(MERGE_COLUMNS, &[]).unwrap();
     server
         .exec(
             &format!(
-                "CREATE TABLE t (id int PRIMARY KEY, v int, by text); \
+                "CREATE TABLE t (id int PRIMARY KEY, v int, by text, a int, b int); \
                  CREATE TABLE log (device text, n int, PRIMARY KEY (device, n)); \
                  ALTER TABLE t SET (sync_conflict = '{rule}')"
             ),
@@ -201,9 +203,13 @@ fn converge(seed: u64, rule: &str, history: u64) {
                 let n = next[i];
                 let write = if rng.below(4) == 0 {
                     format!("DELETE FROM t WHERE id = {k}")
+                } else if rng.below(2) == 0 {
+                    // One column alone: what a merge keeps of both.
+                    let c = ["a", "b"][rng.below(2) as usize];
+                    format!("UPDATE t SET {c} = {n} WHERE id = {k}")
                 } else {
                     format!(
-                        "INSERT INTO t VALUES ({k}, 1, 'd{i}') \
+                        "INSERT INTO t (id, v, by) VALUES ({k}, 1, 'd{i}') \
                          ON CONFLICT (id) DO UPDATE SET v = t.v + 1, by = 'd{i}'"
                     )
                 };
@@ -221,7 +227,7 @@ fn converge(seed: u64, rule: &str, history: u64) {
                 let k = rng.below(KEYS);
                 let _ = server.exec(
                     &format!(
-                        "INSERT INTO t VALUES ({k}, 100, 'server') \
+                        "INSERT INTO t (id, v, by) VALUES ({k}, 100, 'server') \
                          ON CONFLICT (id) DO UPDATE SET v = t.v + 100, by = 'server'"
                     ),
                     &[],
@@ -313,6 +319,13 @@ fn devices_converge_under_lost_messages_and_crashes_when_the_server_wins() {
 fn devices_converge_under_lost_messages_and_crashes_when_the_last_writer_wins() {
     harness::run("sync_converges_last_writer_wins", 3, |seed| {
         converge(seed, "last_writer_wins", 1_000_000)
+    });
+}
+
+#[test]
+fn devices_converge_under_lost_messages_and_crashes_when_a_function_merges() {
+    harness::run("sync_converges_merge", 3, |seed| {
+        converge(seed, "merge:merge_columns", 1_000_000)
     });
 }
 

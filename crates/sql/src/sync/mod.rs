@@ -712,33 +712,76 @@ pub const MERGE: &str = "merge:";
 pub const CLOCK_INDEX: u32 = u32::MAX - 8;
 
 /// `ALTER TABLE … SET (sync_conflict = v)`'s rule: `server_wins` (the
-/// default: `None`), `last_writer_wins`, or `merge:f` with `f` a function.
-pub(crate) fn rule_named(reg: &crate::ext::Registry, v: &str) -> Result<Option<String>> {
-    match v {
-        "server_wins" => Ok(None),
-        LAST_WRITER_WINS => Ok(Some(v.to_string())),
-        _ => match v.strip_prefix(MERGE) {
-            Some(f) if reg.function(f).is_some() => Ok(Some(v.to_string())),
-            Some(f) => Err(Error::undefined_function(format!(
-                "function {f}(json, json, json) does not exist"
-            ))),
-            None => Err(Error::invalid_parameter(format!(
+/// default: `None`), `last_writer_wins`, or `merge:f` with `f` a module's
+/// function or a stored one of three `json` that answers one.
+fn rule_named(txn: &dyn KvTxn, reg: &crate::ext::Registry, v: &str) -> Result<Option<String>> {
+    let f = match v {
+        "server_wins" => return Ok(None),
+        LAST_WRITER_WINS => return Ok(Some(v.to_string())),
+        _ => v.strip_prefix(MERGE).ok_or_else(|| {
+            Error::invalid_parameter(format!(
                 "sync_conflict is server_wins, last_writer_wins or merge:<function>, not \"{v}\""
-            ))),
-        },
+            ))
+        })?,
+    };
+    if reg.function(f).is_some() {
+        return Ok(Some(v.to_string()));
+    }
+    let name = crate::schemas::of_text(f)?;
+    let json = crate::json::data_type();
+    let types = [json; 3];
+    let signature = || crate::routines::signature(&name, types.iter().map(|t| Some(*t)));
+    let Some(r) = crate::routines::exactly(txn, &name, &types)? else {
+        return Err(Error::undefined_function(format!(
+            "function {} does not exist",
+            signature()
+        )));
+    };
+    crate::routines::callable(&r)?;
+    if r.set || r.returns != Some(json) {
+        return Err(Error::invalid_object_definition(format!(
+            "function {} cannot merge: one that does returns json",
+            signature()
+        )));
+    }
+    Ok(Some(rule_calling(&name)))
+}
+
+/// The rule that calls the stored function `name` (the engine's name).
+pub(crate) fn rule_calling(name: &str) -> String {
+    format!("{MERGE}{name}")
+}
+
+/// Whether table `t`'s rule calls the stored function `r`.
+pub(crate) fn calls(t: &Table, r: &crate::routines::Routine) -> bool {
+    let json = Some(crate::json::data_type());
+    t.sync_conflict
+        .as_deref()
+        .and_then(|v| v.strip_prefix(MERGE))
+        == Some(r.name.as_str())
+        && r.given().map(|a| Some(a.ty)).eq([json; 3])
+}
+
+/// Table `t`'s rule as `SET (sync_conflict = …)` takes it.
+pub(crate) fn rule_text(rule: &str) -> String {
+    match rule.strip_prefix(MERGE) {
+        Some(f) => format!("{MERGE}{}", crate::definitions::ident(f)),
+        None => rule.to_string(),
     }
 }
 
-/// Sets table `name`'s rule, in a transaction of its own.
+/// Sets table `name`'s rule to the one `rule` names ([`rule_named`]), in a
+/// transaction of its own.
 pub(crate) fn set_rule(
     kv: &std::sync::Arc<dyn Kv>,
+    reg: &crate::ext::Registry,
     name: &str,
-    rule: Option<String>,
+    rule: &str,
 ) -> Result<()> {
     for attempt in 1..=TRIES as u32 {
         let mut txn = kv.begin(TxnOptions::serializable())?;
         let mut t = crate::catalog::table(&*txn, name)?;
-        t.sync_conflict = rule.clone();
+        t.sync_conflict = rule_named(&*txn, reg, rule)?;
         crate::catalog::update_table(&mut *txn, &t)?;
         match txn.commit() {
             Ok(_) => return Ok(()),
@@ -1013,6 +1056,29 @@ pub(crate) fn values(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Vec<(S
     Ok(out)
 }
 
+/// [`values`] but the generated columns': the server makes them of the
+/// others, and what a device holds of them is as old as its last answer.
+fn given(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Vec<(String, Value)>> {
+    let mut v = values(txn, t, object)?;
+    v.retain(|(n, _)| (t.columns.iter()).any(|c| c.name == *n && c.generated.is_none()));
+    Ok(v)
+}
+
+/// Whether column `n` of `t` is `GENERATED ALWAYS AS IDENTITY`: inserted
+/// as the device made it, never updated.
+fn numbered(t: &Table, n: &str) -> bool {
+    let of = |c: &crate::catalog::Column| c.identity.as_ref().is_some_and(|i| i.always);
+    t.columns.iter().any(|c| c.name == n && of(c))
+}
+
+/// `INSERT`'s words for a table with a column [`numbered`].
+fn overriding(t: &Table) -> &'static str {
+    match t.columns.iter().any(|c| numbered(t, &c.name)) {
+        true => " OVERRIDING SYSTEM VALUE",
+        false => "",
+    }
+}
+
 /// The statement applying a write under the rule that the server wins:
 /// an insert as it is (an existing row refuses it), an update and a
 /// delete only of the row as the device saw it.
@@ -1041,7 +1107,7 @@ fn statement_of(txn: &dyn KvTxn, t: &Table, w: &Write) -> Result<(String, Vec<Va
         cond.push(format!("{} = {}", ident(&n), p(v, &mut params)));
     }
     if let Some(before) = &w.before {
-        for (n, v) in values(txn, t, before)? {
+        for (n, v) in given(txn, t, before)? {
             if t.primary_key.iter().any(|&c| t.columns[c].name == n) {
                 continue;
             }
@@ -1054,19 +1120,23 @@ fn statement_of(txn: &dyn KvTxn, t: &Table, w: &Write) -> Result<(String, Vec<Va
     }
     let sql = match w.op {
         Op::Insert => {
-            let after = values(txn, t, w.after.as_deref().unwrap_or_default())?;
+            let after = given(txn, t, w.after.as_deref().unwrap_or_default())?;
             let names: Vec<String> = after.iter().map(|(n, _)| ident(n)).collect();
             params.clear();
             let vals: Vec<String> = after.into_iter().map(|(_, v)| p(v, &mut params)).collect();
             format!(
-                "INSERT INTO {table} ({}) VALUES ({})",
+                "INSERT INTO {table} ({}){} VALUES ({})",
                 names.join(", "),
+                overriding(t),
                 vals.join(", ")
             )
         }
         Op::Update => {
             let mut set = Vec::new();
-            for (n, v) in values(txn, t, w.after.as_deref().unwrap_or_default())? {
+            for (n, v) in given(txn, t, w.after.as_deref().unwrap_or_default())? {
+                if numbered(t, &n) {
+                    continue;
+                }
                 set.push(format!("{} = {}", ident(&n), p(v, &mut params)));
             }
             format!(
@@ -1191,7 +1261,7 @@ pub(crate) fn upsert(
     object: &[u8],
 ) -> Result<()> {
     use crate::definitions::ident;
-    let named = values(&*txn, t, object)?;
+    let named = given(&*txn, t, object)?;
     let is_key = |n: &str| t.primary_key.iter().any(|&c| t.columns[c].name == n);
     if !t
         .primary_key
@@ -1212,7 +1282,7 @@ pub(crate) fn upsert(
         .collect();
     let set: Vec<String> = named
         .iter()
-        .filter(|(n, _)| !is_key(n))
+        .filter(|(n, _)| !is_key(n) && !numbered(t, n))
         .map(|(n, _)| format!("{0} = excluded.{0}", ident(n)))
         .collect();
     let then = if set.is_empty() {
@@ -1221,9 +1291,10 @@ pub(crate) fn upsert(
         format!("DO UPDATE SET {}", set.join(", "))
     };
     let sql = format!(
-        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {then}",
+        "INSERT INTO {} ({}){} VALUES ({}) ON CONFLICT ({}) {then}",
         ident(&t.name),
         names.join(", "),
+        overriding(t),
         marks.join(", "),
         keys.join(", ")
     );
@@ -1321,7 +1392,7 @@ fn current_row(
 /// Whether `server` (a row's object) holds `before`'s values.
 fn as_seen(txn: &dyn KvTxn, t: &Table, before: &[u8], server: &[u8]) -> Result<bool> {
     let now = values(txn, t, server)?;
-    for (n, v) in values(txn, t, before)? {
+    for (n, v) in given(txn, t, before)? {
         match now.iter().find(|(m, _)| m == &n) {
             Some((_, u)) if u == &v => {}
             _ => return Ok(false),
@@ -1378,7 +1449,8 @@ fn merge(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, w: &Write, f: &str) -
             delete(cx, txn, t, &key)
         }
         Some(_) => Err(Error::type_mismatch(format!(
-            "the merge function {f} answers a json object or NULL"
+            "the merge function {} answers a json object or NULL",
+            crate::schemas::shown(f)
         ))),
     }
 }

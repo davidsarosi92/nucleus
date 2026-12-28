@@ -109,7 +109,7 @@ const ROUTINES: [&str; 2] = ["function", "procedure"];
 const OF_ROUTINES: [&str; 2] = ["routine comment", "routine state"];
 /// The kinds that set something on a table: changed, the new statement
 /// is enough; gone, the setting goes back to its default.
-const SETTINGS: [&str; 4] = ["storage", "expiry", "subject", "row security"];
+const SETTINGS: [&str; 5] = ["storage", "expiry", "subject", "row security", "sync"];
 
 type Key = (&'static str, String, Option<String>, String);
 
@@ -298,6 +298,8 @@ fn changes(
                     // One that may stand in its place does (below).
                     k if ROUTINES.contains(&k) && replaces(from, to, d)? => continue,
                     "routine comment" | "routine state" => continue,
+                    // (The function it called may go: first it calls none.)
+                    "sync" if d.sql.contains(crate::sync::MERGE) => false,
                     // Its new statement (below) is enough.
                     k if SETTINGS.contains(&k) => continue,
                     _ => false,
@@ -539,6 +541,7 @@ fn drop_sql(d: &Definition) -> Option<String> {
             alter("NO FORCE ROW LEVEL SECURITY")
         }
         "row security" => alter("DISABLE ROW LEVEL SECURITY"),
+        "sync" => alter("SET (sync_conflict = 'server_wins')"),
         "policy" => Some(format!("DROP POLICY {name} ON {table}")),
         "trigger" => Some(format!("DROP TRIGGER {name} ON {table}")),
         "event trigger" => Some(format!("DROP EVENT TRIGGER {name}")),

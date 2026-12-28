@@ -18,6 +18,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
   written as an imported one's are.  Without it they are only read, and a
   write says so (`0A000`) and how to; it said that the table does not
   exist (gh #77).
+- `sync_conflict = 'merge:f'` takes a stored function, so an application
+  gives its own rule for a device's write that conflicts; `DOCS.md` has
+  one that merges the columns changed on both sides (gh #75).
+- Fixed: a device's write to a table with a generated column, or with a
+  `GENERATED ALWAYS AS IDENTITY` key, was refused (`428C9`).
+- Fixed: `nucleus migrate diff` left a
+  `sync_conflict` set where the other schema has none.
 - Fixed: a server killed while it committed, started again, and then cut
   from its power before its next commit could leave a database that did not
   open ("the WAL does not line up with the checkpoint").  What the log's

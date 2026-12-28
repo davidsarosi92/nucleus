@@ -12016,14 +12016,64 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
   - `merge:f` calls a function on a conflict. A write whose row is not
     as `before` holds it is a conflict, and the function `f(before,
     server, device)` decides.
-    - `f` is a module's function (§8.12), taking three `json` values and
-      answering `json`. An absent row is json's `null`, not SQL's `NULL`,
-      so a strict function is still called.
+    - `f` is a stored function (`merge:app.f`, one in a schema) or a
+      module's (§8.12), taking three `json` values and answering `json`
+      (`42P17` for a stored one that answers something else). An absent
+      row is json's `null`, not SQL's `NULL`, so a strict function is
+      still called. It runs as the device's user, who needs its
+      `EXECUTE`.
+    - A stored one is held: `DROP FUNCTION` is `2BP01`, with `CASCADE`
+      the table goes back to `server_wins`; renamed, the rule follows.
     - An object is the row to write (an upsert), `null` deletes the row,
       and an error refuses the write with its SQLSTATE.
     - A write that does not conflict is applied as under `server_wins`.
   - The rule is checked when it is set: `22023` for another word, and
     `42883` for a function that is not there.
+  - A generated column is never written from a device: the server makes
+    it of the others. A key `GENERATED ALWAYS AS IDENTITY` is kept as the
+    device made it.
+
+> **New in 0.5.1.** `sync_conflict = 'merge:f'` with a stored function.
+
+> **Changed in 0.5.1.** A device may write a table with a generated column
+> or a `GENERATED ALWAYS AS IDENTITY` key; it was refused (`428C9`).
+
+**Columns merged.** Two people who changed different columns of one row
+both keep what they did, with this function as the rule; the same column
+changed to two values refuses the whole write (`23N01`), and so does a
+row deleted on one side and changed on the other:
+
+```sql
+CREATE FUNCTION merge_columns(before json, server json, device json) RETURNS json
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    c record;
+    merged json := server;
+BEGIN
+    IF 'null'::json IN (before, server, device) THEN
+        RAISE EXCEPTION 'the row was made or deleted on one side, written on the other'
+            USING ERRCODE = '23N01';
+    END IF;
+    FOR c IN SELECT key, value FROM json_each(device) LOOP
+        IF c.value IS DISTINCT FROM before -> c.key THEN             -- the device changed it
+            IF server -> c.key IS DISTINCT FROM before -> c.key      -- and so did another,
+               AND server -> c.key IS DISTINCT FROM c.value THEN     -- to something else
+                RAISE EXCEPTION 'both changed %', c.key USING ERRCODE = '23N01';
+            END IF;
+            merged := merged || json_build_object(c.key, c.value);
+        END IF;
+    END LOOP;
+    RETURN merged;
+END $$;
+
+ALTER TABLE todos SET (sync_conflict = 'merge:merge_columns');
+```
+
+What belongs together in several columns is for a constraint to say, or
+for a function of the table's own: a merge may put one side's street
+beside the other's city. A write that conflicts costs about 85 µs more
+than one that does not (1,000 writes a request, five columns: 62 µs a
+write without conflicts, 70 µs with 10 %, 147 µs when all do).
 
 **On the device** (§M16.7 Y4). The device's statements, each run as a
 statement of its own, outside a transaction block:

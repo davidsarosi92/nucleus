@@ -94,6 +94,18 @@ fn a_primary_key_renamed() {
     );
 }
 
+/// What a table does with a device's write that conflicts, and the
+/// function it calls (gh #75).
+#[test]
+fn a_sync_rule_set_and_taken_back() {
+    let t = "CREATE TABLE t (id int PRIMARY KEY)";
+    let f = "CREATE FUNCTION f(json, json, json) RETURNS json LANGUAGE sql AS 'SELECT $2'";
+    let to = |rule: &str| format!("ALTER TABLE t SET (sync_conflict = '{rule}')");
+    let merged = format!("{t};\n{f};\n{}", to("merge:f"));
+    assert_both_ways(t, &merged);
+    assert_both_ways(&format!("{t};\n{}", to("last_writer_wins")), &merged);
+}
+
 /// A unique constraint and a unique index of one name are two schemas
 /// (gh #67).
 #[test]

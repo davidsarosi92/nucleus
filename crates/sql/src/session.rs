@@ -2231,9 +2231,7 @@ impl Session {
                 for (key, value) in options {
                     match key.to_ascii_lowercase().as_str() {
                         "engine" => engine = Some(catalog::TableEngine::named(value)?),
-                        "sync_conflict" => {
-                            sync_conflict = Some(crate::sync::rule_named(&self.registry, value)?)
-                        }
+                        "sync_conflict" => sync_conflict = Some(value),
                         other => {
                             return Err(Error::invalid_parameter(format!(
                                 "unrecognized parameter \"{other}\" (ALTER TABLE … SET takes engine, sync_conflict)"
@@ -2248,7 +2246,7 @@ impl Session {
                     catalog::table(&*txn, table)?;
                 }
                 if let Some(rule) = sync_conflict {
-                    crate::sync::set_rule(&self.kv, table, rule)?;
+                    crate::sync::set_rule(&self.kv, &self.registry, table, rule)?;
                 }
                 if let Some(engine) = engine {
                     let now = crate::datetime::from_system(self.kv.wall_clock());
@@ -4693,6 +4691,13 @@ fn drop_routines(
     }
     // (The routines last: what is left of a table is bound as it changes.)
     for u in users {
+        if let User::SyncRule(t) = &u {
+            if let Some(mut t) = catalog::get_table(&*txn, t)? {
+                t.sync_conflict = None;
+                catalog::update_table(txn, &t)?;
+            }
+            continue;
+        }
         match execute_dependent(txn, reg, &crate::routine_uses::statement(&u)?, sink) {
             // (It went with another: an index with its column.)
             Err(e) if ["42704", "42P01", "42703"].contains(&e.code) => {}
