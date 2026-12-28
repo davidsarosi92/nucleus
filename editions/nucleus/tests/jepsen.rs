@@ -247,6 +247,10 @@ impl Drop for LogsOnFailure {
 }
 
 fn connect(port: u16) -> Option<nucleus_client::Client> {
+    try_connect(port).ok()
+}
+
+fn try_connect(port: u16) -> Result<nucleus_client::Client, nucleus_client::Error> {
     nucleus_client::Client::connect(nucleus_client::Config {
         host: "127.0.0.1".into(),
         port,
@@ -256,7 +260,6 @@ fn connect(port: u16) -> Option<nucleus_client::Client> {
         read_timeout: Some(Duration::from_secs(5)),
         ..Default::default()
     })
-    .ok()
 }
 
 fn int(v: &Value) -> i64 {
@@ -271,14 +274,17 @@ fn int(v: &Value) -> i64 {
 fn until_ok(port: u16, sql: &str, limit: Duration) -> Vec<Vec<Value>> {
     let start = Instant::now();
     loop {
-        let last = match connect(port) {
-            Some(mut c) => match c.rows(sql, &[]) {
+        let last = match try_connect(port) {
+            Ok(mut c) => match c.rows(sql, &[]) {
                 Ok(r) => return r,
                 Err(e) => e.to_string(),
             },
-            None => "no connection".into(),
+            Err(e) => format!("no connection: {e}"),
         };
-        assert!(start.elapsed() < limit, "{sql}: not in {limit:?}: {last}");
+        assert!(
+            start.elapsed() < limit,
+            "{sql} at port {port}: not in {limit:?}: {last}"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
 }

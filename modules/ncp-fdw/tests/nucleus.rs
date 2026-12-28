@@ -503,7 +503,13 @@ fn a_link_tried() {
     let web = other.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for c in other.incoming() {
-            let _ = std::io::Write::write_all(&mut c.unwrap(), b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            let mut c = c.unwrap();
+            let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            // (What it was sent is read, till the other goes: closed with
+            // some of it unread, a socket is reset and the answer lost.)
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = std::io::copy(&mut c, &mut std::io::sink());
         }
     });
     let mut s = session();

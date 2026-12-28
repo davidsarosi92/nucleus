@@ -260,7 +260,15 @@ fn a_long_run() {
         "SELECT status FROM nc_catalog.schedule_runs WHERE run = 3",
         &["running"],
     );
-    d.ahead(1);
+    // (Its statement may begin, and its limit with it, after the clock was
+    // put on: again until it is over, short of the next minute.)
+    for _ in 0..50 {
+        d.ahead(1);
+        std::thread::sleep(Duration::from_millis(100));
+        if d.one("SELECT status FROM nc_catalog.schedule_runs WHERE run = 3") != "running" {
+            break;
+        }
+    }
     d.went("q", &["failed", "skipped", "failed"]);
     // Dropped while it runs: it goes on, nothing is kept of it.
     d.run("ALTER SCHEDULE q TIME LIMIT '0'");
