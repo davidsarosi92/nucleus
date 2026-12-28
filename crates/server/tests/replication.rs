@@ -1004,6 +1004,7 @@ fn a_commit_waits_for_its_replicas_seed_to_be_installed() {
     let (r, follower) = starting.join().unwrap();
     r.stop();
     let _ = follower.join();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Synchronous replication asked again while the primary holds no lease
@@ -1761,6 +1762,8 @@ fn replicas_say_their_build_and_one_that_reads_less_is_refused() {
             && e.contains(&format!("level {}", compat::READS + 1)),
         "{e}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
 }
 
 /// A replica logs in as a role with `REPLICATION`, no administrator's
