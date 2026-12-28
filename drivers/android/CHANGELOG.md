@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.2.5 — 2026-12-28 (preview)
+
+- The database in the process is nucleus 0.5.2.
 - 16 MB of log are kept on the device before it is let go of, where it was
   1 GB; the option `checkpoint=<size>` says otherwise, and the statement
   `CHECKPOINT` lets go of it now (gh #80).

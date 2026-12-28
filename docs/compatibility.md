@@ -156,7 +156,7 @@ a server they agree on the lower of theirs.
 | JavaScript / TypeScript | 0.1.8 | 17 | protocol 17 | this release's (store 1–4) |
 | Java | 0.2.4 | 17 | protocol 17 | — |
 | Hibernate dialect | 0.1.4 | 17 | protocol 17 | — |
-| Android | 0.2.4 | 17 | protocol 17 | this release's (store 1–4) |
+| Android | 0.2.5 | 17 | protocol 17 | this release's (store 1–4) |
 | C | 0.2.0 | 17 | protocol 17 | — |
 | C++ | 0.1.3 | 17 | protocol 17 | — |
 | Swift | 0.2.2 | 17 | protocol 17 | this release's (store 1–4) |
