@@ -202,9 +202,11 @@ fn tell(sql: &str, took: Duration) {
 }
 
 /// Runs `sql` until it commits (a conflict, or no leader reached yet,
-/// tried again a while).
-fn run(c: &mut nucleus_client::Client, sql: &str) {
+/// tried again a while).  How often it was tried again though it may have
+/// committed (`40003`): a statement that adds may then have added twice.
+fn run(c: &mut nucleus_client::Client, sql: &str) -> i64 {
     let until = Instant::now() + Duration::from_secs(60);
+    let mut unknown = 0;
     loop {
         let began = Instant::now();
         let ran = c.execute(sql, &[]);
@@ -212,8 +214,11 @@ fn run(c: &mut nucleus_client::Client, sql: &str) {
             tell(sql, began.elapsed());
         }
         match ran {
-            Ok(_) => return,
+            Ok(_) => return unknown,
             Err(e) => {
+                if matches!(&e, nucleus_client::Error::Server(s) if s.code == "40003") {
+                    unknown += 1;
+                }
                 if std::env::var("NUCLEUS_CSQL_TRACE").is_ok() {
                     eprintln!("retry: {e}");
                 }
@@ -1273,7 +1278,9 @@ fn versions_written_over_are_collected() {
         let then = row(&mut c, "SELECT CAST(now() AS text)");
         let mut other = client(ports[1]);
         for i in 1..=ROUNDS {
-            run(&mut c, "UPDATE t SET n = n + 1");
+            // (Not `n + 1`: run again after an unknown outcome, it would
+            // add twice.)
+            run(&mut c, &format!("UPDATE t SET n = {i}"));
             if i % 10 == 0 {
                 let r = row(&mut other, "SELECT CAST(sum(n) AS text) FROM t");
                 assert!(r.contains(&format!("\"{}\"", ROWS * i)), "{r}");
@@ -1353,12 +1360,13 @@ fn ended_transactions_records_are_removed() {
             .map(|w| {
                 let mut c = client(ports[w % 3]);
                 std::thread::spawn(move || {
+                    let mut unknown = 0;
                     for i in 0..EACH {
                         // One of the first few, one of the last: on both
                         // ranges, and often another's too.
                         let from = 1 + (i * 7 + w as i64) % 20;
                         let to = ACCOUNTS - (i * 11 + w as i64) % 20;
-                        run(
+                        unknown += run(
                             &mut c,
                             &format!(
                                 "UPDATE a SET n = n + CASE id WHEN {from} THEN -1 ELSE 1 END \
@@ -1366,12 +1374,11 @@ fn ended_transactions_records_are_removed() {
                             ),
                         );
                     }
+                    unknown
                 })
             })
             .collect();
-        for m in moving {
-            m.join().unwrap();
-        }
+        let unknown: i64 = moving.into_iter().map(|m| m.join().unwrap()).sum();
         let took = began.elapsed();
         if history.is_some() {
             std::thread::sleep(Duration::from_secs(5));
@@ -1381,13 +1388,17 @@ fn ended_transactions_records_are_removed() {
             "SELECT CAST(sum(n) AS text), CAST(sum(CASE WHEN id <= 20 THEN -n ELSE n END) AS text) FROM a",
         );
         assert!(r.contains("\"0\""), "{r}");
-        assert!(r.contains(&format!("\"{}\"", 2 * 4 * EACH)), "{r}");
+        // Each once — or twice, where its first run may have committed.
+        assert!(
+            (0..=unknown).any(|k| r.contains(&format!("\"{}\"", 2 * (4 * EACH + k)))),
+            "{r}, {unknown} of unknown outcome"
+        );
         drop(c);
         drop(nodes);
         let n: Vec<usize> = (0..3)
             .map(|i| stored_records(&root.join(format!("n{i}"))))
             .collect();
-        eprintln!("{name}: {n:?} records stored, {took:?}");
+        eprintln!("{name}: {n:?} records stored, {took:?}, {unknown} of unknown outcome, {r}");
         left.push(n);
         let _ = std::fs::remove_dir_all(&root);
     }
