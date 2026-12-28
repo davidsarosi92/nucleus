@@ -2631,24 +2631,28 @@ fn a_primary_killed_under_synchronous_load_loses_no_answered_commit() {
         .execute("CREATE TABLE t (id bigint PRIMARY KEY, w int)", &[])
         .unwrap();
     let answered: std::sync::Arc<std::sync::Mutex<Vec<i64>>> = Default::default();
+    // What ended each writer: said if the commits never come.
+    let ends: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let writers: Vec<_> = (0..4i64)
         .map(|w| {
             let answered = std::sync::Arc::clone(&answered);
+            let ends = std::sync::Arc::clone(&ends);
             let port = free[0];
             std::thread::spawn(move || {
-                let Ok(mut c) = nucleus_client::Client::connect(nucleus_client::Config {
+                let mut c = match nucleus_client::Client::connect(nucleus_client::Config {
                     host: "127.0.0.1".into(),
                     port,
                     ..nucleus_client::Config::default()
-                }) else {
-                    return;
+                }) {
+                    Ok(c) => c,
+                    Err(e) => return ends.lock().unwrap().push(format!("connecting: {e}")),
                 };
                 let mut id = 1_000_000 * (w + 1);
                 loop {
                     id += 1;
                     let sql = format!("INSERT INTO t VALUES ({id}, {w})");
-                    if c.execute(&sql, &[]).is_err() {
-                        return;
+                    if let Err(e) = c.execute(&sql, &[]) {
+                        return ends.lock().unwrap().push(format!("{sql}: {e}"));
                     }
                     answered.lock().unwrap().push(id);
                 }
@@ -2656,7 +2660,9 @@ fn a_primary_killed_under_synchronous_load_loses_no_answered_commit() {
         })
         .collect();
     until("commits under load", &|| {
-        answered.lock().unwrap().len() >= 400
+        let (n, ends) = (answered.lock().unwrap().len(), ends.lock().unwrap());
+        assert!(ends.len() < 4 || n >= 400, "{n} commits, then {ends:?}");
+        n >= 400
     });
     let mut primary = members[0].take().unwrap();
     primary.0.kill().unwrap();

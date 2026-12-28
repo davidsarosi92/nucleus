@@ -27,16 +27,25 @@ pub fn spare_ports(n: usize) -> Vec<u16> {
         h.write_u64(attempt);
         h.write_u32(std::process::id());
         let port = first + (h.finish() % u64::from(BLOCK)) as u16;
-        if !out.contains(&port)
-            && !handed.contains(&port)
-            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-        {
+        if !out.contains(&port) && !handed.contains(&port) && free(port) {
             out.push(port);
         }
     }
     assert_eq!(out.len(), n, "no {n} spare ports from {first} on");
     handed.extend(&out);
     out
+}
+
+/// Whether nothing listens on `port`.  On macOS asked by connecting: a
+/// socket is not closed-on-exec from its first moment there, so a server
+/// another test starts just then may inherit the one bound to ask, and
+/// hold the port while it lives (seen: "Address already in use … by pid …
+/// (nucleus)", the port of a server not yet started).
+fn free(port: u16) -> bool {
+    match cfg!(target_os = "macos") {
+        true => std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        false => std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+    }
 }
 
 /// The ports of a block, and how many blocks there are.
