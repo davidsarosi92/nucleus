@@ -2286,9 +2286,23 @@ five on a server and a device of its own; every result checked:
 
 Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS-27.2.1-arm64-arm-64bit-Mach-O — nucleus 9842ac249+changes — 2026-12-05T22:00:08+00:00
 
-A round with nothing to send costs reading its shapes twice, now and
-`AS OF` the device's position (10,000 rows: 4.1 ms); the server keeps
-nothing per device.  Capturing writes into the outbox adds 1.1 µs a row
+The table is from before `sync_changes` (0.5.1): there a round with
+nothing to send costs reading its shapes twice, now and `AS OF` the
+device's position (10,000 rows: 4.1 ms).  Since then a connected device is
+answered from the rows written since its position.  The server's part of a
+round after one updated row, in the process (2026-12-28, the mean of 100
+rounds, 5 of the whole; the shape 10,000 and 100,000 rows, and 100,000 of
+a table of 1,000,000):
+
+| server's part of a round | whole (ms) | by the keys written (ms) |
+|---|---:|---:|
+| 10,000 rows, 1 device | 4.11 | 0.031 |
+| 10,000 rows, each of 100 devices | 3.84 | 0.031 |
+| 100,000 rows, 1 device | 44.3 | 0.032 |
+| 100,000 of 1,000,000 rows, 1 device | 131 | 0.032 |
+
+A commit took 42 to 47 µs with one device followed and 60 to 83 µs with a
+hundred.  Capturing writes into the outbox adds 1.1 µs a row
 (26.0 against 15.2 ms).  A reconnect costs about 52 µs a write, all
 told: the server's savepoint and statement for each, its answered row,
 and the device's apply.  With the history kept, the versions of rows

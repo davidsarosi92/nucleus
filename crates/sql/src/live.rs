@@ -72,6 +72,10 @@ const TIMED: [&str; 7] = [
     "transaction_timestamp",
 ];
 
+/// The `STABLE` functions that answer from the session's identity and
+/// settings alone.
+const OF_THE_SESSION: [&str; 3] = ["current_user", "session_user", "current_setting"];
+
 /// A session's subscriptions, by name.
 #[derive(Default)]
 pub struct Subscriptions {
@@ -126,8 +130,8 @@ struct ByKey {
 /// A query's plan over one table's rows, each output row of one row:
 /// `Project` over `Filter`s and row-level security over the table's scan
 /// (a sort above dropped: a result is a multiset).
-struct RowwisePlans {
-    table: Table,
+pub(crate) struct RowwisePlans {
+    pub(crate) table: Table,
     /// The plan, the primary key's columns after the query's own.
     full: Plan,
     /// The conditions a row passes, from the scan up: the scan's filter
@@ -143,7 +147,7 @@ struct RowwisePlans {
 
 impl RowwisePlans {
     /// Of `plan`, if it is over one table's rows.
-    fn of(plan: &Plan) -> Option<RowwisePlans> {
+    pub(crate) fn of(plan: &Plan) -> Option<RowwisePlans> {
         let mut p = plan;
         while let Plan::Sort { input, .. } = p {
             p = input;
@@ -248,6 +252,77 @@ impl RowwisePlans {
     fn split(&self, mut row: Row) -> (Vec<u8>, Row) {
         let pk = row.split_off(self.out);
         (crate::catalog::row_key(&self.table, &pk), row)
+    }
+
+    /// Whether a row's answer is its own and the session's: no function
+    /// is called that may read something else (a policy's `STABLE` one
+    /// another table).
+    pub(crate) fn alone(&self) -> bool {
+        let mut alone = true;
+        for e in self.conditions.iter().chain(&self.exprs) {
+            e.walk(&mut |x| {
+                if let Expr::Call(f, _) = x {
+                    alone &= f.volatility() == Volatility::Immutable
+                        || f.routine().is_none() && OF_THE_SESSION.contains(&f.name());
+                }
+            });
+        }
+        alone
+    }
+
+    /// The query's rows of the table's rows under `keys` (in order, each
+    /// once) in `txn`'s snapshot, each with its key: they are read, and
+    /// the filters, policies and projection run on them, as `who`.
+    pub(crate) fn read(
+        &self,
+        cx: &Context<'_>,
+        who: Option<&Arc<Who>>,
+        params: &[Value],
+        txn: &dyn KvTxn,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<(Vec<u8>, Row)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut got = Vec::with_capacity(keys.len());
+        crate::storage::of(&self.table)?.get_many(
+            txn,
+            &self.table,
+            keys,
+            None,
+            &mut crate::enums::Labels::default(),
+            &mut got,
+        )?;
+        let present: Vec<Row> = got.into_iter().flatten().collect();
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+        let budget = (cx.budget)()?;
+        let mut kept = Kept::default();
+        as_who(who, || {
+            crate::budget::with_budget(budget, || {
+                execute(txn, cx.reg, &self.over(present), params, &mut kept)
+            })
+        })?;
+        Ok(kept.rows.into_iter().map(|r| self.split(r)).collect())
+    }
+
+    /// A watch of the table and the catalog, keeping the keys written of
+    /// the table's rows (`None`: the store has none, or the database
+    /// holds [`IN_DATABASE`] already).
+    pub(crate) fn follow(&self, kv: &dyn Kv) -> Option<WriteWatch> {
+        if kv.write_watches() >= IN_DATABASE {
+            return None;
+        }
+        let (keys, table) = self.watched();
+        kv.watch_writes_keyed(self.ranges(), keys, table)
+    }
+
+    /// What it reads: the table, and the catalog's definitions.
+    pub(crate) fn ranges(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        std::iter::once(self.watched().1)
+            .chain(catalogs())
+            .collect()
     }
 
     /// The ranges a watch keeps the keys of: the table's rows; and
@@ -585,12 +660,13 @@ fn ranges_of(txn: &dyn KvTxn, tables: &BTreeSet<String>) -> Result<Vec<(Vec<u8>,
             (start, end)
         })
         .collect();
-    out.extend(
-        crate::catalog_cache::WATCHED
-            .iter()
-            .map(|(s, e)| (s.to_vec(), e.to_vec())),
-    );
+    out.extend(catalogs());
     Ok(out)
+}
+
+/// The catalog's definitions' ranges.
+fn catalogs() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+    (crate::catalog_cache::WATCHED.iter()).map(|(s, e)| (s.to_vec(), e.to_vec()))
 }
 
 /// Refused: a function whose answer changes with time or by itself
@@ -777,31 +853,8 @@ impl Subscription {
         keys.sort_unstable();
         keys.dedup();
         let mut fresh: FastMap<Vec<u8>, Vec<Row>> = FastMap::default();
-        if !keys.is_empty() {
-            let storage = crate::storage::of(&plans.table)?;
-            let mut got = Vec::with_capacity(keys.len());
-            storage.get_many(
-                txn,
-                &plans.table,
-                &keys,
-                None,
-                &mut crate::enums::Labels::default(),
-                &mut got,
-            )?;
-            let present: Vec<Row> = got.into_iter().flatten().collect();
-            if !present.is_empty() {
-                let budget = (cx.budget)()?;
-                let mut kept = Kept::default();
-                as_who(self.who.as_ref(), || {
-                    crate::budget::with_budget(budget, || {
-                        execute(txn, cx.reg, &plans.over(present), &self.params, &mut kept)
-                    })
-                })?;
-                for row in kept.rows {
-                    let (key, row) = plans.split(row);
-                    fresh.entry(key).or_default().push(row);
-                }
-            }
+        for (key, row) in plans.read(cx, self.who.as_ref(), &self.params, txn, &keys)? {
+            fresh.entry(key).or_default().push(row);
         }
         let from = Arc::downgrade(&self.rows);
         let build = FastBuild::default();

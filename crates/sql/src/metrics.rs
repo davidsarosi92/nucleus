@@ -115,6 +115,17 @@ pub static LIVE_APPLIED: Counter = Counter::new(
     "Live queries' runs that applied the rows commits wrote instead of running whole.",
 );
 
+/// A device's shapes compared whole, now and at its position (`SYNC`).
+pub static SYNC_WHOLE: Counter = Counter::new(
+    "nucleus_sync_whole_total",
+    "Shapes of SYNC read whole, now and at the device's position.",
+);
+/// A device's shapes answered from the rows written since its position.
+pub static SYNC_KEYS: Counter = Counter::new(
+    "nucleus_sync_keys_total",
+    "Shapes of SYNC answered from the rows written since the device's position.",
+);
+
 /// Backups made (`BACKUP`, or the server's schedule).
 pub static BACKUPS: Counter = Counter::new(
     "nucleus_backups_total",
@@ -264,6 +275,8 @@ pub fn register() {
             &LIVE_RUNS,
             &LIVE_SHARED,
             &LIVE_APPLIED,
+            &SYNC_WHOLE,
+            &SYNC_KEYS,
             &BACKUPS,
             &BACKUP_FAILURES,
             &BACKUP_FAILING,

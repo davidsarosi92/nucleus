@@ -163,9 +163,22 @@ fn settle(d: &mut Node, server: &mut Node) {
 /// What one run checks: the devices' committed log rows, and those
 /// whose commits a crash left unknown.
 fn converge(seed: u64, rule: &str, history: u64) {
+    // Each way of finding the changes (gh #76).
+    for how in ["auto", "whole"] {
+        converge_by(seed, rule, history, how);
+    }
+}
+
+fn converge_by(seed: u64, rule: &str, history: u64, how: &str) {
     let rng = SplitMix64::new(seed);
     let mut server = Node::new(seed, history, None);
     server.exec(MERGE_COLUMNS, &[]).unwrap();
+    server
+        .exec(
+            &format!("ALTER DATABASE nucleus SET sync_changes = '{how}'"),
+            &[],
+        )
+        .unwrap();
     server
         .exec(
             &format!(

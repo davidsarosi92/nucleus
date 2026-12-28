@@ -466,6 +466,8 @@ pub struct Session {
     presented: Arc<crate::sealed::Presented>,
     /// Its live queries (`SUBSCRIBE`; PLAN.md §M16.6 S2).
     live: crate::live::Subscriptions,
+    /// What it keeps of its devices' shapes between their rounds.
+    synced: crate::sync::rounds::Rounds,
     /// Its prepared statements (`PREPARE`, PLAN.md §M30 A7).
     prepared: crate::prepared::Statements,
     /// Its advisory locks (PLAN.md §M30 A7).
@@ -760,6 +762,7 @@ impl Session {
             normalized: Default::default(),
             presented: Default::default(),
             live: Default::default(),
+            synced: Default::default(),
             prepared: Default::default(),
             advisory: Default::default(),
             channels: Default::default(),
@@ -944,6 +947,7 @@ impl Session {
         self.begin_again();
         self.who = self.login.clone();
         self.live = Default::default();
+        self.synced = Default::default();
         self.prepared = Default::default();
         self.advisory.forget();
         self.channels.forget();
@@ -2348,10 +2352,11 @@ impl Session {
                 let who = Arc::new(who);
                 self.charge_rate(&who)?;
                 let presented = Arc::clone(&self.presented);
+                let mut rounds = std::mem::take(&mut self.synced);
                 let this = &*self;
                 let budget = || this.budget(&who);
                 let now = crate::datetime::from_system(this.kv.wall_clock());
-                crate::datetime::with_now(now, &this.kv, || {
+                let r = crate::datetime::with_now(now, &this.kv, || {
                     crate::access::with_who(&who, || {
                         crate::sealed::with_presented(&presented, || {
                             let ctx = crate::live::Context {
@@ -2360,10 +2365,12 @@ impl Session {
                                 budget: &budget,
                                 requests: &this.requests,
                             };
-                            crate::sync::run(&ctx, sync, params)
+                            crate::sync::run(&ctx, &mut rounds, sync, params)
                         })
                     })
-                })
+                });
+                self.synced = rounds;
+                r
             }
             Statement::Subscribe { .. } | Statement::Changes { .. } | Statement::Unsubscribe(_)
                 if self.block.is_some() =>

@@ -25961,4 +25961,37 @@ has the feature), DOCS, changelog.
   the statement, in a transaction of its own (a record inside it would
   conflict with the statement's own under `audit_statements = all`).
   *Checked*: a key's read 6,840 → 6,869 ns with its statement noted.
-
+- **2026-12-28** — **0.5.1: gh #75–#78, and a log not durable.**
+  *#78, a login ended an open transaction*: every audit record extended
+  one chain, so two that wrote one conflicted.  A record is now put under
+  a key of its own (`WAITING`) in its transaction and chained afterwards,
+  in a transaction that conflicts with nobody; readers see both.  The old
+  chain also kept two concurrent schema changes apart by accident: they
+  meet on a key made for it (`CHANGED`).
+  *The log*: killed while it committed, a server that opened again read
+  what the kernel still held of the log, took it for durable and
+  checkpointed over it; a power cut then lost the log's part and kept the
+  rest.  What the opening reads is synced before it is trusted
+  (PostgreSQL syncs its data directory before a crash recovery, by its
+  documentation of `recovery_init_sync_method`).  Found by #78's tests on
+  the simulated file system.
+  *#77, attached tables written*: with `writable 'true'` alone, by the
+  imported tables' own path, so its limits are the same.  A connector
+  says whether it writes (`Connector::writes`).
+  *#75, columns merged*: not a rule of the engine: `merge:f` takes a
+  stored function, and the merge is an example of 20 lines (three-way, as
+  version control merges text).  Measured, 1,000 writes a request: 62 µs a
+  write without conflicts, 70 with 10 %, 147 when all conflict; so no
+  built-in one.  No clock per column (a CRDT's last writer per field):
+  storage and time on every write, for what `before` says already.
+  *#76, a round by what was written*: a live query's keyed watch (§M16.6
+  S4) kept by the session between rounds.  Not taken: a changefeed or the
+  decoded log for a device that was away (an entry on every commit, for
+  one whole comparison saved per reconnect); it waits for a measurement.
+  *Checked*: 720 rounds of random writes, DDL, policies, rights, settings
+  and lost answers, the same answer both ways each time, 527 of them by
+  the keys; the convergence simulation both ways (150 seeds); four faults
+  put in on purpose, each caught.  4.1 → 0.03 ms at 10,000 rows, 44 →
+  0.03 at 100,000.
+  *Open*: only a row's changed columns sent, and shapes past 100,000 rows
+  with the first copy in parts.

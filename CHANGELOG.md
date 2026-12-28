@@ -21,6 +21,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - `sync_conflict = 'merge:f'` takes a stored function, so an application
   gives its own rule for a device's write that conflicts; `DOCS.md` has
   one that merges the columns changed on both sides (gh #75).
+- `SYNC` finds a connected device's changes from the rows written since its
+  position, not by reading its shapes whole twice: a round after one
+  changed row takes the server 0.03 ms whatever the shape's size (4.1 ms
+  for 10,000 rows before, 44 ms for 100,000).  `sync_changes = whole` keeps the old
+  way; `nucleus_sync_keys_total`, `nucleus_sync_whole_total` (gh #76).
 - Fixed: a device's write to a table with a generated column, or with a
   `GENERATED ALWAYS AS IDENTITY` key, was refused (`428C9`).
 - Fixed: `nucleus migrate diff` left a

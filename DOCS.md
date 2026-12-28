@@ -11959,9 +11959,33 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
   (the skew Kerberos allows; Kulkarni et al.'s bound ε, CockroachDB's
   maximum offset), so one device's wrong clock cannot carry every later
   clock with it.
-- The server keeps nothing per shape. Each request carries its
-  positions, so the cost of a request is that of reading its shapes
-  twice.
+- **By what was written** (gh #76). Each request carries its positions,
+  so the server needs to keep nothing; but while a session lives it keeps,
+  for each shape, the keys commits wrote in the table since the device's
+  position (a live query's watch, §8.47). A round then reads those rows
+  alone, at both snapshots, runs the `WHERE`, the policies and the
+  projection on them, and compares: 0.03 ms for a changed row, whatever
+  the table's size. The keys stay until the device's next position says
+  that it has the answer, so an answer lost is given again. The rows are
+  those the whole comparison finds.
+  - The whole is compared, as above, on a session's first round; for a
+    `WHERE` or a policy that reads something else (a subquery, a `STABLE`
+    or `VOLATILE` function but `current_user`, `session_user` and
+    `current_setting`); for a table that is partitioned or not stored by
+    rows; after a commit not known key by key (DDL, a grant, a policy, a
+    bulk load, more than 4096 keys); and after `SET ROLE` or a setting
+    changed.
+  - `sync_changes` chooses: `auto` (the default) or `whole`, always the
+    whole comparison; `SET` for a session, `ALTER DATABASE … SET` for all.
+  - `nucleus_sync_keys_total` and `nucleus_sync_whole_total` count the
+    shapes answered either way.
+  - A session's watches count among the database's 10,000 (§8.47); past
+    them its shapes are compared whole. Each costs a commit about 0.2 to
+    0.4 µs.
+
+> **New in 0.5.1.** `sync_changes`; a connected device's round costs what
+> was written, not the size of its shapes.
+
 - **A device's writes** (§M16.7 Y2). A request with `device` (its id,
   1 to 200 bytes) carries `writes` in the order of their `seq`. Each
   write is `{"seq", "table", "op", "key", "after", "before", "clock"}`:

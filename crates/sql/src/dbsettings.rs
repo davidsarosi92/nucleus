@@ -241,6 +241,12 @@ pub const KNOWN: &[Known] = &[
         check: duration_text,
     },
     Known {
+        name: crate::sync::rounds::SETTING,
+        default: "auto",
+        description: "how SYNC finds what changed for a device: auto, from the rows written where they are known, else by comparing the shape whole; whole, always so; SET sync_changes overrides",
+        check: crate::sync::rounds::choice,
+    },
+    Known {
         name: "audit_statements",
         default: "none",
         description: "all: every statement is recorded in the audit log; none: only logins and DDL",

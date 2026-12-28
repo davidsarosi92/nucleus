@@ -1137,3 +1137,249 @@ fn a_devices_write_leaves_the_servers_own_columns() {
         );
     }
 }
+
+/// Both ways of finding a shape's changes (gh #76) answer the same: from
+/// the rows written since the device's position, and by comparing the
+/// whole — rows moved in and out by the `WHERE` and by a policy, keys
+/// changed, answers lost, the table altered, rights and settings changed,
+/// more written than is kept key by key.
+#[test]
+fn the_changes_by_the_keys_written_are_those_of_the_whole() {
+    use nucleus_platform::{Rng, SplitMix64};
+    let (mut by_keys, mut rounds) = (0, 0);
+    for seed in 0..12 {
+        let rng = SplitMix64::new(seed);
+        let kv = db(1_000_000);
+        let mut w = Session::new(kv.clone());
+        run(
+            &mut w,
+            "CREATE TABLE t (id int PRIMARY KEY, g int, v text, owner text); CREATE INDEX t_g ON t (g); \
+             INSERT INTO t SELECT x, x % 5, 'v', CASE WHEN x % 2 = 0 THEN 'ann' ELSE 'bob' END \
+               FROM generate_series(1, 200) x; \
+             CREATE ROLE ann LOGIN; GRANT SELECT ON t TO ann; ALTER TABLE t ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY own ON t USING (owner = current_user OR owner = current_setting('app.also', true))",
+        );
+        let login = |how: &str| {
+            let mut s = Session::new(kv.clone());
+            s.login("ann").unwrap();
+            run(&mut s, &format!("SET sync_changes = '{how}'"));
+            s
+        };
+        let (mut auto, mut whole, mut keys) = (login("auto"), login("whole"), login("keys"));
+        let q = [
+            "SELECT id, v FROM t WHERE g < 3",
+            "SELECT * FROM t",
+            "SELECT * FROM t WHERE g = 2 AND v <> 'z'",
+        ][seed as usize % 3];
+        let answer = |s: &mut Session, at: i64| {
+            let a = sync(s, q, at, 0);
+            let mut c = changes(s, &a);
+            c.sort();
+            (
+                position(s, &a),
+                self::at(s, &a, "shapes,0,reset"),
+                self::at(s, &a, "shapes,0,columns"),
+                c,
+            )
+        };
+        let mut held = 0;
+        let mut more = 0;
+        for _ in 0..60 {
+            for _ in 0..rng.below(4) {
+                let (k, n) = (rng.below(220), rng.below(6));
+                let sql = match rng.below(40) {
+                    0..=9 => format!("UPDATE t SET g = {n} WHERE id = {k}"),
+                    10..=17 => format!("UPDATE t SET v = '{}' WHERE id = {k}", ["v", "z", "w"][n as usize % 3]),
+                    18..=22 => format!("DELETE FROM t WHERE id = {k}"),
+                    23..=28 => format!(
+                        "INSERT INTO t (id, g, v, owner) VALUES ({k}, {n}, 'n', 'ann') ON CONFLICT DO NOTHING"
+                    ),
+                    29..=31 => format!("UPDATE t SET owner = '{}' WHERE id = {k}", ["ann", "bob", "eve"][n as usize % 3]),
+                    32 => format!("UPDATE t SET id = 1000 + id WHERE id = {k} AND NOT EXISTS (SELECT 1 FROM t WHERE id = 1000 + {k})"),
+                    33 => "UPDATE t SET v = v || '.' WHERE g < 3".into(),
+                    34 => {
+                        more += 1;
+                        format!("ALTER TABLE t ADD COLUMN c{more} int DEFAULT {n}")
+                    }
+                    35 => format!(
+                        "DROP POLICY own ON t; CREATE POLICY own ON t USING (owner = current_user OR g = {n})"
+                    ),
+                    36 => "REVOKE SELECT ON t FROM ann; GRANT SELECT ON t TO ann".into(),
+                    37 if seed == 3 => {
+                        "INSERT INTO t (id, g, v, owner) SELECT x, 9, 'many', 'ann' FROM generate_series(2000, 7000) x \
+                         ON CONFLICT (id) DO UPDATE SET v = t.v || '+'"
+                            .into()
+                    }
+                    38 => {
+                        // The device's own setting, which the policy reads.
+                        let also = ["bob", "eve"][n as usize % 2];
+                        for s in [&mut auto, &mut whole, &mut keys] {
+                            run(s, &format!("SET app.also = '{also}'"));
+                        }
+                        continue;
+                    }
+                    _ => "ANALYZE t".into(),
+                };
+                run(&mut w, &sql);
+            }
+            let a = answer(&mut auto, held);
+            let b = answer(&mut whole, held);
+            assert_eq!(a, b, "seed {seed}, at {held}: {q}");
+            // (Said to do without, it says when it cannot.)
+            let req = format!(
+                r#"{{"shapes": [{{"name": "s", "query": "{q}", "position": {}}}]}}"#,
+                if held > 0 {
+                    held.to_string()
+                } else {
+                    "null".into()
+                }
+            );
+            match keys.run(&parse("SYNC $1").unwrap().remove(0), &[Value::Text(req)]) {
+                Ok(_) if held > 0 => by_keys += 1,
+                Ok(_) => {}
+                Err(e) => {
+                    assert_eq!(e.code, "55000", "{e}");
+                    // It begins again.
+                    sync(&mut keys, q, 0, 0);
+                }
+            }
+            rounds += 1;
+            // An answer lost now and then: asked again from where it was.
+            if rng.below(5) > 0 {
+                held = a.0;
+            }
+        }
+    }
+    println!("{by_keys} of {rounds} by keys");
+    assert!(by_keys * 2 > rounds, "{by_keys} of {rounds} by keys");
+}
+
+/// What is answered from the keys written, and what cannot be.
+#[test]
+fn a_connected_device_is_answered_from_what_was_written() {
+    let kv = db(1_000_000);
+    let (mut w, mut s) = (Session::new(kv.clone()), Session::new(kv.clone()));
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, g int); INSERT INTO t SELECT x, x % 2 FROM generate_series(1, 100) x; \
+         CREATE TABLE other (g int); \
+         CREATE FUNCTION wanted(x int) RETURNS bool LANGUAGE sql STABLE AS \
+           'SELECT NOT EXISTS (SELECT 1 FROM other o WHERE o.g = x)'",
+    );
+    run(&mut s, "SET sync_changes = 'keys'");
+    let q = "SELECT * FROM t WHERE g = 1";
+    let refused = |s: &mut Session, q: &str, at: i64| {
+        let req = format!(r#"{{"shapes": [{{"name": "s", "query": "{q}", "position": {at}}}]}}"#);
+        let e = s
+            .run(&parse("SYNC $1").unwrap().remove(0), &[Value::Text(req)])
+            .unwrap_err();
+        assert_eq!(e.code, "55000", "{e}");
+    };
+    let a = sync(&mut s, q, 0, 0);
+    let first = position(&mut s, &a);
+    run(
+        &mut w,
+        "UPDATE t SET g = 1 WHERE id = 2; UPDATE t SET g = 0 WHERE id = 1",
+    );
+    let both = [r#"-1 {"g": 1, "id": 1}"#, r#"1 {"g": 1, "id": 2}"#];
+    let a = sync(&mut s, q, first, 0);
+    assert_eq!(changes(&mut s, &a), both);
+    // The answer was lost, and another commit came: both from there.
+    run(&mut w, "DELETE FROM t WHERE id = 3");
+    let a = sync(&mut s, q, first, 0);
+    assert_eq!(
+        changes(&mut s, &a),
+        [both[0], r#"-1 {"g": 1, "id": 3}"#, both[1]]
+    );
+    let at = position(&mut s, &a);
+    // Taken: nothing more; and nothing of a row outside the shape.
+    run(&mut w, "UPDATE t SET g = 2 WHERE id = 4");
+    let a = sync(&mut s, q, at, 0);
+    assert!(changes(&mut s, &a).is_empty());
+    // The device kept its old position (nothing had come).
+    run(&mut w, "INSERT INTO t VALUES (500, 1)");
+    let a = sync(&mut s, q, at, 0);
+    assert_eq!(changes(&mut s, &a), [r#"1 {"g": 1, "id": 500}"#]);
+    // From before what this session answered: not known.
+    refused(&mut s, q, first);
+    // The catalog changed; a condition that reads another table.
+    let a = sync(&mut s, q, 0, 0);
+    let at = position(&mut s, &a);
+    run(&mut w, "CREATE ROLE somebody");
+    refused(&mut s, q, at);
+    for q in [
+        "SELECT * FROM t WHERE wanted(g)",
+        "SELECT * FROM t WHERE g NOT IN (SELECT g FROM other)",
+    ] {
+        let a = sync(&mut s, q, 0, 0);
+        let at = position(&mut s, &a);
+        refused(&mut s, q, at);
+    }
+    run(&mut s, "SET sync_changes = 'perhaps'");
+    let e = s.execute("SYNC '{}'").unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+    // The session's end, or its return to a pool, ends the watches.
+    run(&mut s, "RESET sync_changes");
+    sync(&mut s, q, 0, 0);
+    assert_eq!(kv.write_watches(), 1);
+    s.discard_all().unwrap();
+    assert_eq!(kv.write_watches(), 0);
+}
+
+/// A device answered while others commit all the time: no commit falls
+/// between what is watched and what is read.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn no_commit_is_missed_while_others_write() {
+    let kv = db(1_000_000);
+    let (mut w, mut s) = (Session::new(kv.clone()), Session::new(kv));
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, g int); INSERT INTO t SELECT x, 0 FROM generate_series(1, 50) x",
+    );
+    let writer = std::thread::spawn(move || {
+        for i in 0..3000 {
+            let sql = match i % 7 {
+                0 => format!("DELETE FROM t WHERE id = {}", i % 50),
+                1 => format!(
+                    "INSERT INTO t VALUES ({}, {i}) ON CONFLICT DO NOTHING",
+                    i % 50
+                ),
+                _ => format!("UPDATE t SET g = {i} WHERE id = {}", i * 13 % 50),
+            };
+            run(&mut w, &sql);
+        }
+        w
+    });
+    let mut held = std::collections::BTreeSet::new();
+    let mut at = 0;
+    loop {
+        let over = writer.is_finished();
+        let a = sync(&mut s, "SELECT * FROM t", at, 0);
+        at = position(&mut s, &a);
+        let mut keys = std::collections::BTreeMap::new();
+        for r in held {
+            let r: String = r;
+            keys.insert(r.split("\"id\": ").nth(1).unwrap().to_string(), r);
+        }
+        for c in changes(&mut s, &a) {
+            let (d, r) = c.split_once(' ').unwrap();
+            let k = r.split("\"id\": ").nth(1).unwrap().to_string();
+            match d {
+                "1" => keys.insert(k, r.to_string()),
+                _ => keys.remove(&k),
+            };
+        }
+        held = keys.into_values().collect();
+        if over {
+            break;
+        }
+    }
+    let mut w = writer.join().unwrap();
+    let now = texts(
+        &mut w,
+        "SELECT json_build_object('g', g, 'id', id)::text FROM t",
+        &[],
+    );
+    assert_eq!(held, now.into_iter().collect());
+}

@@ -14,7 +14,8 @@
 //! answers, at one snapshot, each shape's changes since the device's
 //! position — the shape read at that commit and now, compared by
 //! primary key (time travel, §M14.14); the whole shape when the history
-//! no longer reaches it.  Prior art: ElectricSQL's shapes (one table, a
+//! no longer reaches it.  While its session lives, the rows compared are
+//! those written since alone ([`rounds`], gh #76).  Prior art: ElectricSQL's shapes (one table, a
 //! `WHERE`, an offset to resume from, a refetch when it is gone).
 
 use std::collections::HashMap;
@@ -31,7 +32,10 @@ use crate::live::{Asked, Context};
 use crate::session::{OutColumn, Output};
 use crate::types::{DataType, Row, Value};
 
+use rounds::Rounds;
+
 pub mod device;
+pub(crate) mod rounds;
 
 /// The most shapes one request may name.
 pub const SHAPES: usize = 64;
@@ -353,7 +357,8 @@ fn answer_shape(
     cx: &Context<'_>,
     s: &Shape,
     now: &mut dyn KvTxn,
-    keep: bool,
+    writes: &[Write],
+    rounds: &mut Rounds,
 ) -> Result<ShapeAnswer> {
     of_a_table(cx, &s.table)?;
     let Some(t) = crate::catalog::get_table(&*now, &s.table)? else {
@@ -380,10 +385,22 @@ fn answer_shape(
             })?
     };
     crate::live::refuse_timed(&bound_check.plan)?;
-    let ran = read_shape(cx, s, now)?;
-    let keys = key_positions(&t, &ran.columns)?;
+    if let Some(at) = s.position
+        && at > now.read_ts()
+    {
+        return Err(Error::invalid_parameter(format!(
+            "SYNC: shape \"{}\"'s position is past the server's newest commit",
+            s.name
+        )));
+    }
+    let keep = writes.iter().any(|w| w.table == s.table);
+    let read = match rounds.written(cx, s, &*now, &t, &bound_check, writes)? {
+        Some(r) => r,
+        None => compared_whole(cx, s, now, &t)?,
+    };
+    let keys = key_positions(&t, &read.columns)?;
     let key_of = |r: &Row| -> Row { keys.iter().map(|&i| r[i].clone()).collect() };
-    let defined = ran
+    let defined = read
         .columns
         .iter()
         .map(|o| {
@@ -396,28 +413,20 @@ fn answer_shape(
             )
         })
         .collect();
-    let key: Vec<String> = keys.iter().map(|&i| ran.columns[i].name.clone()).collect();
-    let past = match s.position {
-        None => None,
-        Some(at) if at > now.read_ts() => {
-            return Err(Error::invalid_parameter(format!(
-                "SYNC: shape \"{}\"'s position is past the server's newest commit",
-                s.name
-            )));
-        }
-        Some(at) => past_rows(cx, s, &t, &ran.columns, at)?,
-    };
+    let key: Vec<String> = (keys.iter())
+        .map(|&i| read.columns[i].name.clone())
+        .collect();
     let mut changes = Vec::new();
-    let reset = past.is_none();
-    match past {
-        None => changes.extend(ran.rows.iter().map(|r| (1, r.clone()))),
+    let reset = read.past.is_none();
+    match read.past {
+        None => changes.extend(read.rows.iter().map(|r| (1, r.clone()))),
         Some(old) => {
             let mut before: HashMap<Row, Row> = HashMap::with_capacity(old.len());
             for r in old {
                 before.insert(key_of(&r), r);
             }
             let mut came = Vec::new();
-            for r in &ran.rows {
+            for r in &read.rows {
                 match before.remove(&key_of(r)) {
                     Some(o) if &o == r => {}
                     _ => came.push((1, r.clone())),
@@ -436,8 +445,13 @@ fn answer_shape(
             changes.extend(came);
         }
     }
+    if !read.by_keys {
+        rounds.compared(s, now.read_ts(), !reset && changes.is_empty());
+    } else if changes.is_empty() {
+        rounds.quiet(s, now.read_ts());
+    }
     let current = if keep {
-        ran.rows.iter().map(|r| (key_of(r), r.clone())).collect()
+        read.rows.iter().map(|r| (key_of(r), r.clone())).collect()
     } else {
         HashMap::new()
     };
@@ -446,12 +460,41 @@ fn answer_shape(
         name: s.name.clone(),
         table: t.name.clone(),
         reset,
-        columns: ran.columns,
+        columns: read.columns,
         defined,
         key,
         changes,
-        ranges: ran.ranges,
+        ranges: read.ranges,
         defined_table: t,
+    })
+}
+
+/// What is compared of a shape: its rows now and at the device's
+/// position, all of them or (`by_keys`) those that may differ.
+pub(crate) struct Compared {
+    pub(crate) columns: Vec<OutColumn>,
+    pub(crate) rows: Vec<Row>,
+    /// `None`: they cannot be read.
+    pub(crate) past: Option<Vec<Row>>,
+    pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) by_keys: bool,
+}
+
+/// The shape read whole, now and at the device's position.
+fn compared_whole(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn, t: &Table) -> Result<Compared> {
+    crate::metrics::SYNC_WHOLE.inc();
+    let ran = read_shape(cx, s, now)?;
+    key_positions(t, &ran.columns)?;
+    let past = match s.position {
+        None => None,
+        Some(at) => past_rows(cx, s, t, &ran.columns, at)?,
+    };
+    Ok(Compared {
+        columns: ran.columns,
+        rows: ran.rows,
+        past,
+        ranges: ran.ranges,
+        by_keys: false,
     })
 }
 
@@ -591,7 +634,11 @@ pub(crate) fn out_columns() -> Vec<OutColumn> {
 /// shapes read at one snapshot and their changes since the device's
 /// positions answered — after waiting up to `wait` for a commit to their
 /// tables when there are none.
-pub(crate) fn exchange(cx: &Context<'_>, request_value: &Value) -> Result<Output> {
+pub(crate) fn exchange(
+    cx: &Context<'_>,
+    rounds: &mut Rounds,
+    request_value: &Value,
+) -> Result<Output> {
     let b = document(request_value)?;
     let req = request(&b)?;
     if let Some(c) = req.clock {
@@ -618,14 +665,15 @@ pub(crate) fn exchange(cx: &Context<'_>, request_value: &Value) -> Result<Output
         Duration::ZERO
     };
     let deadline = Instant::now() + wait;
+    // (Before the snapshot answered at: no commit falls between.)
+    rounds.follow(cx, &req.shapes)?;
     let mut watch: Option<nucleus_kv::WriteWatch> = None;
     loop {
         let mut now = cx.kv.begin(TxnOptions::read_only())?;
         let at = now.read_ts();
         let mut answers = Vec::with_capacity(req.shapes.len());
         for s in &req.shapes {
-            let keep = req.writes.iter().any(|w| w.table == s.table);
-            answers.push(answer_shape(cx, s, &mut *now, keep)?);
+            answers.push(answer_shape(cx, s, &mut *now, &req.writes, rounds)?);
         }
         let results = results(&*now, &req.writes, &outcomes, &answers)?;
         drop(now);
@@ -1622,10 +1670,15 @@ pub(crate) fn arg(a: &crate::ast::SyncArg, params: &[Value]) -> Result<Value> {
 }
 
 /// Runs a `SYNC` statement (outside a transaction, as the session's user).
-pub(crate) fn run(cx: &Context<'_>, s: &crate::ast::Sync, params: &[Value]) -> Result<Output> {
+pub(crate) fn run(
+    cx: &Context<'_>,
+    rounds: &mut Rounds,
+    s: &crate::ast::Sync,
+    params: &[Value],
+) -> Result<Output> {
     use crate::ast::Sync;
     match s {
-        Sync::Exchange(a) => exchange(cx, &arg(a, params)?),
+        Sync::Exchange(a) => exchange(cx, rounds, &arg(a, params)?),
         Sync::Shape { name, query } => device::shape(cx, name, query),
         Sync::DropShape(name) => device::drop_shape(cx, name),
         Sync::Request(wait) => {
