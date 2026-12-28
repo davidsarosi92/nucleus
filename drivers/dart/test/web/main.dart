@@ -32,6 +32,8 @@ Future<int> _run() async {
       conformance();
       common();
     });
+    await db.checkpoint();
+    log('ok    checkpoint()');
     // A connection string reaches the same engine: a second database,
     // in memory, opened and closed with its connection.
     final c = await connectTo(':memory:', libraryPath: _worker);

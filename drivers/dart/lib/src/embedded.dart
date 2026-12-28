@@ -209,7 +209,10 @@ class Database {
   static String engineVersion({String? libraryPath}) => cString(_load(libraryPath).version());
 
   /// Opens it.  [options]: `"cache=64MB; sync=ordered|full; wal=minimal|full;
-  /// history=1h; upgrade=auto|hold; upgrade-backup=on|off|<dir>"`.
+  /// history=1h; checkpoint=16MB; upgrade=auto|hold;
+  /// upgrade-backup=on|off|<dir>"`.  `checkpoint` is how much log is kept
+  /// on disk before it is let go of: 16MB on Android and iOS unless given,
+  /// 1GB elsewhere.
   /// [libraryPath] names the engine's library instead of the bundled one.
   static Future<Database> open([String path = ':memory:', String options = '', String? libraryPath]) async {
     final e = _load(libraryPath);
@@ -242,6 +245,18 @@ class Database {
     final (c, error) = _e.withError((err) => _e.connect(Pointer.fromAddress(_db), err));
     if (c == nullptr) throw NucleusError('cannot start a session: ${error ?? 'unknown error'}', '08001');
     return _Session.start(_e, c, this);
+  }
+
+  /// Writes what the log holds to the data files and lets go of the log:
+  /// for when an app goes to the background, where it may be killed
+  /// rather than closed.  (`CHECKPOINT`, on a session of its own.)
+  Future<void> checkpoint() async {
+    final c = await connect();
+    try {
+      await c.query('CHECKPOINT');
+    } finally {
+      await c.close();
+    }
   }
 
   /// Closes it: its sessions end (each after its statement), and a

@@ -36,6 +36,23 @@ statement never holds up the UI. Each `connect()` is a session; several
 run at once. There is no login: `connect(user: …)` says who the session
 runs as.
 
+**The log's size.** What is written goes to a log first (`wal/`), let go
+of from time to time: past 16 MB on Android and iOS, 1 GB elsewhere, or
+as the option says — `Database.open(path, 'checkpoint=32MB')`; the files
+may take twice that. `await db.checkpoint()` lets go of it now: for when
+the app goes to the background, where it may be killed, not closed.
+
+> **New in 0.5.2.** `Database.checkpoint()` and the option `checkpoint`.
+
+**A full disk** fails the write that finds no room, `NucleusError` with
+the code `53100`; reads go on, and writes once there is room. After a
+failed sync (`58030`, `an earlier sync failed; reopen the database`)
+writes are refused until the database is opened again: `close()` throws
+then too, but the folder is free, and `Database.open` finds everything
+that was committed.
+
+> **Changed in 0.5.2.** A full disk was `58030`, and every later call failed, reads too, until the database was opened again.
+
 **Where the engine comes from:** the package's build hook (Dart's
 native assets) puts the engine for the target being built into the app
 — downloaded from the release matching the package's version, its
@@ -95,6 +112,63 @@ changes — any session's, any process's writing the database — from a
 live query on a session of its own; `watching()` returns once it is set
 up. In a page it is polled every 50 ms: a key changed twice between
 two looks comes once, with its last value.
+
+### A box in memory
+
+> **New in 0.5.2.** `memoryBox`, in the package's 0.1.6.
+
+`box` asks the database at each read. For an interface that must answer at
+once (a cache's), or for many small reads, open the same box in memory:
+
+```dart
+final cache = await store.memoryBox<Object?>('cache', onError: (e, _) => log('$e'));
+cache.put('a', {'n': 1});        // in memory now, written behind
+final a = cache.get('a');        // no Future; also containsKey, keys, values, toMap, length
+await cache.put('b', 2);         // or wait until it is durable
+await cache.flush();             // everything so far is: when the app goes to the background
+```
+
+- Every entry is in memory: it is for what fits there.
+- Writes made while a commit runs are joined, a key written many times
+  once. What is written is the value as it was when it was put.
+- A write that fails leaves memory as it is, and goes again with the next
+  write or `flush()`; `unsaved` counts such entries. Its error is the
+  `Future`'s. With `onError` it is told there too, and a `Future` nobody
+  waits for raises nothing; without it, that is an unhandled error.
+- The box takes itself for the only writer. With `follow: true` it takes
+  over what other sessions write (a live query on a session of its own).
+- Values are shared with the caller, as in a `Map`; with `copy: true` they
+  are copied on their way in and out.
+- It writes on a session of its own, so never within a transaction of
+  `store.client`'s.
+
+`nucleus_graphql` puts the `graphql` package's `Store` over it.
+
+### Limits
+
+> **New in 0.5.2.** `BoxLimits`, in the package's 0.1.6.
+
+Both kinds of box can be held to a size and an age:
+
+```dart
+final cache = await store.memoryBox<Object?>('cache',
+    limits: BoxLimits(maxBytes: 20 << 20, maxEntries: 5000, maxAge: Duration(days: 7),
+        evict: Evict.lru, keep: (key) => key == 'root'));
+print(cache.stats);              // entries, bytes, evicted, expired (box: await box.stats())
+```
+
+- Over a limit, entries leave until the box is at 90 % of it (`target`):
+  the least recently used (`Evict.lru`), the least recently written
+  (`Evict.oldest`), or none, the write refused with `53400` (`Evict.none`).
+  An entry larger than `maxBytes` alone is refused too.
+- Those `keep` names never leave for room.
+- An entry older than `maxAge` is not read any more, and is deleted.
+- When an entry was last read is kept in memory, saved by `flush()` and
+  `close()`: an app killed before forgets the reads since, not the entries.
+- `maxBytes` counts the entries as json. The files hold old versions and
+  the log too: bound the log with `Database.open`'s option `checkpoint`.
+- The limits are the opened box's, not the collection's: a program without
+  them writes past them.
 
 ## Sync
 

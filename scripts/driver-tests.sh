@@ -207,7 +207,11 @@ for lang in "${langs[@]}"; do
       # its build hook's packages fetched when not in the cache.
       (cd "$root/drivers/dart" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
         && dart analyze --fatal-infos . >/dev/null \
-        && dart run test/nucleus_test.dart) ;;
+        && dart run test/nucleus_test.dart)
+      # The graphql package's store over it (its one dependency besides).
+      (cd "$root/drivers/dart_graphql" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
+        && dart analyze --fatal-infos . >/dev/null \
+        && NUCLEUS_URL="nucleus://$NUCLEUS_HOST:$NUCLEUS_PORT/nucleus" dart run test/store_test.dart) ;;
     dart-embedded)
       # The Dart suite on a database in the process (PLAN.md §M14.36 DF2,
       # DF3), the engine bundled by the package's build hook as an app's

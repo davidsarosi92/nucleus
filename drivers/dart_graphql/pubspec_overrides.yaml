@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+# (In this repository: the driver beside it.  Not published.)
+dependency_overrides:
+  nucleus_db:
+    path: ../dart

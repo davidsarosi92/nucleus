@@ -820,4 +820,228 @@ void common() {
     eq(await store.boxExists(name), false);
     await store.close();
   });
+
+  test('a box in memory', () async {
+    final base = await open();
+    final store = BoxStore(base, open);
+    final name = table();
+    final errors = <Object>[];
+    final box = await store.memoryBox<Object?>(name, onError: (e, _) => errors.add(e));
+    check(identical(await store.memoryBox<Object?>(name), box), 'the same box again');
+    // Read at once, durable once the future completes.
+    final put = box.put('theme', 'dark');
+    eq(box.get('theme'), 'dark');
+    eq(box['missing'], null);
+    eq(box.get('missing', defaultValue: 'x'), 'x');
+    eq(box.unsaved, 1);
+    await put;
+    eq(box.unsaved, 0);
+    eq(await box.box.get('theme'), 'dark');
+    // Joined: a key put many times while a commit runs is written once.
+    final versions = await store.box<Object?>(name);
+    final events = <BoxEvent>[];
+    final watching = (await versions.watching(key: 'n')).listen(events.add);
+    for (var i = 0; i < 500; i++) {
+      box.put('n', i);
+    }
+    box.putAll({
+      'a': {
+        'x': [1, 2]
+      },
+      7: null
+    });
+    box.delete('theme');
+    eq(box.length, 3);
+    eq(box.keys, ['n', 'a', 7]);
+    eq(box.values.first, 499);
+    eq(box.containsKey(7), true);
+    await box.flush();
+    eq(await versions.toMap(), box.toMap());
+    for (var i = 0; i < 200 && events.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    await watching.cancel();
+    eq(events.map((e) => e.value).toList(), [499], 'written once');
+    // What is written is the value as it was put.
+    final list = [1];
+    box.put('list', list);
+    list.add(2);
+    await box.flush();
+    eq(await versions.get('list'), [1]);
+    // A wrong value or key is refused at once, memory as it was.
+    final loop = <Object?>[];
+    loop.add(loop);
+    await fails('22023', () async => box.put('bad', loop));
+    await fails('22023', () async => box.put(1.5, 1));
+    eq(box.containsKey('bad'), false);
+    // Emptied, then written to: in that order.
+    box.clear();
+    box.put('after', 1);
+    eq(box.toMap(), {'after': 1});
+    await box.flush();
+    eq(await versions.toMap(), {'after': 1});
+    // A write that fails: memory stands, the write goes again.
+    final t = ident(name);
+    await base.query('ALTER TABLE $t RENAME TO ${ident('${name}_away')}');
+    await fails(null, () => box.put('later', 2));
+    eq(errors.length, 1);
+    eq([box.get('later'), box.unsaved], [2, 1]);
+    box.put('later', 3).ignore();
+    box.delete('after').ignore();
+    await fails(null, box.flush);
+    await base.query('ALTER TABLE ${ident('${name}_away')} RENAME TO $t');
+    await box.flush();
+    eq(box.unsaved, 0);
+    eq(await versions.toMap(), {'later': 3});
+    // Not part of a transaction the store's connection is in.
+    await base.query('BEGIN');
+    await box.put('own', 1);
+    await base.query('ROLLBACK');
+    eq(await versions.get('own'), 1);
+    // Closed, what it holds is written; opened again, it is read.
+    box.put('last', 'x');
+    await box.close();
+    await fails('08003', () async => box.get('last'));
+    final again = await store.memoryBox<Object?>(name, copy: true);
+    eq(again.toMap(), {'last': 'x', 'later': 3, 'own': 1});
+    // Copied: a value in the hand is not the box's.
+    final m = <String, dynamic>{
+      'a': <dynamic>[1]
+    };
+    again.put('m', m);
+    (m['a'] as List).add(2);
+    ((again.get('m') as Map)['a'] as List).add(3);
+    eq(again.get('m'), {
+      'a': [1]
+    });
+    await store.close(); // (writes it)
+    final s2 = BoxStore(await open(), open);
+    eq(await (await s2.box<Object?>(name)).get('m'), {
+      'a': [1]
+    });
+    await s2.deleteBox(name);
+    await s2.close();
+  });
+
+  test('a box in memory follows what others write', () async {
+    final store = BoxStore(await open(), open);
+    final name = table();
+    final box = await store.memoryBox<Object?>(name, follow: true);
+    final other = BoxStore(await open(), open);
+    final theirs = await other.box<Object?>(name);
+    Future<void> until(bool Function() ok, String what) async {
+      for (var i = 0; i < 400 && !ok(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      check(ok(), what);
+    }
+
+    await theirs.put('a', 1);
+    await until(() => box.get('a') == 1, 'theirs seen');
+    await theirs.delete('a');
+    await until(() => !box.containsKey('a'), 'their delete seen');
+    // Both write one key, many times: at the end both hold the same, and
+    // ours is never seen going back.
+    var back = false;
+    for (var i = 1; i <= 60; i++) {
+      box.put('mine', i);
+      if (i % 3 == 0) await theirs.put('both', -i);
+      if (i % 5 == 0) await box.put('both', i);
+      back |= box.get('mine') != i;
+    }
+    await box.flush();
+    check(!back, 'ours stands');
+    final want = await theirs.toMap();
+    await until(() => same(box.toMap(), want), 'the same at the end');
+    await other.close();
+    await store.deleteBox(name);
+    await store.close();
+  });
+
+  test('a box with limits', () async {
+    final store = BoxStore(await open(), open);
+    for (final memory in [false, true]) {
+      final name = table();
+      Future<(Future<void> Function(Object, Object?), Future<Object?> Function(Object), Future<List<Object>> Function(), Future<BoxStats> Function(), Future<void> Function())>
+          opened(BoxStore s, BoxLimits limits, [String? n]) async {
+        if (memory) {
+          final b = await s.memoryBox<Object?>(n ?? name, limits: limits);
+          return (b.put, (Object k) async => b.get(k), () async => b.keys, () async => b.stats, b.flush);
+        }
+        final b = await s.box<Object?>(n ?? name, limits: limits);
+        return (b.put, (Object k) => b.get(k), b.keys, b.stats, b.flush);
+      }
+
+      final lru = BoxLimits(maxEntries: 10, keep: (k) => k == 'root');
+      var (put, get, keys, stats, flush) = await opened(store, lru);
+      await put('root', 0);
+      for (var i = 0; i < 10; i++) {
+        await put(i, i);
+        eq(await get(1), i < 1 ? null : 1); // (read again and again)
+      }
+      // 11 were over 10: down to 9, the least recently used gone, the
+      // kept one and the one read not.
+      eq((await keys()).toSet(), {'root', 1, 3, 4, 5, 6, 7, 8, 9});
+      var s = await stats();
+      eq([s.entries, s.evictions, s.expired], [9, 2, 0]);
+      check(s.bytes > 0, 'bytes counted');
+      await get(3);
+      await flush();
+      // The database holds what the box does, and the order is kept.
+      final s2 = BoxStore(await open(), open);
+      eq((await (await s2.box<Object?>(name)).keys()).toSet(), (await keys()).toSet());
+      await s2.close();
+      final s3 = BoxStore(await open(), open);
+      (put, get, keys, stats, flush) = await opened(s3, lru);
+      await put('x', 1);
+      await put('y', 1);
+      eq((await keys()).toSet(), {'root', 6, 7, 8, 9, 1, 3, 'x', 'y'});
+      await flush();
+      await s3.close();
+
+      // Bytes: an entry that can never fit is refused.
+      final sized = table();
+      (put, get, keys, stats, flush) =
+          await opened(store, const BoxLimits(maxBytes: 1000, evict: Evict.oldest), sized);
+      for (var i = 0; i < 20; i++) {
+        await put(i, 'x' * 98); // (100 as json, and its key)
+        await get(0);
+      }
+      s = await stats();
+      check(s.bytes <= 1000 && s.entries >= 8, '$s');
+      eq((await keys()).last, 19);
+      eq(await get(0), null, 'the oldest goes though it was read');
+      await fails('53400', () => put('big', 'x' * 1000));
+      eq((await stats()).entries, s.entries);
+
+      // None leaves: the write is refused.
+      final full = table();
+      (put, get, keys, stats, flush) = await opened(store, const BoxLimits(maxEntries: 2, evict: Evict.none), full);
+      await put('a', 1);
+      await put('b', 1);
+      await fails('53400', () => put('c', 1));
+      await put('b', 2);
+      eq(await keys(), ['a', 'b']);
+
+      // Too old: not read, then deleted.
+      final aged = table();
+      (put, get, keys, stats, flush) =
+          await opened(store, const BoxLimits(maxAge: Duration(milliseconds: 600)), aged);
+      await put('a', 1);
+      eq(await get('a'), 1);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      eq(await get('a'), null);
+      eq(await keys(), []);
+      eq((await stats()).entries, 0);
+      await put('b', 1);
+      await flush();
+      final plain = BoxStore(await open(), open);
+      eq(await (await plain.box<Object?>(aged)).keys(), ['b']);
+      for (final n in [name, sized, full, aged]) {
+        await store.deleteBox(n);
+      }
+      await plain.close();
+    }
+    await store.close();
+  });
 }

@@ -294,12 +294,23 @@ void vm() {
     await b.close();
     final dir = Directory.systemTemp.createTempSync('nucleus-dart-');
     try {
-      final db = await Database.open(dir.path, 'cache=16MB');
+      final db = await Database.open(dir.path, 'cache=16MB; checkpoint=64MB');
       final c1 = await db.connect();
       await c1.query('CREATE TABLE kept (n INT)');
       await c1.query('INSERT INTO kept VALUES (7)');
       final c2 = await db.connect();
       eq((await c2.query('SELECT n FROM kept')).rows[0][0], 7);
+      // A checkpoint, sessions open, lets go of the log.
+      int log() => Directory('${dir.path}/wal')
+          .listSync(recursive: true)
+          .whereType<File>()
+          .fold(0, (n, f) => n + f.lengthSync());
+      await c1.query("INSERT INTO kept SELECT 7 FROM generate_series(1, 200000)");
+      final before = log();
+      await db.checkpoint();
+      if (before < 4 << 20 || log() >= 4 << 20) throw 'the log: $before, then ${log()}';
+      await c1.query('DELETE FROM kept');
+      await c1.query('INSERT INTO kept VALUES (7)');
       await c1.close();
       await c2.close();
       await db.close();

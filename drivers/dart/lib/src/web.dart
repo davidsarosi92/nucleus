@@ -128,6 +128,17 @@ class Database {
     }
   }
 
+  /// Writes what the log holds to the data files and lets go of the log.
+  /// (`CHECKPOINT`, on a session of its own.)
+  Future<void> checkpoint() async {
+    final c = await connect();
+    try {
+      await c.query('CHECKPOINT');
+    } finally {
+      await c.close();
+    }
+  }
+
   /// Closes it: a directory is checkpointed and free for others again.
   Future<void> close() async {
     final db = _db;

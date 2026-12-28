@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.6 — unreleased (preview)
+
+- `BoxStore.memoryBox`: a box held in memory — `get`, `containsKey`,
+  `keys`, `values`, `toMap`, `length` at once, without a `Future` — and
+  written behind, writes joined; `flush`, `unsaved`, `onError`, `follow`,
+  `copy` (gh #82).  `box` is as it was.
+- `BoxLimits` for both kinds of box: `maxBytes`, `maxEntries`, `maxAge`,
+  `evict` (`lru`, `oldest`, `none`), `keep`; `BoxStats` (gh #83).
+- `Database.checkpoint()`, and `Database.open`'s option `checkpoint=16MB`:
+  the log kept on disk — 16 MB by default on Android and iOS, where it was
+  1 GB (gh #80).
 
 ## 0.1.5 — 2026-12-28 (preview)
 
