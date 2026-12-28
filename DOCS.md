@@ -2529,7 +2529,7 @@ each is kept and why, without values: `docs/release-secrets.md`.
 | SwiftPM (`PUBLISH_SWIFT`) | `nucleus-swift` (the mirror) tagged with the Swift driver's version: a commit on its main whose `Package.swift` names the release's `NucleusEmbedded-<v>.xcframework.zip` by URL and checksum | the checksum (SHA-256) | `DRIVERS_MIRROR_TOKEN` in `release` too |
 | Go (`PUBLISH_GO`) | `github.com/davidsarosi92/nucleus-go` (the mirror) tagged `v<version>` with the Go driver's version | Go's checksum database | `DRIVERS_MIRROR_TOKEN` in `release`, with access to `nucleus-go` |
 | NuGet (`PUBLISH_NUGET`) | `Nucleus.Data` and its symbols | trusted publishing (OIDC) | an account on nuget.org, its trusted-publishing policy (this repository, `release.yml`, `release`), its name in the variable `NUGET_USER` |
-| pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled |
+| pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled and the tag pattern `dart-v{{version}}` (the release makes that tag; the environment `release` admits `dart-v*`) |
 
 `registries.py`'s other commands make the packages: `wheels` (from the
 `dart-engines` job's libraries; `build_wheel.py` reads the platform from

@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # The Dart and Flutter driver, nucleus_db, published on pub.dev (PLAN.md
-# §M28 D3).  Started by release.yml's pub job with a release's tag (or by
-# hand, for the first version pub.dev wants published by its owner):
+# §M28 D3).  Started by release.yml's pub job from the driver's own tag,
+# `dart-v<its version>` (pub.dev's tag pattern `dart-v{{version}}`), with
+# the release named (or by hand, as the first version was):
 # the release's dart-engines.json put in as hook/engines.json — where the
 # build hook finds each target's engine and the sum it must have — and
 # the database's notices beside the driver's (the engine the hook

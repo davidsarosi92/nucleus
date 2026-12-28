@@ -838,7 +838,10 @@ jobs:
   # pub.dev: nucleus_db, by publish-dart.yml (pub.dev takes a package
   # only from the workflow its admin page names; started here, with
   # "publishing from workflow_dispatch events" enabled there), which puts
-  # this release's dart-engines.json in as hook/engines.json.  The first
+  # this release's dart-engines.json in as hook/engines.json.  pub.dev
+  # wants it started from a tag naming the package's own version (its tag
+  # pattern: `dart-v{{version}}`), made here on the release's commit; the
+  # environment `release` admits `dart-v*` beside `v*`.  The first
   # version is published by hand (pub.dev's rule), the same way.
   pub:
     needs: release
@@ -846,7 +849,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - name: Started
@@ -857,5 +860,9 @@ jobs:
           if python3 scripts/registries.py published pub "$name" "$version"; then
             echo "$name $version: on pub.dev already"
           else
-            gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f release="$GITHUB_REF_NAME"
+            tag="dart-v$version"
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$(git rev-parse HEAD)"
+            fi
+            gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" -f release="$GITHUB_REF_NAME"
           fi
