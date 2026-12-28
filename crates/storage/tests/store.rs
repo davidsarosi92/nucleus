@@ -135,6 +135,33 @@ fn replays_the_wal_after_a_crash() {
     assert_eq!(contents(&store), model);
 }
 
+/// A process killed between a write and its sync leaves it in the system's
+/// cache: the next one reads it and checkpoints it, and the power goes.
+/// (The log took what it had read for durable: the checkpoint outlived it,
+/// and the store was refused as corrupt.)
+#[test]
+fn what_a_killed_process_left_unsynced_is_durable_once_opened() {
+    let p = sim(1);
+    let (store, _) = open(&p).unwrap();
+    let put = |meta: u64, k: &[u8]| Batch {
+        meta,
+        ops: vec![(k.to_vec(), Some(b"1".to_vec()))],
+    };
+    store.commit(&put(1, b"a")).unwrap();
+    store.write(&put(2, b"b")).unwrap();
+    // The process gone, the system not.
+    drop(store);
+    let (store, rec) = open(&p).unwrap();
+    assert_eq!(rec.meta, 2);
+    let read = contents(&store);
+    assert_eq!(read.len(), 2);
+    drop(store);
+    p.sim_fs().crash();
+    let (store, rec) = open(&p).unwrap();
+    assert_eq!(rec.meta, 2);
+    assert_eq!(contents(&store), read);
+}
+
 #[test]
 fn unacknowledged_writes_may_vanish_acknowledged_ones_do_not() {
     let p = sim(1);

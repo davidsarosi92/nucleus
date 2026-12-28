@@ -396,6 +396,16 @@ impl Wal {
         if wal.lock().segments.is_empty() {
             let mut s = wal.lock();
             wal.new_segment(&mut s, end)?;
+        } else if end > from {
+            // What was read past the checkpoint may be in the system's cache
+            // alone: a process killed between a record's write and its sync.
+            // Taken for durable, a checkpoint made of it outlived it when
+            // the power went next, and the store was refused as corrupt.
+            // (The segments before the last were synced as they ended.)
+            let mut s = wal.lock();
+            s.segments.last().expect("a segment").file.sync()?;
+            wal.platform.fs().sync_dir(&wal.dir)?;
+            s.dir_dirty = false;
         }
         Ok(wal)
     }
