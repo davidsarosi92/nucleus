@@ -4359,7 +4359,7 @@ pub(crate) struct Planned {
     query: crate::ast::Query,
     /// Boxed: the plan's nodes are where `needed` says (by address).
     plan: Box<crate::plan::Plan>,
-    needed: std::collections::HashMap<usize, Vec<bool>>,
+    needed: crate::expr::Kept<usize, Vec<bool>>,
     columns: Vec<OutColumn>,
     /// The tables its privilege checks looked at.
     touched: Vec<String>,

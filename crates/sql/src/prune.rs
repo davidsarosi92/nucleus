@@ -11,15 +11,15 @@
 //! whole rows (`DISTINCT`, set operations) or is shared (CTEs, recursion)
 //! needs every column.
 
-use std::collections::HashMap;
+use crate::expr::Kept;
 
 use crate::expr::Expr;
 use crate::plan::{JoinAlgo, Plan};
 
 /// The needed columns of each scan in `plan`, by the scan's address — only
 /// scans that need fewer than all their columns.
-pub fn needed(plan: &Plan) -> HashMap<usize, Vec<bool>> {
-    let mut out = HashMap::new();
+pub fn needed(plan: &Plan) -> Kept<usize, Vec<bool>> {
+    let mut out = Kept::default();
     walk(plan, vec![true; plan.width()], &mut out);
     out
 }
@@ -47,7 +47,7 @@ fn read(e: &Expr, into: &mut [bool], offset: isize) {
     }
 }
 
-fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>) {
+fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut Kept<usize, Vec<bool>>) {
     let all = |p: &Plan| vec![true; p.width()];
     // The plans of this node's subqueries: each all of its own output.
     plan.for_each_expr(&mut |e| {

@@ -394,6 +394,10 @@ impl Func {
     }
 }
 
+/// A table of [`Ctx`]'s, most of which stay empty: made for each expression
+/// a routine evaluates, so by a hash that takes no random state of its own.
+pub type Kept<K, V> = HashMap<K, V, crate::fasthash::FastBuild>;
+
 /// What an execution shares: the transaction, the registry, the
 /// parameters, and cached results of uncorrelated subqueries.
 pub struct Ctx<'a> {
@@ -404,14 +408,14 @@ pub struct Ctx<'a> {
     /// Parameter values.
     pub params: &'a [Value],
     /// Uncorrelated subquery results, by [`SubPlan::id`].
-    pub cache: RefCell<HashMap<u64, std::sync::Arc<Vec<Row>>>>,
+    pub cache: RefCell<Kept<u64, std::sync::Arc<Vec<Row>>>>,
     /// CTE results, by CTE id.
-    pub ctes: RefCell<HashMap<usize, std::rc::Rc<crate::spill::Stored>>>,
+    pub ctes: RefCell<Kept<usize, std::rc::Rc<crate::spill::Stored>>>,
     /// The current round's rows of each recursive CTE being computed.
-    pub work: RefCell<HashMap<usize, std::rc::Rc<crate::spill::Stored>>>,
+    pub work: RefCell<Kept<usize, std::rc::Rc<crate::spill::Stored>>>,
     /// The columns each scan of the statement's plan needs, by the scan's
     /// address ([`crate::prune`]); a scan not in it decodes every column.
-    pub needed: HashMap<usize, Vec<bool>>,
+    pub needed: Kept<usize, Vec<bool>>,
     /// Table scans are validated reads (foreign key checks).
     pub validated: bool,
     /// Every node measured (`EXPLAIN ANALYZE`).
@@ -420,31 +424,31 @@ pub struct Ctx<'a> {
     /// read (a query's: nothing it runs writes).
     pub memoize: bool,
     /// Those results, by [`SubPlan::id`] and outer values.
-    pub memo: RefCell<HashMap<(u64, Vec<Value>), std::rc::Rc<Vec<Row>>>>,
+    pub memo: RefCell<Kept<(u64, Vec<Value>), std::rc::Rc<Vec<Row>>>>,
     /// The hash joins' key filters on the scans below them
     /// ([`crate::keyfilter`]), by the scan's address.
     pub(crate) key_filters: RefCell<crate::keyfilter::Registry>,
     /// A join's keys for the foreign scans below its other side (PLAN.md
     /// §M24 X8), by the scan's node: conjuncts added to what is sent.
-    pub(crate) foreign_keys: RefCell<HashMap<usize, Vec<crate::foreign::Conjunct>>>,
+    pub(crate) foreign_keys: RefCell<Kept<usize, Vec<crate::foreign::Conjunct>>>,
     /// The outer values each correlated subquery reads (`None`: it is not
     /// kept — a volatile function, a table function), by [`SubPlan::id`].
-    pub memo_reads: RefCell<HashMap<u64, Option<Vec<(usize, usize)>>>>,
+    pub memo_reads: RefCell<Kept<u64, Option<Vec<(usize, usize)>>>>,
     /// The rows a `LIMIT` takes of the sort right below it (with those it
     /// skips), by the sort's address: the sort keeps only those.
-    pub(crate) bounds: RefCell<HashMap<usize, usize>>,
+    pub(crate) bounds: RefCell<Kept<usize, usize>>,
     /// The rows a `LIMIT` takes instead of its own count (`None`: every
     /// one), none skipped, by
     /// its address: a `SKIP LOCKED` above it asks for more
     /// ([`crate::locking`]).
-    pub(crate) takes: RefCell<HashMap<usize, Option<usize>>>,
+    pub(crate) takes: RefCell<Kept<usize, Option<usize>>>,
     /// The hash joins' tables a pipeline probes, made before it runs
     /// ([`crate::vector::prepare`]), by the join's address.
     pub(crate) join_tables: RefCell<crate::vector::Tables>,
     /// What a `DISTINCT` or a sort under a `LIMIT` keeps of its input's
     /// rows, by the input's address: a store narrowing a scan's rows may
     /// pass over others (§M22 Q2).
-    pub(crate) keeps: RefCell<HashMap<usize, crate::fragment::Keep>>,
+    pub(crate) keeps: RefCell<Kept<usize, crate::fragment::Keep>>,
     /// The per-row costs measured in a kept plan's runs (gh #31).
     pub(crate) row_costs: Option<&'a crate::exec::RowCosts>,
 }
@@ -452,25 +456,27 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     /// A context.
     pub fn new(txn: &'a dyn KvTxn, registry: &'a Registry, params: &'a [Value]) -> Self {
+        // (The seed asked for once, not by each.)
+        let seed = crate::fasthash::FastBuild::default();
         Self {
             txn,
             registry,
             params,
-            cache: RefCell::new(HashMap::new()),
-            ctes: RefCell::new(HashMap::new()),
-            work: RefCell::new(HashMap::new()),
-            needed: HashMap::new(),
+            cache: RefCell::new(Kept::with_hasher(seed)),
+            ctes: RefCell::new(Kept::with_hasher(seed)),
+            work: RefCell::new(Kept::with_hasher(seed)),
+            needed: Kept::with_hasher(seed),
             validated: false,
             profile: None,
             memoize: false,
-            memo: RefCell::new(HashMap::new()),
-            key_filters: RefCell::new(HashMap::new()),
-            foreign_keys: RefCell::new(HashMap::new()),
-            memo_reads: RefCell::new(HashMap::new()),
-            bounds: RefCell::new(HashMap::new()),
-            takes: RefCell::new(HashMap::new()),
-            join_tables: RefCell::new(HashMap::new()),
-            keeps: RefCell::new(HashMap::new()),
+            memo: RefCell::new(Kept::with_hasher(seed)),
+            key_filters: RefCell::new(Kept::with_hasher(seed)),
+            foreign_keys: RefCell::new(Kept::with_hasher(seed)),
+            memo_reads: RefCell::new(Kept::with_hasher(seed)),
+            bounds: RefCell::new(Kept::with_hasher(seed)),
+            takes: RefCell::new(Kept::with_hasher(seed)),
+            join_tables: RefCell::new(Kept::with_hasher(seed)),
+            keeps: RefCell::new(Kept::with_hasher(seed)),
             row_costs: None,
         }
     }

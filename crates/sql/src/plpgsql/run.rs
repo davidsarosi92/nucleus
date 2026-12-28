@@ -40,7 +40,13 @@ pub(crate) struct Program {
     holds: Vec<Holds>,
     /// What its pieces are kept by.
     key: String,
+    /// The pieces its last run ended with, for the next to begin with: as
+    /// good as the program, let go of with it at a change of the catalog.
+    spare: std::sync::Mutex<Pieces>,
 }
+
+/// A run's pieces, by their numbers.
+type Pieces = Vec<Option<Arc<Piece>>>;
 
 /// What a variable holds.
 #[derive(Clone)]
@@ -204,7 +210,12 @@ pub(crate) fn made(
         }
         holds.push(h);
     }
-    Ok(Arc::new(Program { body, holds, key }))
+    Ok(Arc::new(Program {
+        body,
+        holds,
+        key,
+        spare: Default::default(),
+    }))
 }
 
 /// What variable `at` of type `ty` holds, those before it being `before`.
@@ -773,7 +784,12 @@ struct Run<'r> {
     values: Vec<Value>,
     /// The fields each record or row has now.
     fields: Vec<Option<Fields>>,
-    pieces: Vec<Option<Arc<Piece>>>,
+    pieces: Pieces,
+    /// Whether they may be given back to the program: read of the catalog
+    /// it was read of.
+    lent: bool,
+    /// The room an expression's parameters are given in, kept.
+    given: Vec<Value>,
     /// [`crate::catalog_cache::epoch`] as `pieces` were read.
     epoch: u64,
     domains: HashMap<Slot, Arc<crate::usertypes::Held>>,
@@ -856,12 +872,20 @@ impl<'r> Run<'r> {
             .position(|v| v.what == Kind::Found)
             .unwrap_or(0);
         values[found] = Value::Bool(false);
+        // (Empty where a run of it is under way, or none ended.)
+        let mut pieces = match crate::triggers::has_transitions() {
+            true => Vec::new(),
+            false => std::mem::take(&mut *program.spare.lock().unwrap_or_else(|e| e.into_inner())),
+        };
+        pieces.resize(program.body.pieces.len(), None);
         Run {
             reg,
             routine,
             values,
             fields: program.holds.iter().map(|h| h.row.clone()).collect(),
-            pieces: vec![None; program.body.pieces.len()],
+            pieces,
+            lent: !crate::triggers::has_transitions(),
+            given: Vec::new(),
             epoch: crate::catalog_cache::epoch(),
             domains: HashMap::new(),
             found,
@@ -877,7 +901,7 @@ impl<'r> Run<'r> {
     fn all(&mut self, txn: &mut dyn KvTxn) -> Result<Vec<Row>> {
         let program = self.program.clone();
         let gives = gives(self.routine);
-        self.width = self.routine.output(&*txn)?.len();
+        self.width = self.routine.width(&*txn)?;
         let flow = self.block(txn, &program.body.block).map_err(|e| {
             self.place(
                 e,
@@ -901,6 +925,10 @@ impl<'r> Run<'r> {
                     self.rows.push(row);
                 }
             }
+        }
+        if self.lent && self.epoch == crate::catalog_cache::epoch() {
+            let pieces = std::mem::take(&mut self.pieces);
+            *program.spare.lock().unwrap_or_else(|e| e.into_inner()) = pieces;
         }
         Ok(std::mem::take(&mut self.rows))
     }
@@ -973,6 +1001,7 @@ impl<'r> Run<'r> {
         let epoch = crate::catalog_cache::epoch();
         if self.epoch != epoch {
             self.epoch = epoch;
+            self.lent = false;
             self.pieces.iter_mut().for_each(|p| *p = None);
         }
         if let Some(p) = &self.pieces[s.id]
@@ -1088,14 +1117,16 @@ impl<'r> Run<'r> {
         Ok(outs)
     }
 
+    fn param(&self, u: &Used) -> Value {
+        match (&self.values[u.slot], u.field) {
+            (v, None) => v.clone(),
+            (Value::Record(f), Some(i)) => f.get(i).cloned().unwrap_or(Value::Null),
+            (_, Some(_)) => Value::Null,
+        }
+    }
+
     fn params(&self, used: &[Used]) -> Vec<Value> {
-        used.iter()
-            .map(|u| match (&self.values[u.slot], u.field) {
-                (v, None) => v.clone(),
-                (Value::Record(f), Some(i)) => f.get(i).cloned().unwrap_or(Value::Null),
-                (_, Some(_)) => Value::Null,
-            })
-            .collect()
+        used.iter().map(|u| self.param(u)).collect()
     }
 
     /// The value of an expression.
@@ -1118,19 +1149,23 @@ impl<'r> Run<'r> {
         // (A variable alone, a constant: as they are.)
         let value = match x {
             Expr::Literal(v) => v.clone(),
-            Expr::Param(i) => self.params(&p.used[*i..=*i]).remove(0),
+            Expr::Param(i) => self.param(&p.used[*i]),
             x => {
                 crate::routines::room(p.height)?;
-                let params = self.params(&p.used);
+                let mut params = std::mem::take(&mut self.given);
+                params.extend(p.used.iter().map(|u| self.param(u)));
                 let reg = self.reg;
                 let value = |txn: &mut dyn KvTxn| {
                     let ctx = Ctx::new(&*txn, reg, &params);
                     x.eval(&crate::exec::env(&Vec::new(), &ctx, None))
                 };
-                match p.alone {
-                    true => value(txn)?,
-                    false => crate::routines::statement(txn, reg, value)?,
-                }
+                let value = match p.alone {
+                    true => value(txn),
+                    false => crate::routines::statement(txn, reg, value),
+                };
+                params.clear();
+                self.given = params;
+                value?
             }
         };
         let fields = match (x, ty) {

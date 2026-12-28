@@ -5008,6 +5008,12 @@ before: a write through a view, by other tables' rows (`FROM`, `USING`,
 table, a table with an embedding column, one whose definition is being
 changed online, and one in a trigger that reads transition tables.
 
+**A PL/pgSQL routine's expressions stay with its program** from one call
+to the next (`plpgsql::run::Program`'s `spare`): the program is the
+catalog cache's, let go of at a change of the catalog, and a run that saw
+one gives nothing back.  A step of a routine looks whether it was
+cancelled at every eighth, a statement in it always.
+
 **A row by its whole primary key** (`exec::by_whole_key`) is got from the
 store row by row, no pipeline set up for it: a table stored in rows, a
 value given for each column of the key.

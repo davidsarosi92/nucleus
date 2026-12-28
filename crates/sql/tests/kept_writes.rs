@@ -271,3 +271,66 @@ fn a_write_kept_does_not_commit_over_a_definition_changed() {
         assert_eq!(run(&mut a, "COMMIT"), "40001", "{sql}");
     }
 }
+
+/// What a routine's expressions were bound to is kept from one call to the
+/// next: another session's change of it, its own, one taken back, and one
+/// made while it runs are seen, and a call within a call has its own.
+#[test]
+fn a_routines_expressions_see_what_changed() {
+    let kv = db();
+    let (mut a, mut b) = (Session::new(kv.clone()), Session::new(kv));
+    let one = |n: i32| {
+        format!(
+            "CREATE OR REPLACE FUNCTION one(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE \
+             AS $$ BEGIN RETURN x + {n}; END $$"
+        )
+    };
+    for sql in [
+        one(1).as_str(),
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; \
+         BEGIN r := one(x) * 10; RETURN r + 1; END $$",
+        "CREATE FUNCTION fact(n int) RETURNS bigint LANGUAGE plpgsql AS $$ \
+         BEGIN IF n < 2 THEN RETURN 1; END IF; RETURN n * fact(n - 1); END $$",
+        // (One expression, before the change and after.)
+        "CREATE FUNCTION two(x bigint) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 2; END $$",
+        // (One expression, before a function that fits it better and after.)
+        "CREATE PROCEDURE g(OUT p text) LANGUAGE plpgsql AS $$ BEGIN p := ''; \
+         FOR i IN 1..2 LOOP p := p || two(0) || ';'; \
+         IF i = 1 THEN EXECUTE 'CREATE OR REPLACE FUNCTION two(x int) RETURNS int \
+         LANGUAGE plpgsql AS ''BEGIN RETURN 7; END'''; END IF; \
+         END LOOP; END $$",
+    ] {
+        assert!(run(&mut a, sql).starts_with("CREATE"), "{sql}");
+    }
+    let f = "SELECT f(1)";
+    for _ in 0..3 {
+        assert_eq!(run(&mut a, f), "21");
+        assert_eq!(run(&mut a, "SELECT fact(10), fact(3)"), "3628800,6");
+    }
+    // Another session's.
+    run(&mut b, &one(2));
+    assert_eq!(run(&mut a, f), "31");
+    // Its own, taken back.
+    run(&mut a, "BEGIN");
+    assert_eq!(run(&mut a, f), "31");
+    run(&mut a, &one(3));
+    assert_eq!(run(&mut a, f), "41");
+    run(&mut a, "ROLLBACK");
+    assert_eq!(run(&mut a, f), "31");
+    // Made by the routine as it runs, and taken back with it.
+    for _ in 0..2 {
+        run(&mut a, "BEGIN");
+        assert_eq!(run(&mut a, "CALL g(NULL)"), "2;7;");
+        run(&mut a, "ROLLBACK");
+        assert_eq!(run(&mut a, f), "31");
+    }
+    assert_eq!(run(&mut a, "CALL g(NULL)"), "2;7;");
+    assert_eq!(run(&mut a, "CALL g(NULL)"), "7;7;");
+    assert_eq!(run(&mut b, f), "31");
+    // A right taken away from who calls it.
+    run(&mut a, "CREATE ROLE ann");
+    run(&mut a, "SET ROLE ann");
+    assert_eq!(run(&mut a, f), "31");
+    run(&mut b, "REVOKE EXECUTE ON FUNCTION one(int) FROM PUBLIC");
+    assert_eq!(run(&mut a, f), "42501");
+}

@@ -6921,7 +6921,7 @@ pub(crate) fn hash_join_table<'a>(
 
 /// The hash joins' tables a pipeline probes, by the join's address
 /// ([`prepare`]).
-pub(crate) type Tables = HashMap<usize, Built>;
+pub(crate) type Tables = crate::expr::Kept<usize, Built>;
 
 /// A hash join's build side, made before the pipeline probing it runs.
 pub(crate) enum Built {

@@ -459,9 +459,11 @@ pub(crate) fn check_now() -> Result<()> {
     })
 }
 
-/// [`check_cancelled`] at each step of a routine; its time is looked at
-/// every so many (the clock costs more than a step).
+/// [`check_cancelled`] at every few steps of a routine (most cost less than
+/// it); its time is looked at more rarely still (the clock costs more).
+/// A statement among them looks by itself.
 pub(crate) fn step() -> Result<()> {
+    const LOOK: u32 = 8;
     const EVERY: u32 = 64;
     thread_local! {
         static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -472,8 +474,10 @@ pub(crate) fn step() -> Result<()> {
     });
     if n.is_multiple_of(EVERY) {
         check_now()
-    } else {
+    } else if n.is_multiple_of(LOOK) {
         check_cancelled()
+    } else {
+        Ok(())
     }
 }
 

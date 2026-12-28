@@ -26017,12 +26017,19 @@ has the feature), DOCS, changelog.
   | 20,000 `UPDATE` by key | 285 | 86 | 84 |
   | 20,000 `INSERT` | 178 | 67 | 38 |
   | 20,000 `DELETE` by key | 200 | 86 | – |
-  | 120,000 calls of a PL/pgSQL function | 137 | 111 | 18 |
-  | 1,000,000 × `s := s + i` | 166 | 131 | 32 |
+  | 120,000 calls of a PL/pgSQL function | 137 | 88 | 18 |
+  | 1,000,000 × `s := s + i` | 166 | 108 | 32 |
 
   *Checked*: 30 seeds of 220 random writes and changes of columns,
   defaults, checks, indexes, triggers, policies, rights, roles and
   partitions, by two sessions: the same as with each write bound anew; a
   definition changed by another before the commit ends it.
-  *Open*: a PL/pgSQL call and expression are still four to six times
-  PostgreSQL's: a `Run` made a call, a `Ctx` an expression.
+  A second round for calls and expressions: a routine's bound expressions
+  kept with its program between calls, `Ctx`'s eleven tables made with one
+  seed that is not random each time, the parameters' room kept, a look for
+  a cancel every eighth step.  Checked by a function that fits better made
+  within a loop, by another session, and taken back.
+  *Open*: a call is still about five times PostgreSQL's, an expression
+  three (by the ticket's numbers): what is left is spread over the frame,
+  the reach asked for and the values' room, and `Expr::eval` by a `Ctx`;
+  an expression compiled for a routine would be the next step.

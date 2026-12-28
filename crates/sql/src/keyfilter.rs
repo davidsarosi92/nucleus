@@ -17,7 +17,6 @@
 //! a time and a batch at a time, on one thread and on workers — so their
 //! rows and errors stay the same.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::expr::{Ctx, Env, Expr};
@@ -175,7 +174,7 @@ impl KeyFilter {
 pub(crate) type Filters = Vec<(usize, usize, Arc<KeyFilter>)>;
 
 /// Every scan's filters in an execution, by the scan's address.
-pub(crate) type Registry = HashMap<usize, Filters>;
+pub(crate) type Registry = crate::expr::Kept<usize, Filters>;
 
 /// The filters registered for `scan`.
 /// (`EXPLAIN ANALYZE` notes it on the scan.)

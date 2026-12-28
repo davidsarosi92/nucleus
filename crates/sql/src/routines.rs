@@ -828,6 +828,19 @@ impl Routine {
         Ok(self.returns.map(|t| (own, t)).into_iter().collect())
     }
 
+    /// How many columns a row it returns has ([`output`](Self::output)'s).
+    pub(crate) fn width(&self, txn: &dyn KvTxn) -> Result<usize> {
+        if self.row_of.is_some() {
+            return Ok(self.output(txn)?.len());
+        }
+        Ok(
+            match self.args.iter().filter(|a| a.mode.returned()).count() {
+                0 => usize::from(self.returns.is_some()),
+                n => n,
+            },
+        )
+    }
+
     fn set_options(&mut self, options: &[RoutineOption]) -> Result<()> {
         for o in options {
             match o {
@@ -1729,14 +1742,19 @@ pub(crate) fn bind_body(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<
 
 /// Runs `f` as whom `r` runs, with its settings and its arguments' names.
 fn as_routine<T>(txn: &dyn KvTxn, r: &Routine, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let frame = Frame::of(r);
+    let who = whom(txn, r)?;
+    crate::access::with_who(&who, || Frame::of(r).enter(f))
+}
+
+/// Whom `r` runs as, with its settings.
+fn whom(txn: &dyn KvTxn, r: &Routine) -> Result<Arc<crate::access::Who>> {
     let now = crate::access::current();
     let limit = crate::dbsettings::get(txn, crate::dbsettings::ROUTINE_REACH)?;
     let reach = (now.reach)
         .min(r.reach)
         .min(Reach::named(&limit).unwrap_or(Reach::Database));
     if !r.definer && r.settings.is_empty() && reach == now.reach {
-        return frame.enter(f);
+        return Ok(now);
     }
     let mut who = match r.definer {
         true => now.lent(txn, &r.owner)?,
@@ -1744,14 +1762,14 @@ fn as_routine<T>(txn: &dyn KvTxn, r: &Routine, f: impl FnOnce() -> Result<T>) ->
     };
     who.reach = reach;
     who.settings.extend(r.settings.iter().cloned());
-    crate::access::with_who(&Arc::new(who), || frame.enter(f))
+    Ok(Arc::new(who))
 }
 
 /// Runs the body of `r` on `txn`: the rows it returns.
 pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> Result<Vec<Row>> {
     crate::budget::check_cancelled()?;
     let want = r.output(&*txn)?;
-    let who = as_routine(&*txn, r, || Ok(crate::access::current()))?;
+    let who = whom(&*txn, r)?;
     let frame = Frame::of(r);
     let mut rows = crate::access::with_who(&who, || {
         crate::triggers::hidden(|| {
@@ -1852,7 +1870,7 @@ pub(crate) fn fired(
 ) -> Result<Value> {
     crate::budget::check_cancelled()?;
     switched_on(r)?;
-    let who = as_routine(&*txn, r, || Ok(crate::access::current()))?;
+    let who = whom(&*txn, r)?;
     let frame = Frame::of(r);
     let row = crate::access::with_who(&who, || {
         frame.enter(|| {
