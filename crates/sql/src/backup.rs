@@ -1045,7 +1045,7 @@ impl Writer<'_> {
             return self.parts.end_entry();
         }
         // An audit record naming a subject: its detail sealed.
-        if k.starts_with(&AUDIT)
+        if (k.starts_with(&AUDIT) || k.starts_with(&crate::audit::WAITING))
             && !self.subjects.texts.is_empty()
             && let Some((blank, detail)) = crate::audit::split_detail(v)?
         {

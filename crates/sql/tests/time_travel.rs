@@ -321,7 +321,7 @@ fn a_table_reads_its_past_beside_the_present() {
     assert!(plan.iter().any(|l| l.contains("As Of commit")), "{plan:?}");
     // By a commit, and an alias.
     assert_eq!(
-        texts(&mut s, "SELECT count(*) FROM t AS OF COMMIT 2 AS x"),
+        texts(&mut s, "SELECT count(*) FROM t AS OF COMMIT 3 AS x"),
         ["3"]
     );
     // Prepared, as drivers send it: described (bound) and run with

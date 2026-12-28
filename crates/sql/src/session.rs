@@ -329,6 +329,8 @@ struct Block {
     /// An index dropped in it: its entries removed once it commits
     /// (`crate::online_index::after_statement`).
     dropped: bool,
+    /// It left records waiting for the audit chain.
+    audited: bool,
     /// Its savepoints' names, the innermost last: the transaction holds
     /// one savepoint for each (set when it begins, for those before).
     savepoints: Vec<String>,
@@ -1414,6 +1416,15 @@ impl Session {
         Ok(())
     }
 
+    /// The records a transaction just committed left waiting, chained.  It
+    /// has committed: what goes wrong here is no failure of its statement,
+    /// and the next append chains them.
+    fn chain_audit(&self) {
+        if let Err(e) = crate::audit::chain_waiting(&*self.kv) {
+            nucleus_platform::log!("nucleus: audit records left to chain: {}", e.message);
+        }
+    }
+
     /// Appends `record` to the audit log of `kv`'s database.
     fn audit_in(kv: &Arc<dyn Kv>, record: crate::audit::Record) -> Result<()> {
         // A replica's own records cannot join the chain its primary
@@ -2031,6 +2042,7 @@ impl Session {
                         past: false,
                         failed: false,
                         dropped: false,
+                        audited: false,
                         savepoints: Vec::new(),
                         foreign: crate::foreign::Held::of_a_block(),
                         deferred: Default::default(),
@@ -2082,6 +2094,9 @@ impl Session {
                     }
                     let committed = (block.foreign).commit_with(&self.kv, txn, &self.channels)?;
                     self.last_commit = self.last_commit.max(committed.into());
+                    if block.audited {
+                        self.chain_audit();
+                    }
                     if block.dropped {
                         crate::online_index::mark_dropped();
                     }
@@ -3368,7 +3383,8 @@ impl Session {
                     && !who.ceiling.read_only
                     && !self.kv.is_replica()
                 {
-                    crate::audit::append(txn.as_mut(), record)?;
+                    crate::audit::wait(&*self.kv, txn.as_mut(), record)?;
+                    block.audited = true;
                 } else {
                     apart = Some(record);
                 }
@@ -3461,15 +3477,17 @@ impl Session {
             // What a procedure's `COMMIT` ends (`None`: this statement
             // calls none).
             let hosted = matches!(stmt, Statement::Call { .. } | Statement::Do { .. });
+            let kv = Arc::clone(&self.kv);
             let before_commit = || -> std::rc::Rc<dyn Fn(&mut dyn KvTxn) -> Result<()>> {
                 let (who, stmt, text) = (who.clone(), stmt.clone(), text.map(str::to_string));
+                let kv = Arc::clone(&kv);
                 std::rc::Rc::new(move |txn| {
                     let touched = crate::audit::end_statement();
                     crate::audit::begin_statement();
                     if !txn.wrote_nothing() && crate::audit::wanted(&*txn, &who, &touched)? {
                         let done = Ok(Output::Command(String::new()));
                         let record = Self::statement_record(&who, &stmt, text.as_deref(), &done);
-                        crate::audit::append(txn, record)?;
+                        crate::audit::wait(&*kv, txn, record)?;
                     }
                     Ok(())
                 })
@@ -3523,6 +3541,8 @@ impl Session {
             let sent = held.sent;
             // In the statement's transaction when it went through and may
             // write; else apart (a read, a refusal).
+            // (A procedure's own commits may have left theirs too.)
+            let mut waits = ended.is_some();
             let decided = crate::datetime::with_now(now, &self.kv, || -> Result<()> {
                 let touched = crate::audit::end_statement();
                 crate::audit::begin_statement();
@@ -3535,7 +3555,8 @@ impl Session {
                     // conflicted past their retries.
                     if r.is_ok() && !opts.read_only && !self.kv.is_replica() && !txn.wrote_nothing()
                     {
-                        crate::audit::append(txn.as_mut(), record)?;
+                        crate::audit::wait(&*self.kv, txn.as_mut(), record)?;
+                        waits = true;
                     } else {
                         apart = Some(record);
                     }
@@ -3550,6 +3571,9 @@ impl Session {
                 let out = self.after_commit(stmt, out, committed)?;
                 deliver(stmt, out, sink).map(Output::Command)
             });
+            if waits && (r.is_ok() || ended.is_some()) {
+                self.chain_audit();
+            }
             match r {
                 // DDL (a `CREATE INDEX`, an `ALTER COLUMN … TYPE`) that
                 // met a write committed under it: run online instead
@@ -3580,7 +3604,7 @@ impl Session {
                 }
                 // (Not once part of a query's result has gone out.)  A
                 // DDL statement, rare and each writing the catalog's shared
-                // keys (the table ids' sequence, the audit chain's head),
+                // keys (the table ids' sequence),
                 // has more tries: 20 creating tables at once lost 10 tries
                 // one in three.
                 Err(e)

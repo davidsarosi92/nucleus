@@ -656,7 +656,7 @@ pub(crate) fn finish(
         }
     }
     if p.audit {
-        ranges.push(crate::audit::records_range());
+        ranges.extend(crate::audit::records_ranges());
     }
     // The branches incremental backups keep share the erased pages.
     crate::backup::drop_backup_branches(kv)?;

@@ -14967,14 +14967,23 @@ password with its strings as `'***'`.  It is written in the transaction of what
 it records — a statement rolled back leaves none, a committed one always
 has one — and a refusal, a read, a login or a statement that changed
 nothing (`CREATE … IF NOT EXISTS` of what is there) in one of its own.
-Every record writes the chain's head, so records at once conflict: a
-process's own records apart take turns (no retry among them), a
-process's DDL statements on their own go one at a time (two at once
-never both commit: each writes the head; the turn is waited for 30 s at
+Every record chained writes the chain's head, so a transaction does not
+chain its own: it leaves the record waiting (`00 13 02`), and right after
+the commit another transaction chains what waits — what a crash leaves
+there, the next record or the server's maintenance chains.  So a login or
+another record ends no transaction open meanwhile.  `nc_catalog.audit`
+shows a record that waits last, numbered as it would be chained now;
+`nc_catalog.audit_chain` counts those chained.  A process's records apart
+take turns (no retry among them), a
+process's DDL statements on their own go one at a time (two changes of the
+catalog at once never both commit: each writes one key, `00 13 03`; the
+turn is waited for 30 s at
 most, and let go before an index is built online), and a DDL statement
 is tried 40 times against conflicts (a data statement 10) — twenty sessions declaring one queue
 at once, each a Celery worker's connection, failed `40001` one in three
 before, none now; forty making tables of their own, none of 800.
+
+> **Changed in 0.5.1.** A login, or a statement recorded in the audit log, no longer ends a transaction open meanwhile that changes the schema or is recorded itself (`40001`).
 
 > **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); a server's DDL statements run one at a time and retry conflicts 40 times, so many sessions creating tables at once no longer fail.
 

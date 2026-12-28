@@ -14,6 +14,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `Nucleus.Data`, a name it was never published under: names that begin
   with `Nucleus.` are another owner's on nuget.org).  Its namespace stays
   `Nucleus.Data`.
+- Fixed: a server killed while it committed, started again, and then cut
+  from its power before its next commit could leave a database that did not
+  open ("the WAL does not line up with the checkpoint").  What the log's
+  opening read was taken for durable; it is synced first now.
+- Fixed: a login while a transaction that changes the schema was open ended
+  it with `40001`, and so did any other audit record; statements recorded
+  by `audit_statements`, `audit_roles` or `audit_tables` ended each other
+  the same way (gh #78).
 
 ## 0.5.0 — 2026-12-27 (preview)
 

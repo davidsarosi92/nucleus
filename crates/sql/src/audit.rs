@@ -8,7 +8,16 @@
 //! A record is in the catalog (`00 12 <seq>`, the chain's head at `00
 //! 13`), written in the transaction of what it records — a statement rolled
 //! back leaves none, a committed one always has one — and refused
-//! statements, and failed logins, in a transaction of their own.  Each
+//! statements, and failed logins, in a transaction of their own.
+//!
+//! The chain has one end, so what appends to it conflicts with every other
+//! append since its snapshot.  A transaction that does something else as
+//! well does not append ([`wait`]): it leaves its record beside the chain
+//! (`00 13 02 …`, a key of its own), and the record is chained right after
+//! the commit, in a transaction of its own ([`chain_waiting`]) — else a
+//! login while a schema change was open ended it with `40001` (gh #78).
+//! What a crash leaves waiting, the next append or the server's
+//! maintenance chains.  Each
 //! record's hash is SHA-256 over its fields and the previous record's hash;
 //! [`check`] walks the chain (`nc_catalog.audit_chain`): numbers one after
 //! another, each hash the previous one's successor, the head the last.
@@ -44,6 +53,14 @@ const HEAD: [u8; 2] = [0x00, 0x13];
 /// number, its hash); none, the chain's start.  Beside the head, out of
 /// the catalog's watched ranges as the head is.
 const ANCHOR: [u8; 3] = [0x00, 0x13, 0x01];
+/// What every change of the catalog writes, so that of two at once — a type
+/// dropped, a table made of it — one meets the other and is tried again:
+/// each reads what the other changes without writing it.  (Until 0.5.1 the
+/// chain's head did that, unsaid.)
+const CHANGED: [u8; 3] = [0x00, 0x13, 0x03];
+/// The records committed and not chained yet: by time (its sign bit
+/// flipped), then a count of the process's and eight random bytes.
+pub(crate) const WAITING: [u8; 3] = [0x00, 0x13, 0x02];
 /// What a retention record's detail says (`records 1 to 840 removed: …`).
 const RETENTION: &str = "retention";
 /// What a version 2 record starts with.
@@ -336,25 +353,132 @@ pub(crate) fn ddl_turn(instance: u64) -> Result<Option<DdlTurn>> {
     Ok(None)
 }
 
-/// Appends `r` (its number, previous hash and hash filled in) in `txn`.
-pub fn append(txn: &mut dyn KvTxn, mut r: Record) -> Result<()> {
-    let (seq, prev) = match txn.get(&HEAD)? {
+/// The chain's end: its last record's number and hash.
+fn head(txn: &dyn KvTxn) -> Result<(u64, Vec<u8>)> {
+    Ok(match txn.get(&HEAD)? {
         Some(h) if h.len() == 40 => (
-            u64::from_be_bytes(h[..8].try_into().expect("8")) + 1,
+            u64::from_be_bytes(h[..8].try_into().expect("8")),
             h[8..].to_vec(),
         ),
-        _ => (1, vec![0; 32]),
-    };
-    r.seq = seq;
-    r.prev = prev;
-    r.digest = nucleus_crypto::sha256(r.detail.as_bytes()).to_vec();
-    r.erased = None;
-    r.hash = nucleus_crypto::sha256(&r.fields()).to_vec();
-    txn.put(&record_key(seq), &r.encode())?;
-    let mut head = seq.to_be_bytes().to_vec();
-    head.extend_from_slice(&r.hash);
+        _ => (0, vec![0; 32]),
+    })
+}
+
+impl Record {
+    /// The record after `(seq, prev)`, the chain's end; the end it makes.
+    fn follow(&mut self, (seq, prev): (u64, Vec<u8>)) -> (u64, Vec<u8>) {
+        self.seq = seq + 1;
+        self.prev = prev;
+        self.digest = nucleus_crypto::sha256(self.detail.as_bytes()).to_vec();
+        self.erased = None;
+        self.hash = nucleus_crypto::sha256(&self.fields()).to_vec();
+        (self.seq, self.hash.clone())
+    }
+}
+
+/// Appends `r` (its number, previous hash and hash filled in) in `txn`,
+/// after the records waiting.  For a transaction that does nothing else
+/// and is tried again: any other leaves its record waiting ([`wait`]).
+pub fn append(txn: &mut dyn KvTxn, r: Record) -> Result<()> {
+    chain(txn, Some(r)).map(drop)
+}
+
+/// Chains the records waiting, then `last`; how many.
+fn chain(txn: &mut dyn KvTxn, last: Option<Record>) -> Result<u64> {
+    let waiting = waiting(&*txn)?;
+    if waiting.is_empty() && last.is_none() {
+        return Ok(0);
+    }
+    if let Some(r) = &last {
+        changed(txn, r)?;
+    }
+    let mut end = head(&*txn)?;
+    let mut n = 0;
+    let (keys, records): (Vec<_>, Vec<_>) = waiting.into_iter().unzip();
+    for mut r in records.into_iter().chain(last) {
+        end = r.follow(end);
+        txn.put(&record_key(r.seq), &r.encode())?;
+        n += 1;
+    }
+    for k in keys {
+        txn.delete(&k)?;
+    }
+    let mut head = end.0.to_be_bytes().to_vec();
+    head.extend_from_slice(&end.1);
     txn.put(&HEAD, &head)?;
+    Ok(n)
+}
+
+/// Says that the catalog changed ([`CHANGED`]), where `r` records that.
+fn changed(txn: &mut dyn KvTxn, r: &Record) -> Result<()> {
+    if r.kind == "ddl" && r.ok {
+        txn.put(&CHANGED, &r.at.to_be_bytes())?;
+    }
     Ok(())
+}
+
+/// Leaves `r` waiting for the chain, in the transaction of what it
+/// records: written with it or not at all, meeting no other record but a
+/// change of the catalog's another one's ([`CHANGED`]).  Once
+/// it has committed: [`chain_waiting`].
+pub(crate) fn wait(kv: &dyn nucleus_kv::Kv, txn: &mut dyn KvTxn, mut r: Record) -> Result<()> {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut k = WAITING.to_vec();
+    k.extend_from_slice(&((r.at as u64) ^ (1 << 63)).to_be_bytes());
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    k.extend_from_slice(&n.to_be_bytes());
+    let mut own = [0; 8];
+    kv.random_bytes(&mut own);
+    k.extend_from_slice(&own);
+    changed(txn, &r)?;
+    // As the first of a chain, until it has its place.
+    r.follow((0, vec![0; 32]));
+    txn.put(&k, &r.encode())?;
+    Ok(())
+}
+
+/// The records waiting, by their keys: the oldest first.
+fn waiting(txn: &dyn KvTxn) -> Result<Vec<(Vec<u8>, Record)>> {
+    let end = nucleus_kv::prefix_end(&WAITING).expect("audit prefix");
+    let mut out = Vec::new();
+    for e in txn.scan(
+        std::ops::Bound::Included(&WAITING[..]),
+        std::ops::Bound::Excluded(&end[..]),
+    )? {
+        let (k, v) = e?;
+        out.push((k, Record::decode(&v)?));
+    }
+    Ok(out)
+}
+
+/// Chains the records waiting, in a transaction of its own; how many.
+/// Those it cannot chain now — the database takes no writes any more, or
+/// others' appends came before each try — wait for the next append.
+pub fn chain_waiting(kv: &dyn nucleus_kv::Kv) -> Result<u64> {
+    if kv.is_replica() {
+        return Ok(0);
+    }
+    let mut attempt = 0;
+    loop {
+        // (A record committed is on disk already: its place in the chain
+        // need not be waited for.)
+        let done = {
+            let _turn = turn(kv.instance());
+            let mut txn = kv.begin_local()?;
+            match chain(txn.as_mut(), None) {
+                Ok(0) => return Ok(0),
+                Ok(n) => txn.commit_unsynced().map(|_| n).map_err(Error::from),
+                Err(e) => Err(e),
+            }
+        };
+        match done {
+            Err(e) if e.code == "40001" && attempt < 20 => {
+                attempt += 1;
+                kv.back_off(attempt);
+            }
+            r => return r,
+        }
+    }
 }
 
 /// A record of what `who` did now.
@@ -379,8 +503,23 @@ pub fn record_of(
     }
 }
 
-/// Every record, in order (an administrator's).
+/// Every record, in order (an administrator's): those waiting last, as
+/// they would be chained now.
 pub fn all(txn: &dyn KvTxn) -> Result<Vec<Record>> {
+    let mut out = chained(txn)?;
+    let waiting = waiting(txn)?;
+    if !waiting.is_empty() {
+        let mut end = head(txn)?;
+        for (_, mut r) in waiting {
+            end = r.follow(end);
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// The chain's records, in order.
+fn chained(txn: &dyn KvTxn) -> Result<Vec<Record>> {
     let end = nucleus_kv::prefix_end(&RECORDS).expect("audit prefix");
     let mut out = Vec::new();
     for e in txn.scan(
@@ -399,8 +538,9 @@ pub fn erase(txn: &mut dyn KvTxn, erasure: u64, values: &[String]) -> Result<u64
     if values.is_empty() {
         return Ok(0);
     }
+    chain(txn, None)?;
     let mut n = 0;
-    for mut r in all(&*txn)? {
+    for mut r in chained(&*txn)? {
         if r.digest.is_empty()
             || r.erased.is_some()
             || !values.iter().any(|v| r.detail.contains(v.as_str()))
@@ -444,12 +584,11 @@ pub(crate) fn join_detail(blank: &[u8], detail: Option<String>) -> Result<Vec<u8
     Ok(r.encode())
 }
 
-/// The key range of the records (an erasure's scrub).
-pub fn records_range() -> (Vec<u8>, Vec<u8>) {
-    (
-        RECORDS.to_vec(),
-        nucleus_kv::prefix_end(&RECORDS).expect("audit prefix"),
-    )
+/// The key ranges of the records, chained and waiting (an erasure's
+/// scrub).
+pub fn records_ranges() -> [(Vec<u8>, Vec<u8>); 2] {
+    [&RECORDS[..], &WAITING[..]]
+        .map(|p| (p.to_vec(), nucleus_kv::prefix_end(p).expect("audit prefix")))
 }
 
 /// The chain's start: the records removed before it, the last one's hash
@@ -533,8 +672,10 @@ pub fn prune(txn: &mut dyn KvTxn, cutoff: i64, now: i64, why: &str) -> Result<u6
 /// 2000-01-01 UTC): the records older removed, [`PRUNE_BATCH`] a
 /// transaction, each tried again on a conflict (`infinity`: none).  On a
 /// primary (a replica's go with its primary's commits).  The records
-/// removed.
+/// removed.  First, whatever the retention, the records a crash left
+/// waiting are chained.
 pub fn apply_retention(kv: &std::sync::Arc<dyn nucleus_kv::Kv>, now: i64) -> Result<u64> {
+    chain_waiting(&**kv)?;
     let keep = {
         let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
         crate::dbsettings::get(&*txn, "audit_retention")?
@@ -586,7 +727,7 @@ pub struct Chain {
 
 /// Walks the chain.
 pub fn check(txn: &dyn KvTxn) -> Result<Chain> {
-    let records = all(txn)?;
+    let records = chained(txn)?;
     let broken = |at: u64, why: &str| Chain {
         records: records.len() as u64,
         removed: 0,
@@ -962,5 +1103,62 @@ mod tests {
         e.erased = Some(3);
         assert_eq!(e.fields(), r.fields());
         assert_eq!(Record::decode(&e.encode()).unwrap(), e);
+    }
+
+    /// Records left waiting by a crash between a commit and its records'
+    /// chaining: read in their order, chained by the next append or the
+    /// maintenance, erased as the others are, and never lost or twice.
+    #[test]
+    fn records_waiting_are_read_chained_and_erased() {
+        use nucleus_kv::{Database, Kv, Options, TxnOptions};
+        let kv: std::sync::Arc<dyn Kv> =
+            std::sync::Arc::new(Database::open_in_memory(Options::in_memory()).unwrap());
+        let at = |detail: &str, at: i64| Record {
+            at,
+            ..record(detail)
+        };
+        let begin = || kv.begin(TxnOptions::default()).unwrap();
+        let details = || -> Vec<(u64, String)> {
+            let all = all(&*begin()).unwrap();
+            all.into_iter().map(|r| (r.seq, r.detail)).collect()
+        };
+        let said = |s: &[&str]| -> Vec<(u64, String)> {
+            (1..).zip(s.iter().map(|s| s.to_string())).collect()
+        };
+        let mut t = begin();
+        append(t.as_mut(), at("first", 1)).unwrap();
+        t.commit().unwrap();
+        // One before 2000 too: times are signed.
+        for (d, when) in [("late", 9), ("alice", 5), ("old", -3)] {
+            let mut t = begin();
+            wait(&*kv, t.as_mut(), at(d, when)).unwrap();
+            t.commit().unwrap();
+        }
+        // One rolled back leaves none.
+        let mut t = begin();
+        wait(&*kv, t.as_mut(), at("never", 6)).unwrap();
+        drop(t);
+        let four = said(&["first", "old", "alice", "late"]);
+        assert_eq!(details(), four);
+        let c = check(&*begin()).unwrap();
+        assert!(c.intact && c.records == 1, "{c:?}");
+        // As read, so chained.
+        assert_eq!(chain_waiting(&*kv).unwrap(), 3);
+        assert_eq!(chain_waiting(&*kv).unwrap(), 0);
+        assert_eq!(details(), four);
+        let c = check(&*begin()).unwrap();
+        assert!(c.intact && c.records == 4, "{c:?}");
+        // An append takes those before it along; an erasure reaches them.
+        let mut t = begin();
+        wait(&*kv, t.as_mut(), at("of alice", 10)).unwrap();
+        t.commit().unwrap();
+        let mut t = begin();
+        assert_eq!(erase(t.as_mut(), 7, &["alice".to_string()]).unwrap(), 2);
+        append(t.as_mut(), at("last", 11)).unwrap();
+        t.commit().unwrap();
+        assert_eq!(details(), said(&["first", "old", "", "late", "", "last"]));
+        let c = check(&*begin()).unwrap();
+        assert!(c.intact && c.records == 6, "{c:?}");
+        assert!(waiting(&*begin()).unwrap().is_empty());
     }
 }
