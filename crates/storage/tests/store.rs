@@ -147,8 +147,8 @@ fn what_a_killed_process_left_unsynced_is_durable_once_opened() {
         meta,
         ops: vec![(k.to_vec(), Some(b"1".to_vec()))],
     };
-    store.commit(&put(1, b"a")).unwrap();
-    store.write(&put(2, b"b")).unwrap();
+    store.commit(put(1, b"a")).unwrap();
+    store.write(put(2, b"b")).unwrap();
     // The process gone, the system not.
     drop(store);
     let (store, rec) = open(&p).unwrap();
