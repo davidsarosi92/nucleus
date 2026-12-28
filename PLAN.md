@@ -26040,6 +26040,13 @@ has the feature), DOCS, changelog.
   single value, a quicker hash in the catalog cache.
   *Open*: a call is still about three times PostgreSQL's (by the ticket's
   numbers): the reach asked for, the program's key and the values' room.
+  *Found by CI before the release*: the writer of a table that a continuous
+  view follows remembers the buckets it has noted, for one statement; kept
+  from run to run it noted them no more, and the view stayed as it was
+  (33 of 462 runs of `matview`'s test, none of 331 before the change).  Such
+  a table's writes are bound each time again; `kept_writes` tests it with
+  one session.  Lesson: what is kept must hold nothing of its run — asked of
+  every field, not of the definitions alone.
 
 - **2026-12-28** — **0.5.2: gh #80–#83, the database in a Flutter app.**
   Four tickets from one app's cache; what was there stays as it was, the

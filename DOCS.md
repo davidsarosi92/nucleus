@@ -5016,8 +5016,9 @@ table's writer.  Each run asks again only what is its transaction's: that
 the table's definition is still so at its commit.  Bound each time as
 before: a write through a view, by other tables' rows (`FROM`, `USING`,
 `MERGE`), given a `WITH`'s rows, to a stream, a collection or a foreign
-table, a table with an embedding column, one whose definition is being
-changed online, and one in a trigger that reads transition tables.
+table, a table with an embedding column or one a continuous view follows
+(its writer notes each bucket it changes once, a statement's), one whose
+definition is being changed online, and one in a trigger that reads transition tables.
 
 **A PL/pgSQL routine's expressions stay with its program** from one call
 to the next (`plpgsql::run::Program`'s `spare`): the program is the

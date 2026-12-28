@@ -3845,6 +3845,8 @@ impl OneTable {
             || !t.validating.is_empty()
             || t.collection
             || t.materialized.is_some()
+            // (Its writer notes each bucket it changes once: a statement's.)
+            || !t.aggregates.is_empty()
             || crate::stream::is_stream(&t)
             || crate::embedding::columns_of(&t).next().is_some()
         {

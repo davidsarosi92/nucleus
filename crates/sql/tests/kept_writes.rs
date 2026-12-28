@@ -334,3 +334,45 @@ fn a_routines_expressions_see_what_changed() {
     run(&mut b, "REVOKE EXECUTE ON FUNCTION one(int) FROM PUBLIC");
     assert_eq!(run(&mut a, f), "42501");
 }
+
+/// Each run notes the buckets it changes for the table's continuous views,
+/// also one noted by the run before: a view is its query after each.
+#[test]
+fn a_continuous_view_follows_writes_that_come_again() {
+    for parted in ["", " PARTITION BY RANGE (at) EVERY (interval '1 day')"] {
+        let kv = db();
+        let mut s = Session::new(kv);
+        run(
+            &mut s,
+            &format!("CREATE TABLE r (id INT, at TIMESTAMP NOT NULL, v INT){parted}"),
+        );
+        let query = "SELECT time_bucket(interval '1 hour', at) AS hour, count(*) AS n, \
+                     sum(v) AS total FROM r GROUP BY hour";
+        for (name, with) in [("live", ""), ("kept", ", realtime = false")] {
+            run(
+                &mut s,
+                &format!("CREATE MATERIALIZED VIEW {name} WITH (continuous{with}) AS {query}"),
+            );
+        }
+        for round in 0..5 {
+            for write in [
+                "INSERT INTO r VALUES (1, timestamp '2026-12-10 08:10', 1)",
+                "UPDATE r SET v = v + 1 WHERE id = 1",
+                "INSERT INTO r VALUES (2, timestamp '2026-12-10 08:20', 5)",
+                "DELETE FROM r WHERE id = 2",
+            ] {
+                let wrote = run(&mut s, write);
+                assert!(!wrote.ends_with(" 0") && wrote.contains(' '), "{wrote}");
+                let want = run(&mut s, &format!("{query} ORDER BY 1"));
+                for name in ["live", "kept"] {
+                    if name == "kept" {
+                        run(&mut s, "REFRESH MATERIALIZED VIEW kept");
+                    }
+                    let got = run(&mut s, &format!("SELECT * FROM {name} ORDER BY 1"));
+                    assert_eq!(got, want, "{name}, round {round}, after {write}{parted}");
+                    run(&mut s, &format!("REFRESH MATERIALIZED VIEW {name}"));
+                }
+            }
+        }
+    }
+}
