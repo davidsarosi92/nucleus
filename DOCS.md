@@ -5014,6 +5014,17 @@ catalog cache's, let go of at a change of the catalog, and a run that saw
 one gives nothing back.  A step of a routine looks whether it was
 cancelled at every eighth, a statement in it always.
 
+**A PL/pgSQL expression is compiled** (`plpgsql/compiled.rs`) where it
+reads only variables and calls only immutable built-in functions: a tree
+whose nodes know their type (integer, `double precision`, condition, any
+other) and read the variables where they are.  It answers only what is
+plain: at an error, a number past its range or a value of another type
+than declared, the bound expression is evaluated from its start, so what
+it means and what its errors say is `Expr::eval`'s alone.  Other
+expressions (a subquery, a record, a routine called) are evaluated as
+before.  A value already of its variable's type, where that has no length,
+scale, domain or `NOT NULL`, is put there without a cast.
+
 **A row by its whole primary key** (`exec::by_whole_key`) is got from the
 store row by row, no pipeline set up for it: a table stored in rows, a
 value given for each column of the key.

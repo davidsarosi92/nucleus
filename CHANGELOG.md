@@ -16,7 +16,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   of a PL/pgSQL function and an expression in one cost less.  A loop in
   `DO` of 20,000 `UPDATE`s by key: 285 → 85 ms, `INSERT`s 178 → 67,
   `DELETE`s 200 → 86, 50,000 `SELECT … INTO` 138 → 83; 120,000 calls of
-  a PL/pgSQL function 137 → 88 (gh #74).
+  a PL/pgSQL function 137 → 58 (gh #74).
+- Faster: a PL/pgSQL expression that reads no table and calls no routine is
+  compiled: a loop of 1,000,000 `s := s + i` 166 → 29 ms (gh #74).
 
 ## 0.5.1 — 2026-12-28 (preview)
 

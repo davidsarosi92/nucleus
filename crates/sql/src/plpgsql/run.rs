@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 
+use super::compiled::{Code, Over};
 use super::{
     Argument, Block, Body, Condition, Direction, Dynamic, Gives, Handler, Kind, Level, Of, Raise,
     Raised, Rows, Slot, Sql, Statement, Step, Target, Type, What, lookup,
@@ -38,6 +39,9 @@ use crate::types::{DataType, Row, Value};
 pub(crate) struct Program {
     body: Body,
     holds: Vec<Holds>,
+    /// The variables whose type alone says what they may hold: no length,
+    /// scale, domain or `NOT NULL`, nor a row.
+    plain: Vec<bool>,
     /// What its pieces are kept by.
     key: String,
     /// The pieces its last run ended with, for the next to begin with: as
@@ -210,7 +214,13 @@ pub(crate) fn made(
         }
         holds.push(h);
     }
+    let plain = |h: &Holds| {
+        let rows = h.record || h.row.is_some();
+        let fits = h.of.max_len.is_some() || h.of.numeric.is_some();
+        !(rows || fits || h.not_null || h.domain.is_some())
+    };
     Ok(Arc::new(Program {
+        plain: holds.iter().map(plain).collect(),
         body,
         holds,
         key,
@@ -421,6 +431,8 @@ struct Piece {
     /// That reads its parameters alone: it calls nothing that may read or
     /// write, so it needs no statement of its own around it.
     alone: bool,
+    /// It compiled, where it could be.
+    code: Option<Code>,
     /// Where a `CALL` puts what each of the procedure's `OUT` arguments is.
     outs: Vec<Option<Slot>>,
 }
@@ -436,12 +448,26 @@ fn by_itself(x: &Expr) -> bool {
     alone
 }
 
+/// Whether `v` is a value of `ty` as it is, of the types most variables are.
+#[inline]
+fn is_of(v: &Value, ty: DataType) -> bool {
+    match (v, ty) {
+        (Value::Int(n), DataType::Integer) => i32::try_from(*n).is_ok(),
+        (Value::Int(_), DataType::BigInt)
+        | (Value::Bool(_), DataType::Bool)
+        | (Value::Float(_), DataType::Float)
+        | (Value::Numeric(_), DataType::Numeric)
+        | (Value::Text(_), DataType::Text) => true,
+        _ => false,
+    }
+}
+
 /// A variable a piece reads, or a field of one.
 #[derive(Clone, Copy, PartialEq)]
-struct Used {
-    slot: Slot,
-    field: Option<usize>,
-    ty: DataType,
+pub(super) struct Used {
+    pub(super) slot: Slot,
+    pub(super) field: Option<usize>,
+    pub(super) ty: DataType,
 }
 
 impl Piece {
@@ -1059,6 +1085,8 @@ impl<'r> Run<'r> {
             expr = bound.ok().filter(kept);
         }
         let alone = expr.as_ref().is_some_and(|(x, _)| by_itself(x));
+        let code = expr.as_ref().filter(|_| alone && !writes);
+        let code = code.and_then(|(x, _)| Code::of(x, &used));
         let mut outs = Vec::new();
         if let ast::Statement::Call { name, args } = &stmt {
             outs = frame.enter(|| self.outs(txn, name, args, &used))?;
@@ -1073,6 +1101,7 @@ impl<'r> Run<'r> {
             expr,
             writes,
             alone,
+            code,
             outs,
         }))
     }
@@ -1131,11 +1160,46 @@ impl<'r> Run<'r> {
 
     /// The value of an expression.
     fn eval(&mut self, txn: &mut dyn KvTxn, s: &Sql) -> Result<Given> {
+        if let Some((value, ty)) = self.compiled(&*txn, s, Code::value) {
+            return Ok(Given {
+                value,
+                ty,
+                fields: None,
+            });
+        }
         let r = self.eval_plain(txn, s);
         r.map_err(|e| match self.placed {
             true => e,
             false => e.with_context(&format!("PL/pgSQL expression \"{}\"", s.text)),
         })
+    }
+
+    /// What `f` says of the compiled expression `s`, with its type; `None`:
+    /// it is to be evaluated as it was bound ([`eval_plain`](Self::eval_plain)).
+    #[inline]
+    fn compiled<T>(
+        &self,
+        txn: &dyn KvTxn,
+        s: &Sql,
+        f: impl FnOnce(&Code, &Over) -> Option<T>,
+    ) -> Option<(T, Option<DataType>)> {
+        /// How high an expression may be that asks for no room of its own:
+        /// far within what its routine left ([`crate::routines::room`]).
+        const LOW: usize = 16;
+        let p = self.pieces[s.id].as_deref()?;
+        let code = p.code.as_ref()?;
+        if self.epoch != crate::catalog_cache::epoch() || !p.fits(&self.fields) {
+            return None;
+        }
+        if !(code.light && p.height <= LOW) {
+            crate::routines::room(p.height).ok()?;
+        }
+        let at = Over {
+            txn,
+            reg: self.reg,
+            values: &self.values,
+        };
+        Some((f(code, &at)?, p.expr.as_ref()?.1))
     }
 
     fn eval_plain(&mut self, txn: &mut dyn KvTxn, s: &Sql) -> Result<Given> {
@@ -1204,6 +1268,9 @@ impl<'r> Run<'r> {
 
     /// `s` as a truth: `NULL` is none.
     fn truth(&mut self, txn: &mut dyn KvTxn, s: &Sql) -> Result<bool> {
+        if let Some((holds, _)) = self.compiled(&*txn, s, Code::holds) {
+            return Ok(holds);
+        }
         let g = self.eval(txn, s)?;
         match g.value {
             Value::Bool(b) => Ok(b),
@@ -1321,6 +1388,7 @@ impl<'r> Run<'r> {
                 expr: None,
                 writes: false,
                 alone: false,
+                code: None,
                 outs: Vec::new(),
             };
             let mut sink = Keep::default();
@@ -1356,6 +1424,11 @@ impl<'r> Run<'r> {
 
     /// Gives variable `slot` the value `g`.
     fn put(&mut self, txn: &dyn KvTxn, slot: Slot, g: Given) -> Result<()> {
+        // (Of the variable's own type already.)
+        if self.program.plain[slot] && is_of(&g.value, self.program.holds[slot].of.ty) {
+            self.values[slot] = g.value;
+            return Ok(());
+        }
         let program = self.program.clone();
         let h = &program.holds[slot];
         if h.record {

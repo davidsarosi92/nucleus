@@ -26017,8 +26017,8 @@ has the feature), DOCS, changelog.
   | 20,000 `UPDATE` by key | 285 | 86 | 84 |
   | 20,000 `INSERT` | 178 | 67 | 38 |
   | 20,000 `DELETE` by key | 200 | 86 | – |
-  | 120,000 calls of a PL/pgSQL function | 137 | 88 | 18 |
-  | 1,000,000 × `s := s + i` | 166 | 108 | 32 |
+  | 120,000 calls of a PL/pgSQL function | 137 | 58 | 18 |
+  | 1,000,000 × `s := s + i` | 166 | 29 | 32 |
 
   *Checked*: 30 seeds of 220 random writes and changes of columns,
   defaults, checks, indexes, triggers, policies, rights, roles and
@@ -26029,7 +26029,14 @@ has the feature), DOCS, changelog.
   seed that is not random each time, the parameters' room kept, a look for
   a cancel every eighth step.  Checked by a function that fits better made
   within a loop, by another session, and taken back.
-  *Open*: a call is still about five times PostgreSQL's, an expression
-  three (by the ticket's numbers): what is left is spread over the frame,
-  the reach asked for and the values' room, and `Expr::eval` by a `Ctx`;
-  an expression compiled for a routine would be the next step.
+  A third: expressions compiled to a typed tree (the idea is an old one,
+  as in PostgreSQL's `ExprState` steps and HyPer's typed code, known from
+  their papers and documentation; no source read).  Not machine code: a
+  tree is enough to reach PostgreSQL's time, and is the same everywhere,
+  wasm and iOS too.  Whatever is not plain goes back to `Expr::eval`.
+  Checked by 60,000 random expressions of ten types over edge values, the
+  two ways equal to the letter; two faults put in, both caught.  Beside
+  it: a routine's frame kept with it, no column names put together for a
+  single value, a quicker hash in the catalog cache.
+  *Open*: a call is still about three times PostgreSQL's (by the ticket's
+  numbers): the reach asked for, the program's key and the values' room.

@@ -197,6 +197,31 @@ pub struct Routine {
     pub fires: Option<Fires>,
     /// `COMMENT ON FUNCTION`.
     pub comment: Option<String>,
+    /// Its [`Frame`], once made.
+    pub(crate) frame: KeptFrame,
+}
+
+/// A routine's [`Frame`], kept with it: no part of what it is, and a copy,
+/// whose arguments may be made others, makes its own.
+#[derive(Default)]
+pub(crate) struct KeptFrame(std::sync::OnceLock<Arc<Frame>>);
+
+impl Clone for KeptFrame {
+    fn clone(&self) -> KeptFrame {
+        KeptFrame::default()
+    }
+}
+
+impl PartialEq for KeptFrame {
+    fn eq(&self, _: &KeptFrame) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for KeptFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
 }
 
 impl Routine {
@@ -393,6 +418,7 @@ fn decode(k: &[u8], b: &[u8]) -> Result<Routine> {
         owner,
         settings,
         comment,
+        frame: KeptFrame::default(),
     })
 }
 
@@ -1037,6 +1063,7 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         enabled: true,
         fires,
         comment: None,
+        frame: KeptFrame::default(),
     };
     r.set_options(&c.options)?;
     let types: Vec<DataType> = r.given().map(|a| a.ty).collect();
@@ -1142,6 +1169,7 @@ pub fn run_block(
         enabled: true,
         fires: None,
         comment: None,
+        frame: KeptFrame::default(),
     };
     run(txn, reg, &r, &[])?;
     Ok(Output::Command("DO".into()))
@@ -1768,9 +1796,14 @@ fn whom(txn: &dyn KvTxn, r: &Routine) -> Result<Arc<crate::access::Who>> {
 /// Runs the body of `r` on `txn`: the rows it returns.
 pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> Result<Vec<Row>> {
     crate::budget::check_cancelled()?;
-    let want = r.output(&*txn)?;
+    // (Of one value, most: its type alone, no names put together.)
+    let single = r.row_of.is_none() && !r.args.iter().any(|a| a.mode.returned());
+    let want: Vec<DataType> = match (single, r.returns) {
+        (true, ty) => ty.into_iter().collect(),
+        _ => r.output(&*txn)?.into_iter().map(|(_, ty)| ty).collect(),
+    };
     let who = whom(&*txn, r)?;
-    let frame = Frame::of(r);
+    let frame = r.frame.0.get_or_init(|| Frame::of(r));
     let mut rows = crate::access::with_who(&who, || {
         crate::triggers::hidden(|| {
             frame.enter(|| {
@@ -1823,7 +1856,7 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
                 r.signature()
             )));
         }
-        for (v, (_, ty)) in row.iter_mut().zip(&want) {
+        for (v, ty) in row.iter_mut().zip(&want) {
             if !v.is_null() {
                 *v = crate::enums::cast(&*txn, std::mem::replace(v, Value::Null), *ty)?;
             }
@@ -1871,7 +1904,7 @@ pub(crate) fn fired(
     crate::budget::check_cancelled()?;
     switched_on(r)?;
     let who = whom(&*txn, r)?;
-    let frame = Frame::of(r);
+    let frame = r.frame.0.get_or_init(|| Frame::of(r));
     let row = crate::access::with_who(&who, || {
         frame.enter(|| {
             room(0)?;
@@ -2352,6 +2385,7 @@ mod tests {
             enabled: true,
             fires: None,
             comment: Some("c".into()),
+            frame: KeptFrame::default(),
         })
     }
 

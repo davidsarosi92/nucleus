@@ -8,6 +8,7 @@
 //! text, which the SQL parser reads as any other.  An `INTO` is taken out
 //! of a statement, blanks left in its place, so positions hold.
 
+mod compiled;
 mod run;
 
 use crate::error::{Error, Result};

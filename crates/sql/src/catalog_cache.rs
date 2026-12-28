@@ -20,11 +20,11 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use nucleus_kv::{Kv, KvTxn, Timestamp};
 
 use crate::error::Result;
+use crate::fasthash::FastMap;
 
 /// The catalog's key ranges, `[start, end)`: every catalog key but the
 /// counters (ids `00 02`, hidden row ids `00 03`, sequences' values `00
@@ -123,7 +123,7 @@ pub struct CatalogCache {
     home_at: Option<Timestamp>,
     /// What was read of the catalog, by part and name (a map a part, so
     /// a name is looked up as it is borrowed: no key built a lookup).
-    entries: HashMap<Part, HashMap<String, Box<dyn Any + Send>>>,
+    entries: FastMap<Part, FastMap<String, Box<dyn Any + Send>>>,
     /// Plans, writes bound and descriptions, by their statements' texts.
     plans: ByText,
     writes: ByText,
