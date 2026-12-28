@@ -733,6 +733,28 @@ fn attached_schemas_are_read_by_name() {
         vec![vec!["3"]]
     );
     s.execute("RESET ROLE").unwrap();
+    // Only read (gh #77): said so, not "does not exist"; the connector
+    // here writes nowhere, so nothing else is advised, nor promised.
+    for q in [
+        "INSERT INTO shop.orders VALUES (4, 'd')",
+        "UPDATE shop.orders SET name = 'x'",
+        "DELETE FROM shop.orders",
+        "WITH d AS (SELECT 1) DELETE FROM shop.orders",
+        "MERGE INTO shop.orders o USING shop.lines l ON o.id = l.id WHEN MATCHED THEN DELETE",
+        "PREPARE p AS INSERT INTO shop.orders VALUES ($1, 'd'); EXECUTE p(1)",
+    ] {
+        let e = err(&mut s, q);
+        assert_eq!(e.code, "0A000", "{q}: {e}");
+        assert!(e.message.contains("only read"), "{q}: {e}");
+        assert!(e.hint.unwrap_or_default().contains("write it there"));
+    }
+    let e = err(&mut s, "INSERT INTO shop.nothing VALUES (1)");
+    assert_eq!(e.code, "42P01", "{e}");
+    assert!(e.hint.unwrap_or_default().contains("schema sales"));
+    for (writable, code) in [("true", "0A000"), ("perhaps", "22023")] {
+        let sql = format!("ATTACH SERVER mem AS w OPTIONS (writable '{writable}')");
+        assert_eq!(err(&mut s, &sql).code, code, "{writable}");
+    }
     // Detached: gone; the server free to go.
     s.execute("DETACH shop").unwrap();
     assert_eq!(err(&mut s, "SELECT * FROM shop.orders").code, "42P01");

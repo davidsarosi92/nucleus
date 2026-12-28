@@ -19,7 +19,9 @@ use crate::binder::{Binder, GivenCte, Scope, ScopeCol};
 use crate::error::{Error, Result};
 use crate::expr::{Ctx, Expr};
 use crate::ext::{CallContext, Registry};
-use crate::foreign::{Arith, Change, Computed, Conjunct, ForeignTable, More, Source, Support};
+use crate::foreign::{
+    Arith, Attached, Change, Computed, Conjunct, ForeignTable, More, Source, Support,
+};
 use crate::privileges::{self, Kind};
 use crate::types::{DataType, Value};
 
@@ -44,22 +46,119 @@ pub(crate) fn scope(t: &ForeignTable, alias: Option<&str>) -> Scope {
     }
 }
 
-/// The foreign table `stmt` writes, if it writes one.
-pub(crate) fn target(txn: &dyn KvTxn, stmt: &Statement) -> Result<Option<ForeignTable>> {
+/// The table `stmt` writes, by its name.
+fn written(stmt: &Statement) -> Option<&str> {
     match stmt {
         Statement::Insert { table, .. }
         | Statement::Update { table, .. }
         | Statement::Delete { table, .. }
-        | Statement::Merge { table, .. } => crate::foreign::table(txn, table),
-        _ => Ok(None),
+        | Statement::Merge { table, .. } => Some(table),
+        _ => None,
+    }
+}
+
+/// A table of another system a statement writes.
+pub(crate) struct Target {
+    table: ForeignTable,
+    /// An attached server's (`ATTACH SERVER`), as asked of it: it has no
+    /// rights of its own, the server's `USAGE` was asked for.
+    attached: Option<Source>,
+}
+
+/// The attachment whose table `name` is, and the table's name there.
+fn attachment<'n>(txn: &dyn KvTxn, name: &'n str) -> Result<Option<(Attached, &'n str)>> {
+    let (schema, table) = crate::schemas::split(name);
+    if schema == crate::schemas::PUBLIC {
+        return Ok(None);
+    }
+    Ok(crate::foreign::attached(txn, schema)?.map(|a| (a, table)))
+}
+
+/// Whether `stmt` writes a table of another system (nothing asked of it).
+pub(crate) fn elsewhere(txn: &dyn KvTxn, stmt: &Statement) -> Result<bool> {
+    let Some(name) = written(stmt) else {
+        return Ok(false);
+    };
+    Ok(crate::foreign::table(txn, name)?.is_some() || attachment(txn, name)?.is_some())
+}
+
+/// The table of another system `stmt` writes, if it writes one: a foreign
+/// table, or an attached server's — `0A000` unless it was attached to be
+/// written (gh #77).
+pub(crate) fn target(call: &CallContext, stmt: &Statement) -> Result<Option<Target>> {
+    let txn = call.txn();
+    let Some(name) = written(stmt) else {
+        return Ok(None);
+    };
+    if let Some(table) = crate::foreign::table(txn, name)? {
+        not_in_a_routine(name)?;
+        return Ok(Some(Target {
+            table,
+            attached: None,
+        }));
+    }
+    let Some((a, table)) = attachment(txn, name)? else {
+        return Ok(None);
+    };
+    not_in_a_routine(name)?;
+    let source = crate::foreign::attached_source(call, &a, table)?
+        .ok_or_else(|| crate::foreign::not_attached(&a, table))?;
+    if !a.writable() {
+        let e = Error::feature(format!(
+            "\"{}\" is a table of the attached server \"{}\", which is only read",
+            source.name, a.server
+        ));
+        if !source.writes() {
+            return Err(e.with_hint(format!(
+                "{} servers are not written from here: write it there.",
+                source.wrapper
+            )));
+        }
+        return Err(e.with_hint(format!(
+            "Attach it to be written (ATTACH SERVER … OPTIONS (writable 'true')), or import the \
+             table: IMPORT FOREIGN SCHEMA {} LIMIT TO ({}) FROM SERVER {} INTO public.",
+            crate::definitions::ident(a.schema()),
+            crate::definitions::ident(table),
+            crate::definitions::ident(&a.server)
+        )));
+    }
+    Ok(Some(Target {
+        table: ForeignTable {
+            name: name.to_string(),
+            server: a.server.clone(),
+            owner: a.owner.clone(),
+            columns: source.columns.clone(),
+            options: source.options.clone(),
+        },
+        attached: Some(source),
+    }))
+}
+
+impl Target {
+    /// The scope of its columns: an attached table's are read by the
+    /// server's `USAGE`, not by a right to the table.
+    fn scope(&self, alias: Option<&str>) -> Scope {
+        let mut sc = scope(&self.table, alias);
+        if self.attached.is_some() {
+            sc.cols.iter_mut().for_each(|c| c.origin = None);
+        }
+        sc
+    }
+
+    /// The current user's right to it.
+    fn require(&self, txn: &dyn KvTxn, privilege: u32) -> Result<()> {
+        if self.attached.is_some() {
+            return Ok(());
+        }
+        privileges::Checker::new().require(txn, Kind::Table, &self.table.name, privilege, None)
     }
 }
 
 /// A routine reads other systems and writes none: what it wrote there no
 /// rollback here would undo, and its caller may not know that it does
 /// (PLAN.md §M30 A8).
-fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
-    from_a_session(|| format!("foreign table \"{}\"", crate::schemas::shown(&t.name)))
+fn not_in_a_routine(name: &str) -> Result<()> {
+    from_a_session(|| format!("foreign table \"{}\"", crate::schemas::shown(name)))
 }
 
 /// Refuses to write to `what`, another system or database, from a routine
@@ -100,9 +199,9 @@ pub(crate) fn refused(txn: &dyn KvTxn, stmt: &Statement) -> Result<()> {
         }
         return from_a_session(|| format!("database \"{database}\""));
     }
-    match target(txn, stmt)? {
-        Some(t) => not_in_a_routine(&t),
-        None => Ok(()),
+    match written(stmt) {
+        Some(name) if elsewhere(txn, stmt)? => not_in_a_routine(name),
+        _ => Ok(()),
     }
 }
 
@@ -113,10 +212,6 @@ fn refuse(asked: bool, what: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn require(txn: &dyn KvTxn, t: &ForeignTable, privilege: u32) -> Result<()> {
-    privileges::Checker::new().require(txn, Kind::Table, &t.name, privilege, None)
 }
 
 fn column(t: &ForeignTable, name: &str) -> Result<usize> {
@@ -153,10 +248,11 @@ pub(crate) fn modify(
     given: &[GivenCte],
 ) -> Result<Option<crate::dml::Written>> {
     let ro: &dyn KvTxn = &*txn;
-    let Some(t) = target(ro, stmt)? else {
+    let call = CallContext::new(ro, reg);
+    let Some(to) = target(&call, stmt)? else {
         return Ok(None);
     };
-    not_in_a_routine(&t)?;
+    let t = &to.table;
     match stmt {
         Statement::Merge { .. } => refuse(true, "MERGE")?,
         Statement::Update { from, .. } => refuse(!from.is_empty(), "UPDATE … FROM")?,
@@ -170,13 +266,13 @@ pub(crate) fn modify(
         true => None,
         false => {
             let mut binder = Binder::new(ro, reg).checked();
-            let ret = returning(&mut binder, &t, alias, items)?;
+            let ret = returning(&mut binder, &to, alias, items)?;
             let mut read = vec![false; t.columns.len()];
             for (e, _, _) in &ret {
                 reads(e, &mut read)?;
             }
             if read.contains(&true) {
-                require(ro, &t, privileges::SELECT)?;
+                to.require(ro, privileges::SELECT)?;
             }
             more.returning = Some((0..read.len()).filter(|&c| read[c]).collect());
             Some(ret)
@@ -190,10 +286,10 @@ pub(crate) fn modify(
             ..
         } => {
             refuse(on_conflict.is_some(), "ON CONFLICT")?;
-            require(ro, &t, privileges::INSERT)?;
+            to.require(ro, privileges::INSERT)?;
             let targets: Vec<usize> = match columns {
                 None => (0..t.columns.len()).collect(),
-                Some(names) => names.iter().map(|n| column(&t, n)).collect::<Result<_>>()?,
+                Some(names) => names.iter().map(|n| column(t, n)).collect::<Result<_>>()?,
             };
             if let Some((i, _)) = targets
                 .iter()
@@ -240,14 +336,14 @@ pub(crate) fn modify(
             alias,
             ..
         } => {
-            require(ro, &t, privileges::UPDATE)?;
+            to.require(ro, privileges::UPDATE)?;
             if filter.is_some() {
-                require(ro, &t, privileges::SELECT)?;
+                to.require(ro, privileges::SELECT)?;
             }
-            let sc = scope(&t, alias.as_deref());
+            let sc = to.scope(alias.as_deref());
             let mut set = Vec::with_capacity(assignments.len());
             for (name, e) in assignments {
-                let c = column(&t, name)?;
+                let c = column(t, name)?;
                 if set.iter().any(|(s, _)| *s == c) || more.computed.iter().any(|x| x.target == c) {
                     return Err(Error::syntax(format!(
                         "multiple assignments to same column \"{name}\""
@@ -257,13 +353,13 @@ pub(crate) fn modify(
                 let (bound, _) = binder.expr(e, &sc)?;
                 let bound = constant_folded(ro, bound, params);
                 let Expr::Literal(v) = bound else {
-                    let Some(x) = computed(&t, c, &bound) else {
+                    let Some(x) = computed(t, c, &bound) else {
                         return Err(Error::feature(format!(
                             "SET {name} on a foreign table takes a value, a column of its type, or a \
                              whole number or numeric column of it plus, minus or times a value"
                         )));
                     };
-                    require(ro, &t, privileges::SELECT)?;
+                    to.require(ro, privileges::SELECT)?;
                     more.computed.push(x);
                     continue;
                 };
@@ -277,20 +373,20 @@ pub(crate) fn modify(
             }
             Change::Update {
                 set,
-                conjuncts: conditions(ro, reg, &t, &sc, filter.as_ref(), params)?,
+                conjuncts: conditions(ro, reg, t, &sc, filter.as_ref(), params)?,
             }
         }
         Statement::Delete { filter, alias, .. } => {
-            require(ro, &t, privileges::DELETE)?;
+            to.require(ro, privileges::DELETE)?;
             if filter.is_some() {
-                require(ro, &t, privileges::SELECT)?;
+                to.require(ro, privileges::SELECT)?;
             }
             Change::Delete {
                 conjuncts: conditions(
                     ro,
                     reg,
-                    &t,
-                    &scope(&t, alias.as_deref()),
+                    t,
+                    &to.scope(alias.as_deref()),
                     filter.as_ref(),
                     params,
                 )?,
@@ -298,8 +394,10 @@ pub(crate) fn modify(
         }
         _ => return Ok(None),
     };
-    let source = Source::of_table(ro, &t)?;
-    let call = CallContext::new(ro, reg);
+    let source = match to.attached {
+        Some(s) => s,
+        None => Source::of_table(ro, &to.table)?,
+    };
     let (count, rows) = source.modify(&call, &change, &more)?;
     let returning = match ret {
         None => None,
@@ -335,11 +433,12 @@ type Returning = Vec<(Expr, String, Option<DataType>)>;
 
 fn returning(
     binder: &mut Binder,
-    t: &ForeignTable,
+    to: &Target,
     alias: Option<&str>,
     items: &[SelectItem],
 ) -> Result<Returning> {
-    let sc = scope(t, alias);
+    let t = &to.table;
+    let sc = to.scope(alias);
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -481,12 +580,12 @@ fn conditions(
 /// columns.
 pub(crate) fn describe(
     binder: &mut Binder,
-    t: &ForeignTable,
+    to: &Target,
     stmt: &Statement,
 ) -> Result<Option<Vec<(String, Option<DataType>)>>> {
-    not_in_a_routine(t)?;
+    let t = &to.table;
     let (alias, items) = returned(stmt);
-    let sc = scope(t, alias);
+    let sc = to.scope(alias);
     match stmt {
         Statement::Insert {
             columns, source, ..
@@ -533,6 +632,6 @@ pub(crate) fn describe(
     if items.is_empty() {
         return Ok(None);
     }
-    let ret = returning(binder, t, alias, items)?;
+    let ret = returning(binder, to, alias, items)?;
     Ok(Some(ret.into_iter().map(|(_, n, ty)| (n, ty)).collect()))
 }

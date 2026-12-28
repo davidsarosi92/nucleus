@@ -210,6 +210,10 @@ impl<D: Dialect> Connector for Sql<D> {
         Ok((rows > 2.0 * size as f64).then(|| size as f64 / rows))
     }
 
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn modify(
         &self,
         cx: &Context,

@@ -3918,9 +3918,10 @@ impl Session {
                 crate::backup::RESULT.map(|(name, ty)| (name.to_string(), Some(ty))),
             )),
             Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. }
-                if crate::foreign_write::target(txn, stmt)?.is_some() =>
+                if crate::foreign_write::elsewhere(txn, stmt)? =>
             {
-                let t = crate::foreign_write::target(txn, stmt)?.expect("checked");
+                let call = crate::ext::CallContext::new(txn, binder.registry());
+                let t = crate::foreign_write::target(&call, stmt)?.expect("checked");
                 crate::foreign_write::describe(binder, &t, stmt)?.map(columns_of)
             }
             Statement::Insert {

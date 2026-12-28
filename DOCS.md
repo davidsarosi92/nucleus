@@ -12599,6 +12599,17 @@ server, schema, owner, options).  An attached table is read, sent to and
 planned as a foreign table is (its conditions, aggregates and joins
 sent; no statistics until imported and `ANALYZE`d).
 
+Its tables are only read (`0A000` to a write) unless it is attached with
+`OPTIONS (writable 'true')`: then `INSERT`, `UPDATE` and `DELETE` go
+there as a foreign table's do ("Writes" below, with the same limits) —
+for every role with the server's `USAGE`, since an attached table has no
+rights of its own: what each may do there is its user mapping's login's
+to say.  Rights by table are an imported table's.  A server whose
+connector does not write (another nucleus) is not attached so (`0A000`).
+
+> **New in 0.5.1.** `ATTACH SERVER … OPTIONS (writable 'true')`.  A write
+> to an attached table was `42P01`, as if the table were not there.
+
 **Files by name.**  `FROM 'data/orders.csv'` reads a file by its
 extension's connector; `read_csv('…', delimiter => ';')`,
 `read_parquet('s3://…')`, `read_ndjson('https://…')` name it, with

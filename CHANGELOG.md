@@ -14,6 +14,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `Nucleus.Data`, a name it was never published under: names that begin
   with `Nucleus.` are another owner's on nuget.org).  Its namespace stays
   `Nucleus.Data`.
+- `ATTACH SERVER … OPTIONS (writable 'true')`: an attached server's tables
+  written as an imported one's are.  Without it they are only read, and a
+  write says so (`0A000`) and how to; it said that the table does not
+  exist (gh #77).
 - Fixed: a server killed while it committed, started again, and then cut
   from its power before its next commit could leave a database that did not
   open ("the WAL does not line up with the checkpoint").  What the log's

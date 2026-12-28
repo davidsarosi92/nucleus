@@ -1560,6 +1560,96 @@ fn connector(pg: &Pg) {
         scalar(&mut c, "SELECT count(*) FROM shop.notes").as_deref(),
         Some("5")
     );
+    // An attached schema's tables (gh #77): only read, unless attached to
+    // be written; then as an imported table is, with the transaction.
+    s.execute("ATTACH SERVER shop AS lake OPTIONS (schema 'shop')")
+        .unwrap();
+    for q in [
+        "INSERT INTO lake.notes (id, body) VALUES (70, 'x')",
+        "UPDATE lake.notes SET body = 'x'",
+        "DELETE FROM lake.notes",
+    ] {
+        let e = s.execute(q).unwrap_err();
+        assert_eq!(e.code, "0A000", "{q}: {e}");
+        let hint = e.hint.unwrap_or_default();
+        assert!(
+            hint.contains("writable 'true'")
+                && hint.contains("IMPORT FOREIGN SCHEMA shop LIMIT TO (notes) FROM SERVER shop"),
+            "{hint}"
+        );
+    }
+    s.execute("DETACH lake; ATTACH SERVER shop AS lake OPTIONS (schema 'shop', writable 'true')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO lake.notes (id, body) VALUES (70, 'here'), (71, 'there') RETURNING id, at"
+        ),
+        [["70", "2026-01-01"], ["71", "2026-01-01"]]
+    );
+    s.execute("BEGIN; UPDATE lake.notes SET body = 'gone' WHERE id = 70")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT body FROM lake.notes WHERE id = 70"),
+        [["gone"]]
+    );
+    s.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        scalar(
+            &mut c,
+            "SELECT string_agg(body, ',' ORDER BY id) FROM shop.notes WHERE id >= 70"
+        )
+        .as_deref(),
+        Some("here,there")
+    );
+    assert_eq!(
+        tag(
+            &mut s,
+            "UPDATE lake.notes AS n SET body = 'both' WHERE n.id >= 70"
+        ),
+        "UPDATE 2"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "PREPARE gone AS DELETE FROM lake.notes WHERE id >= $1 RETURNING notes.body; EXECUTE gone(70)"
+        ),
+        [["both"], ["both"]]
+    );
+    // Not from a routine; not without the server's USAGE.
+    let e = s
+        .execute("CREATE PROCEDURE w() LANGUAGE sql AS 'DELETE FROM lake.notes'; CALL w()")
+        .unwrap_err();
+    assert!(
+        e.code == "0A000" && e.message.contains("only read other systems"),
+        "{e}"
+    );
+    s.execute("CREATE ROLE stranger LOGIN; SET ROLE stranger")
+        .unwrap();
+    assert_eq!(
+        s.execute("DELETE FROM lake.notes").unwrap_err().code,
+        "42501"
+    );
+    // (With it, all that the login there may.)
+    s.execute(&format!(
+        "RESET ROLE; ALTER DATABASE nucleus SET external_urls = 'postgres://127.0.0.1:{port}'; \
+         GRANT USAGE ON FOREIGN SERVER shop TO stranger; SET ROLE stranger"
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO lake.notes (id, body) VALUES (80, 'a'); \
+             UPDATE lake.notes SET body = 'b' WHERE notes.id = 80 RETURNING lake.notes.body"
+        ),
+        [["b"]]
+    );
+    assert_eq!(
+        tag(&mut s, "DELETE FROM lake.notes n WHERE n.body = 'b'"),
+        "DELETE 1"
+    );
+    s.execute("RESET ROLE; ALTER DATABASE nucleus RESET external_urls; REVOKE USAGE ON FOREIGN SERVER shop FROM stranger; DROP ROLE stranger; DETACH lake")
+        .unwrap();
     // Privileges: a role without INSERT is refused.
     s.execute("CREATE ROLE clerk LOGIN").unwrap();
     s.execute("GRANT SELECT ON notes TO clerk").unwrap();

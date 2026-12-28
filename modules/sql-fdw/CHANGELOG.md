@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Connector::writes`: its servers may be attached to be written
+  (`ATTACH SERVER … OPTIONS (writable 'true')`, nucleus 0.5.1).
+
 ## 0.1.0 — 2026-12-27 (preview)
 
 - `UPDATE … SET n = n + 1` (`Dialect::computes`, `sets_in_turn`), and a

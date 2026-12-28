@@ -214,7 +214,7 @@ pub(crate) fn describe(
 
 /// A foreign table there: another system, reached through two hops.
 fn refuse_foreign(txn: &dyn KvTxn, stmt: &Statement) -> Result<()> {
-    if crate::foreign_write::target(txn, stmt)?.is_some() {
+    if crate::foreign_write::elsewhere(txn, stmt)? {
         return Err(
             Error::feature("a foreign table of another database written")
                 .with_hint("Connect to that database and write it there."),

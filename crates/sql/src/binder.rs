@@ -2485,17 +2485,8 @@ impl<'a> Binder<'a> {
                         return Err(not_a_table());
                     }
                     let call = crate::ext::CallContext::new(self.txn, self.registry);
-                    let source =
-                        crate::foreign::attached_source(&call, &a, name)?.ok_or_else(|| {
-                            Error::undefined_table(format!(
-                                "relation \"{sch}.{name}\" does not exist"
-                            ))
-                            .with_hint(format!(
-                                "{sch} is server {}'s schema {}: its tables are those it has",
-                                a.server,
-                                a.schema()
-                            ))
-                        })?;
+                    let source = crate::foreign::attached_source(&call, &a, name)?
+                        .ok_or_else(|| crate::foreign::not_attached(&a, name))?;
                     return self.foreign_ref(source, &qual, columns);
                 }
                 let user = match schema.as_deref() {

@@ -1009,6 +1009,13 @@ pub trait Connector: Send + Sync {
         false
     }
 
+    /// Whether it writes at all ([`modify`](Self::modify)): what `ATTACH
+    /// SERVER … OPTIONS (writable 'true')` asks before it promises to.
+    /// Default: no.
+    fn writes(&self) -> bool {
+        false
+    }
+
     /// Makes `change` to the source (`INSERT`, `UPDATE`, `DELETE` on a
     /// foreign table), in the local transaction's remote one where it
     /// holds one ([`Context::transaction`]); the rows changed.  Default:
@@ -1322,7 +1329,8 @@ pub struct Attached {
     pub server: String,
     /// Its maker.
     pub owner: String,
-    /// Its options (`schema`: the remote schema; others each table's).
+    /// Its options (`schema`: the remote schema; `writable`: whether its
+    /// tables are written; others each table's).
     pub options: Vec<(String, String)>,
 }
 
@@ -1354,6 +1362,32 @@ impl Attached {
             .iter()
             .find(|(k, _)| k == "schema")
             .map_or("public", |(_, v)| v.as_str())
+    }
+
+    /// Whether its tables are written, not only read (gh #77): off unless
+    /// its maker says so.
+    pub fn writable(&self) -> bool {
+        writable_of(&self.options).unwrap_or(false)
+    }
+}
+
+/// The attachment's own options: what is left goes to each of its tables.
+fn of_its_tables(options: &[(String, String)]) -> Vec<(String, String)> {
+    let own = |k: &str| k == "schema" || k == "writable";
+    options.iter().filter(|(k, _)| !own(k)).cloned().collect()
+}
+
+/// The option `writable` (`22023` for what is no boolean).
+fn writable_of(options: &[(String, String)]) -> Result<bool> {
+    let Some((_, v)) = options.iter().find(|(k, _)| k == "writable") else {
+        return Ok(false);
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(Error::invalid_parameter(format!(
+            "option \"writable\" is true or false, not \"{v}\""
+        ))),
     }
 }
 
@@ -2186,11 +2220,13 @@ pub fn attach(
     }
     check_written(&*txn, options)?;
     let c = connector(&s.wrapper)?;
-    // (`schema`, which remote schema it is, is the attachment's own.)
-    let rest: Vec<(String, String)> = (options.iter())
-        .filter(|(k, _)| k != "schema")
-        .cloned()
-        .collect();
+    if writable_of(options)? && !c.writes() {
+        return Err(Error::feature(format!(
+            "{} servers are only read: option \"writable\" is not for them",
+            s.wrapper
+        )));
+    }
+    let rest = of_its_tables(options);
     let o = layered(&*txn, &*c, &s, &[], &rest, Some(&access::current().user))?;
     c.check(&o)?;
     let a = Attached {
@@ -2247,6 +2283,18 @@ fn key_of_attachment(name: &str) -> Vec<u8> {
     k
 }
 
+/// `42P01`: attachment `a`'s remote schema has no table `table`.
+pub(crate) fn not_attached(a: &Attached, table: &str) -> Error {
+    Error::undefined_table(format!("relation \"{}.{table}\" does not exist", a.name)).with_hint(
+        format!(
+            "{} is server {}'s schema {}: its tables are those it has",
+            a.name,
+            a.server,
+            a.schema()
+        ),
+    )
+}
+
 /// The remote table `table` of attachment `a` as a source — `None` when
 /// the remote schema has no such table.  Reading needs the server's
 /// USAGE; the remote tables are asked of the server once a minute.
@@ -2256,12 +2304,7 @@ pub fn attached_source(call: &CallContext, a: &Attached, table: &str) -> Result<
     privileges::Checker::new().require(txn, Kind::Server, &a.server, privileges::USAGE, None)?;
     let user = access::current().user.clone();
     let mapping = mapping_for(txn, &a.server, &user)?;
-    let rest: Vec<(String, String)> = a
-        .options
-        .iter()
-        .filter(|(k, _)| k != "schema")
-        .cloned()
-        .collect();
+    let rest = of_its_tables(&a.options);
     let c = connector(&s.wrapper)?;
     let o = layered(
         txn,
@@ -2925,6 +2968,11 @@ impl Source {
             }
             Ok(row)
         })))
+    }
+
+    /// Whether its connector writes ([`Connector::writes`]).
+    pub(crate) fn writes(&self) -> bool {
+        connector(&self.wrapper).is_ok_and(|c| c.writes())
     }
 
     /// Makes `change` to it as the current user ([`Connector::modify`]):
