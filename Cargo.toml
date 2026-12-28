@@ -56,7 +56,7 @@ nucleus-announce = { version = "0.1.0", path = "modules/announce" }
 nucleus-signals = { version = "0.1.1", path = "modules/signals" }
 nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.2.0", path = "modules/pg-fdw" }
-nucleus-ncp-fdw = { version = "0.2.0", path = "modules/ncp-fdw" }
+nucleus-ncp-fdw = { version = "0.2.1", path = "modules/ncp-fdw" }
 nucleus-sqlserver-fdw = { version = "0.1.0", path = "modules/sqlserver-fdw" }
 nucleus-odbc-fdw = { version = "0.1.0", path = "modules/odbc-fdw" }
 nucleus-sql-fdw = { version = "0.1.0", path = "modules/sql-fdw" }

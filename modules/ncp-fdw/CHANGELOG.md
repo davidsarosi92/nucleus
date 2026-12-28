@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-28 (preview)
+
+- A test that failed by its own timing (the probe server answered before it
+  had read); the connector is 0.2.0's.
+
 ## 0.2.0 — 2026-12-27 (preview)
 
 - `IMPORT FOREIGN SCHEMA` of any schema of a server of 0.5.0 on, not

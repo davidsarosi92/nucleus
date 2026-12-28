@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-ncp-fdw"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "nucleus-client",
  "nucleus-http",
