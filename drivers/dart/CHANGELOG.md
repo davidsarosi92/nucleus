@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.6 — unreleased (preview)
+## 0.1.6 — 2026-12-28 (preview)
 
 - `BoxStore.memoryBox`: a box held in memory — `get`, `containsKey`,
   `keys`, `values`, `toMap`, `length` at once, without a `Future` — and
@@ -11,6 +11,9 @@
 - `Database.checkpoint()`, and `Database.open`'s option `checkpoint=16MB`:
   the log kept on disk — 16 MB by default on Android and iOS, where it was
   1 GB (gh #80).
+- The database in the process is nucleus 0.5.2: the option `checkpoint`
+  and the statement `CHECKPOINT` bound its log; a full disk fails the write
+  that finds no room (`53100`), not the database.
 
 ## 0.1.5 — 2026-12-28 (preview)
 

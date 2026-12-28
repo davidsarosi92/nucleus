@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-28 (preview)
+
+- The option `checkpoint=<size>` (1 MB at least): how much log is kept
+  before it is let go of; 16 MB by default on Android and iOS.
+- The engine is nucleus 0.5.2: `CHECKPOINT`; a full disk fails the write
+  that finds no room (`53100`), not the database.
+
 ## 0.5.1 — 2026-12-28 (preview)
 
 - The engine is nucleus 0.5.1: killed while it committed and then cut from

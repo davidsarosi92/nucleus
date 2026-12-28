@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-client"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "nucleus-crypto",
  "nucleus-wire",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-crypto"
-version = "0.5.1"
+version = "0.5.2"
 
 [[package]]
 name = "nucleus-example-axum"
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-wire"
-version = "0.5.1"
+version = "0.5.2"
 
 [[package]]
 name = "once_cell"

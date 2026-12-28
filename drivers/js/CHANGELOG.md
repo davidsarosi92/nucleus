@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.8 — 2026-12-28 (preview)
+
+- The database in the process is nucleus 0.5.2: the option `checkpoint`
+  and the statement `CHECKPOINT` bound its log; a full disk fails the write
+  that finds no room (`53100`), not the database.
+
 ## 0.1.7 — 2026-12-28 (preview)
 
 - The database in the process is nucleus 0.5.1: killed while it committed

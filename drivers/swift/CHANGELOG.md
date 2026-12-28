@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-28 (preview)
+
+- The database in the process is nucleus 0.5.2: the option `checkpoint`
+  and the statement `CHECKPOINT` bound its log; a full disk fails the write
+  that finds no room (`53100`), not the database.  On iOS 16 MB of log are kept
+  by default.
+
 ## 0.2.1 — 2026-12-28 (preview)
 
 - The database in the process is nucleus 0.5.1: killed while it committed

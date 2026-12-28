@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-28 (preview)
+
 - Faster: an `INSERT`, `UPDATE` or `DELETE` that comes again by the same
   text — in a routine, or prepared — is bound once, as a query's plan is
   kept; a row read by its whole primary key is fetched, not scanned; a call

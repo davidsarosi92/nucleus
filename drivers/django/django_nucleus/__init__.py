@@ -3,4 +3,4 @@
 
 """django-nucleus-db: nucleus as a Django database — ``ENGINE: "django_nucleus"``."""
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
