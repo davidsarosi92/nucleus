@@ -271,6 +271,7 @@ codes! {
     sync_conflict => "23N01",
     internal => "XX000",
     io => "58030",
+    disk_full => "53100",
     generated_always => "428C9",
     json_duplicate_key => "22030",
     json_datetime => "22031",
@@ -312,6 +313,7 @@ impl From<nucleus_kv::Error> for Error {
                 "the commit waited for its replicas when this server stopped taking writes: whether it survives is unknown",
             )
             .with_hint("read it back on the primary"),
+            e if e.is_no_space() => Error::disk_full(e.to_string()),
             nucleus_kv::Error::Storage(e) => Error::io(e.to_string()),
         }
     }

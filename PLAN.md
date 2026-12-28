@@ -26040,3 +26040,33 @@ has the feature), DOCS, changelog.
   single value, a quicker hash in the catalog cache.
   *Open*: a call is still about three times PostgreSQL's (by the ticket's
   numbers): the reach asked for, the program's key and the values' room.
+
+- **2026-12-28** — **0.5.2: gh #80–#83, the database in a Flutter app.**
+  Four tickets from one app's cache; what was there stays as it was, the
+  new is beside it.
+  *#80, the log on a phone.*  The option `checkpoint` of the embedded
+  edition, 16 MB by default on Android and iOS alone; `CHECKPOINT`
+  (PostgreSQL's name and meaning), which starts a new segment first: a
+  checkpoint alone keeps the segment being written, all of a small log.
+  Not taken: a checkpoint after idle time — with 16 MB there is little for
+  it to win, and it would wake a phone's flash.
+  *#81, a full disk.*  Found by reading what poisons the store: a full disk
+  is met in the log before anything is applied, or in a checkpoint before
+  anything is synced — both can be taken back, or done later.  So the
+  write fails alone, the checkpoint stays frozen and the next finishes it,
+  and a commit first empties the log and tries again, which on the
+  ticket's own load (60 MB disk image, HFS+, a cache of 801 entries rewritten)
+  was room enough each time: no error at all, where 0.5.1 lost the
+  database at commit 130.  A failed sync of the log now refuses writes
+  only.  The simulated disk can fill up (`SimFs::set_capacity`); 240 seeds
+  of writes, checkpoints, torn crashes and openings on it, an LSM table
+  among them; four faults put in, all caught (one of them only after the
+  test was sharpened, one by a test made for it).
+  *#82, reads at once.*  `memoryBox` in the Dart driver: Hive's way (all in
+  memory, written behind), from its documentation; `get` 0.09 µs against
+  254 µs, 200 rounds of 801 entries 0.4 s against 6.4 s, the joined writes
+  leaving 0 MB of log against 27.  *#83, limits*: LRU as everywhere, its
+  order kept in memory, for a read is no write.  *`nucleus_graphql`*: the
+  `graphql` package's `Store`, a package of its own so that the driver
+  stays without dependencies (its interface `Store` read, MIT; the class
+  written fresh).

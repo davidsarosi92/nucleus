@@ -34,6 +34,12 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         matches!(self, Error::Conflict { .. })
     }
+
+    /// Whether the disk is full: the transaction is not committed, the
+    /// database goes on (gh #81).
+    pub fn is_no_space(&self) -> bool {
+        matches!(self, Error::Storage(e) if e.is_no_space())
+    }
 }
 
 /// The result type of the transaction layer.

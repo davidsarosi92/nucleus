@@ -1125,3 +1125,117 @@ fn a_whole_vacuum_sweeps_its_parts_on_workers() {
     assert_eq!(four.2, four.0.len() as u64);
     assert!(four.1 > four.2);
 }
+
+/// gh #81: transactions on a disk that fills up.  A commit that finds no
+/// room fails alone — large ones spilled into the store too — unless a
+/// checkpoint makes room of the log; every one answered is there, also
+/// after a crash.
+#[test]
+fn a_full_disk_fails_commits_not_the_engine() {
+    let (mut failed, mut left_out) = (0, 0);
+    for seed in 0..12 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let fs = p.sim_fs();
+        let rng = SplitMix64::new(seed ^ 0x81);
+        let mut e = engine_on(&p, opts()).unwrap();
+        let mut model = BTreeMap::new();
+        for round in 0..250u64 {
+            match rng.below(12) {
+                0 => fs.set_capacity(Some(fs.used() + rng.below(2) * rng.below(100_000))),
+                1 => fs.set_capacity(None),
+                2 => {
+                    if let Err(e) = e.vacuum() {
+                        assert!(e.is_no_space(), "seed {seed}: {e}");
+                    }
+                }
+                3 if rng.below(3) == 0 => {
+                    drop(e);
+                    fs.crash();
+                    fs.set_capacity(None);
+                    e = engine_on(&p, opts()).unwrap();
+                }
+                _ => {
+                    let mut after = model.clone();
+                    let mut t = e.begin();
+                    let n = if rng.below(4) == 0 { 60 } else { 3 };
+                    let wrote = (0..n).try_for_each(|_| {
+                        let k = key(rng.below(400) as usize);
+                        if rng.below(6) == 0 {
+                            after.remove(&k);
+                            return t.delete(&k);
+                        }
+                        let v = vec![round as u8; rng.below(700) as usize];
+                        after.insert(k.clone(), v.clone());
+                        t.put(&k, &v)
+                    });
+                    // (One whose write failed is not to be committed: tried
+                    // now and then all the same.)
+                    let half = wrote.is_err();
+                    let done = match wrote {
+                        Err(e) if rng.below(2) == 0 => Err(e),
+                        _ => t.commit(),
+                    };
+                    match done {
+                        Ok(_) => {
+                            assert!(!half, "seed {seed}: half a transaction committed");
+                            model = after;
+                        }
+                        Err(e) => {
+                            assert!(half || e.is_no_space(), "seed {seed}: {e}");
+                            failed += 1;
+                            left_out += usize::from(half);
+                        }
+                    }
+                }
+            }
+            if round % 10 == 0 {
+                assert!(all(&e) == model, "seed {seed}, round {round}");
+            }
+        }
+        fs.set_capacity(None);
+        let mut t = e.begin();
+        t.put(b"last", b"1").unwrap();
+        t.commit().unwrap();
+        model.insert(b"last".to_vec(), b"1".to_vec());
+        assert!(all(&e) == model, "seed {seed}");
+        e.vacuum().unwrap();
+        drop(e);
+        fs.crash();
+        let e = engine_on(&p, opts()).unwrap();
+        assert!(all(&e) == model, "seed {seed}, opened again");
+        assert_eq!(e.intent_count().unwrap(), 0);
+    }
+    assert!(failed > 50 && left_out > 5, "{failed} {left_out}");
+}
+
+/// gh #81: just after a checkpoint too — nothing since it, yet the log's
+/// files still there — a full disk is made room on by letting go of them.
+#[test]
+fn a_full_disk_right_after_a_checkpoint_has_the_logs_room() {
+    let p = Arc::new(SimPlatform::new(1));
+    let fs = p.sim_fs();
+    let e = engine_on(&p, opts()).unwrap();
+    let put = |n: usize, len: usize| {
+        let mut t = e.begin();
+        t.put(&key(n), &vec![7; len])?;
+        t.commit()
+    };
+    for round in 0..200 {
+        put(round % 10, 900).unwrap();
+    }
+    e.checkpoint().unwrap();
+    // What the log's files take now, by letting go of them.
+    let before = fs.used();
+    e.empty_log().unwrap();
+    let freed = before - fs.used();
+    for round in 0..200 {
+        put(round % 10, 900).unwrap();
+    }
+    e.checkpoint().unwrap();
+    fs.set_capacity(Some(fs.used()));
+    let mut done = 0;
+    while done < 2000 && put(done % 10, 900).is_ok() {
+        done += 1;
+    }
+    assert!(done == 2000, "{done} commits, {freed} bytes let go of");
+}

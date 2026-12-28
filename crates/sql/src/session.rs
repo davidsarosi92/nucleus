@@ -570,8 +570,8 @@ type Begun = (BTreeMap<String, String>, IsolationLevel, bool);
 
 /// Whether a statement changes the database in transactions of its own,
 /// outside the one its session would begin for it.  (`SYNC` looks itself:
-/// a device may read through one that writes nothing.  `VACUUM` and
-/// `BACKUP` change no data.)
+/// a device may read through one that writes nothing.  `VACUUM`,
+/// `CHECKPOINT` and `BACKUP` change no data.)
 fn writes_apart(stmt: &Statement) -> bool {
     matches!(
         stmt,
@@ -2519,6 +2519,15 @@ impl Session {
                     }
                 }
                 Ok(Output::Command("VACUUM".into()))
+            }
+            Statement::Checkpoint => {
+                if !self.who.superuser {
+                    return Err(crate::access::denied("CHECKPOINT needs a superuser"));
+                }
+                // (In a transaction block too, as PostgreSQL's: it is about
+                // what is committed.)
+                self.kv.checkpoint()?;
+                Ok(Output::Command("CHECKPOINT".into()))
             }
             Statement::RotateKey { purpose } => {
                 if self.block.is_some() {
@@ -4829,6 +4838,11 @@ pub(crate) fn execute_statement(
         Statement::Vacuum { .. } => {
             return Err(Error::active_txn(
                 "VACUUM cannot run inside a transaction block",
+            ));
+        }
+        Statement::Checkpoint => {
+            return Err(Error::active_txn(
+                "CHECKPOINT runs as a statement of its own",
             ));
         }
         Statement::RotateKey { .. } => {

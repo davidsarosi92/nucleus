@@ -419,7 +419,10 @@ impl Wal {
         let path = self.dir.join(segment_name(start));
         let file: Arc<dyn File> = match s.spares.pop() {
             Some(spare) => {
-                fs.rename(&spare, &path)?;
+                if let Err(e) = fs.rename(&spare, &path) {
+                    s.spares.push(spare);
+                    return Err(e.into());
+                }
                 // Durable before anything is written in it: a crash must
                 // not keep both names of the file (where a rename's two
                 // halves survive apart), the spare's then taken again and
@@ -483,8 +486,23 @@ impl Wal {
 
     /// Appends a record; returns the LSN just past it (pass it to
     /// [`Wal::sync_to`]).
+    ///
+    /// On a full disk it fails with nothing appended and the log as it
+    /// was: what was written of the record is cut off again, and written
+    /// over by the next (gh #81).  The spare segments go first.
     pub fn append(&self, payload: &[u8]) -> Result<Lsn> {
         let mut s = self.lock();
+        match self.append_in(&mut s, payload) {
+            Err(e) if e.is_no_space() && !s.spares.is_empty() => {
+                drop(s);
+                self.drop_spares()?;
+                self.append_in(&mut self.lock(), payload)
+            }
+            r => r,
+        }
+    }
+
+    fn append_in(&self, s: &mut State, payload: &[u8]) -> Result<Lsn> {
         if s.poisoned {
             return Err(Error::Poisoned);
         }
@@ -514,7 +532,7 @@ impl Wal {
             }
             s.dir_dirty = false;
             let start = s.end;
-            self.new_segment(&mut s, start)?;
+            self.new_segment(s, start)?;
         }
         let lsn = s.end;
         let mut rec = Vec::with_capacity(len as usize);
@@ -537,13 +555,27 @@ impl Wal {
         let segment_size = self.segment_size;
         let seg = s.segments.last_mut().expect("the log always has a segment");
         let at = lsn - seg.start;
+        // What a failed write left past the records, given back: on a full
+        // disk it may be what a checkpoint needs to write its pages.
+        let cut = |to: u64| {
+            let _ = seg.file.set_len(to);
+        };
         if in_place && at + len > seg.len {
             // Zeros ahead of the records, so their syncs carry no length.
-            let to = (at + len).max((seg.len + GROW).min(segment_size));
-            zero(seg.file.as_ref(), seg.len, to)?;
+            let mut to = (at + len).max((seg.len + GROW).min(segment_size));
+            let grow = |to| zero(seg.file.as_ref(), seg.len, to).inspect_err(|_| cut(seg.len));
+            grow(to).or_else(|e| {
+                // (On a full disk as many as it takes.)
+                to = at + len;
+                if e.is_no_space() { grow(to) } else { Err(e) }
+            })?;
             seg.len = to;
         }
-        seg.file.write_all_at(&rec, at)?;
+        (seg.file.write_all_at(&rec, at)).inspect_err(|_| {
+            if !in_place {
+                cut(at);
+            }
+        })?;
         crate::metrics::WAL_BYTES.add(len);
         s.end = lsn + len;
         Ok(s.end)
@@ -727,6 +759,16 @@ impl Wal {
         s.dir_dirty = false;
         let start = s.end;
         self.new_segment(&mut s, start)
+    }
+
+    /// Deletes the segments kept to be written over (`in_place`).
+    pub fn drop_spares(&self) -> Result<()> {
+        let mut s = self.lock();
+        while let Some(spare) = s.spares.last() {
+            self.platform.fs().remove_file(spare)?;
+            s.spares.pop();
+        }
+        Ok(())
     }
 
     /// Makes the directory entries of the segments made so far durable

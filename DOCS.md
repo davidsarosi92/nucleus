@@ -443,7 +443,8 @@ beyond the page count.
 **`sync` order:** write the new free list; extend the file to the page
 count (unwritten allocated pages become zeros); a sync ordering the
 pages before the header (`sync_order`); write the header copy; `fsync`.
-Any failure poisons the pager.
+Any failure poisons the pager — but for a full disk before the first of
+these syncs: then the commit is still in flight, and tried again.
 
 **A commit in two halves** (§M14.20 W4): `sync` is `freeze(meta)` then
 `commit_frozen`.  `freeze`, under the pager's lock, takes the state as it
@@ -833,7 +834,17 @@ only if the WAL since the last (after any running ends) is past
 `bytes`.  `wal_since_checkpoint()` tells callers when to
 checkpoint.  A `Batch` is `meta: u64` (the transaction layer's commit
 timestamp) and ordered puts/deletes; its WAL encoding is versioned.  Keys
-over `MAX_KEY` are refused before logging.  Any failure poisons the store.
+over `MAX_KEY` are refused before logging.  Any failure poisons the store, but two
+(gh #81).  A *full disk* (`Error::is_no_space`) met before anything is
+applied changes nothing: the log's half-written record is cut off, its
+spare segments go, and the write alone fails; a checkpoint that finds no
+room stays frozen (`Shared::unfinished`) and is finished by the next.  The
+cache evicts clean pages meanwhile, and before the next change writes what
+it could not (`BufferPool::make_room`).  A *log that cannot be written or
+synced* refuses writes until the store is reopened, and reads go on: what
+is not durable the transaction layer never made visible.  A commit that
+found no room empties the log (`Store::empty_log`) and tries once more
+(`Transaction::commit_by`).
 Recovery gathers the replayed batches' puts and deletes, up to
 `redo_bytes`, and applies them sorted by key — for each key the last
 logged — in one pass over the tree (`apply_sorted`), each leaf read and
@@ -7108,6 +7119,25 @@ PostgreSQL's documentation advises there too: until a vacuum (the
 server's runs when the database is idle) a load's spilled writes are
 read through their transaction's status.  Deleted rows need none: the
 server sweeps a table's once enough were deleted (§6.1, `Kv::vacuum_garbage`).
+
+`CHECKPOINT` (a superuser's, PostgreSQL's) writes what the log holds to
+the data files and lets go of the log: next to nothing is left of it
+(`Kv::checkpoint`, `Store::empty_log`), unless a replica still needs it.
+For a program about to be killed rather than closed — an app going to the
+background — or short of space.  On a cluster it does nothing: each
+node's store checkpoints itself.
+
+> **New in 0.5.2.** `CHECKPOINT`.
+
+**A full disk** fails the transaction that finds no room (`53100`,
+`disk_full`) and nothing else: reads go on, and writes once there is room.
+Before that the log is let go of, which may be room enough.  A sync that
+failed is worse, for nobody knows what the disk holds: writes are refused
+(`58030`, `an earlier sync failed; reopen the database`) until the
+database is opened again, with everything committed in it; reads go on
+where it was the log's.
+
+> **Changed in 0.5.2.** A full disk was `58030`, and every later call failed until the database was opened again, reads too.
 
 `ROTATE KEY data` (a superuser's; not in a transaction block, `25001`)
 gives the database a new data key with it running (§9, *A new data
@@ -17051,6 +17081,26 @@ come as `BoxEvent(key, value, deleted)`, an update's −1/+1 under one key
 one event (`Change.at` is the commit); `watching()` returns once the
 live query is set up.  In a page it is polled every 50 ms (`changes(0)`),
 and a key changed twice between two looks comes once, its last value.
+`memoryBox<V>(name)` is the box held in memory (`memory_box.dart`, gh
+#82): `get`, `containsKey`, `keys`, `values`, `toMap`, `length` answer at
+once; `put`, `putAll`, `delete`, `deleteAll`, `clear` change memory and
+return a `Future` that completes once durable.  One commit is on its way
+at a time, on a session of the box's own; what is written meanwhile is
+joined, a key once.  A failed write is kept (`unsaved`) and goes with the
+next or with `flush()`; `onError` is told.  `follow: true` takes over
+others' writes by the live query, but for keys of its own still to be
+written; `copy: true` copies values in and out.  Measured (800 entries,
+macOS arm64): `get` 0.09 µs against 254 µs.  Both kinds take
+`limits: BoxLimits(maxBytes, maxEntries, maxAge, evict, keep, target)`
+(`box_limits.dart`, gh #83): documents then hold when they were written
+(`at`), counted in memory; over a limit entries leave in the commit that
+put them there, down to `target` (0.9) — `Evict.lru`, `Evict.oldest`, or
+`Evict.none`, the write refused (`53400`).  The order of reads is saved
+by `flush()` and `close()` in the collection `nucleus_box_order`.
+`drivers/dart_graphql` (`nucleus_graphql`) is the `graphql` package's
+`Store` over a `memoryBox`.  `Database.checkpoint()` runs `CHECKPOINT`.
+
+> **New in 0.5.2.** `memoryBox`, `BoxLimits`, `Database.checkpoint()` (the package's 0.1.6) and the package `nucleus_graphql`.
 
 *Sync (DF7).*  A `Database` in the app is a device (§8.48): `sync`,
 `syncSettle`, `syncPending`, tested against a server
@@ -17071,7 +17121,10 @@ server over the WebSocket.  `scripts/driver-tests.sh` cases `dart`,
 (`nucleus-embedded`) is the engine as a library: `Database::open(path,
 options)` opens a database in directory `path` (made if missing) or, for
 `":memory:"`, a new one on `MemoryPlatform` (§3.6); `options` is
-`"cache=64MB; sync=full; wal=minimal"` (`cache`, `sync` `ordered` /
+`"cache=64MB; sync=full; wal=minimal"` (`cache`, `checkpoint` — how much
+log is kept before it is let go of, §5.2, 1 MB at least: 16 MB by default
+on Android and iOS, 1 GB elsewhere, 64 MB on 32 bits; the log's files are
+a quarter of it, and may take twice it —, `sync` `ordered` /
 `full`, `wal` `minimal` / `full`, `history` — how long every snapshot
 stays readable for `AS OF` and branches of the past, `1h`, none by
 default, as the server's `--history`; `upgrade`, `upgrade-backup`,
@@ -17107,6 +17160,10 @@ one reads —,
 `Client::over_dialed(dial, config)`, `dial` making such a connection each
 time it is called: its `cancel_token()` then works as a server's.
 `Connection::cancel(request)` is `nce_cancel`.
+
+> **New in 0.5.2.** The option `checkpoint`.
+
+> **Changed in 0.5.2.** On Android and iOS 16 MB of log are kept before a checkpoint, where it was 1 GB.
 
 > **New in 0.4.8.** `Connection::cancel`, `nce_cancel` and `Client::over_dialed`: a statement in the process cancelled while it runs.
 

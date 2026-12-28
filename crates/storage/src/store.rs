@@ -41,6 +41,17 @@
 //!
 //! A write or checkpoint that fails part-way **poisons** the store: memory
 //! and disk may disagree, so every later call fails until it is reopened.
+//! Two failures are less than that (gh #81):
+//!
+//! - A **full disk** met before anything of the write is applied, or
+//!   anything of the checkpoint synced, changes nothing: the write is
+//!   refused ([`Error::is_no_space`]) and the next may succeed; the
+//!   checkpoint stays as frozen as it is, and the next one finishes it
+//!   first.  (Only a write logged whose pages neither the disk nor the
+//!   cache has room for poisons the store: its replay is the next open's.)
+//! - A **log that cannot be written or synced** refuses every write until
+//!   the store is reopened, but reads go on: the tree holds every write in
+//!   whole, and what of it is not durable the layer above does not show.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
@@ -906,6 +917,11 @@ struct Shared {
     /// yet: not removed as stale.  Held while stale files are removed.
     in_flight: Mutex<HashSet<String>>,
     poisoned: AtomicBool,
+    /// Writes are refused (the log failed), reads are not.
+    refusing: AtomicBool,
+    /// A checkpoint that found no space to finish: the next one's to
+    /// finish first.
+    unfinished: Mutex<Option<Rest>>,
     /// A [`Store::scrub`] runs: checkpoints overwrite the WAL segments
     /// they drop; the bytes they zeroed.
     scrubbing: AtomicBool,
@@ -916,6 +932,14 @@ struct Shared {
 
 impl Shared {
     fn check(&self) -> Result<()> {
+        if self.refusing.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        self.check_reads()
+    }
+
+    /// [`check`](Self::check) for what only reads.
+    fn check_reads(&self) -> Result<()> {
         if self.poisoned.load(Ordering::Acquire) {
             Err(Error::Poisoned)
         } else {
@@ -1437,6 +1461,8 @@ impl Store {
                 compacting: Mutex::new(()),
                 in_flight: Mutex::new(HashSet::new()),
                 poisoned: AtomicBool::new(false),
+                refusing: AtomicBool::new(false),
+                unfinished: Mutex::new(None),
                 scrubbing: AtomicBool::new(false),
                 wal_zeroed: AtomicU64::new(0),
                 lock,
@@ -1453,7 +1479,12 @@ impl Store {
             .collect();
         remove_stale_engine_files(&store.shared, &keep, branches.iter())?;
         if replayed > 0 || main_root == 0 {
-            store.checkpoint()?; // so the next open starts from here
+            // So the next open starts from here — on a full disk, once
+            // there is room: what is there is read meanwhile.
+            match store.checkpoint() {
+                Err(e) if e.is_no_space() => {}
+                r => r?,
+            }
         }
         Ok((store, recovery))
     }
@@ -1476,6 +1507,18 @@ impl Store {
 
     fn poison(&self) {
         self.shared.poison();
+    }
+
+    /// Takes no more writes until the store is opened again; reads go on.
+    /// For the layer above too, where a write it cannot do without failed.
+    pub fn refuse_writes(&self) {
+        self.shared.refusing.store(true, Ordering::Release);
+    }
+
+    /// Whether it takes writes: neither poisoned nor
+    /// [refusing](Self::refuse_writes) them.
+    pub fn takes_writes(&self) -> bool {
+        self.check().is_ok()
     }
 
     /// This handle's branch.
@@ -1625,7 +1668,7 @@ impl Store {
 
     /// A handle to branch `name` ([`MAIN_NAME`] the main one).
     pub fn branch(&self, name: &str) -> Result<Store> {
-        self.shared.check()?;
+        self.shared.check_reads()?;
         Ok(Store {
             shared: Arc::clone(&self.shared),
             b: self.shared.by_name(name)?,
@@ -1876,7 +1919,15 @@ impl Store {
         let b = &*self.b;
         let mut w = b.writer();
         self.check()?;
-        let result = b.wal.append(encoded).and_then(|lsn| {
+        self.shared.pool.make_room()?;
+        // Nothing is applied yet: on a full disk the log is as it was, and
+        // this write alone fails.
+        let lsn = b.wal.append(encoded).inspect_err(|e| {
+            if !e.is_no_space() {
+                self.refuse_writes();
+            }
+        })?;
+        let result = (|| {
             b.writers_waiting.fetch_add(1, Ordering::AcqRel);
             let mut tree = b.tree.write();
             b.writers_waiting.fetch_sub(1, Ordering::AcqRel);
@@ -1893,7 +1944,7 @@ impl Store {
                 settle(&mut tree, &mut d)?;
             }
             Ok(lsn)
-        });
+        })();
         match result {
             Ok(lsn) => {
                 *w = (lsn, meta);
@@ -1919,6 +1970,7 @@ impl Store {
         let b = &*self.b;
         let _w = b.writer();
         self.check()?;
+        self.shared.pool.make_room()?;
         b.writers_waiting.fetch_add(1, Ordering::AcqRel);
         let mut tree = b.tree.write();
         b.writers_waiting.fetch_sub(1, Ordering::AcqRel);
@@ -1959,7 +2011,11 @@ impl Store {
     /// Returns once every write up to `lsn` is durable.
     pub fn wait_durable(&self, lsn: Lsn) -> Result<()> {
         self.check()?;
-        self.b.wal.sync_to(lsn).inspect_err(|_| self.poison())
+        // (Reads go on: a commit is seen once it is durable.)
+        self.b
+            .wal
+            .sync_to(lsn)
+            .inspect_err(|_| self.refuse_writes())
     }
 
     /// The first record this branch's log still holds (PLAN.md §M17.5
@@ -2018,7 +2074,8 @@ impl Store {
         until: Lsn,
         mut f: impl FnMut(Lsn, Lsn, &[u8]) -> Result<bool>,
     ) -> Result<Lsn> {
-        self.check()?;
+        self.shared.check_reads()?;
+        self.check_dropped()?;
         self.b
             .wal
             .read(from, until, |lsn, next, payload| f(lsn, next, payload))
@@ -2033,7 +2090,8 @@ impl Store {
 
     /// The tree, for reading.  Hold the guard briefly: writers wait for it.
     pub fn read(&self) -> Result<ReadGuard<'_, Tables>> {
-        self.check()?;
+        self.shared.check_reads()?;
+        self.check_dropped()?;
         // A writer waiting goes first — for a few hundred yields at most
         // (a reader that holds the tree already, reading again, must not
         // wait for a writer that waits for it).
@@ -2141,6 +2199,22 @@ impl Store {
     /// [`Checkpoint::finish`]).
     pub fn checkpoint(&self) -> Result<()> {
         self.checkpoint_begin()?.finish()
+    }
+
+    /// A [`checkpoint`](Self::checkpoint) after which the logs take next to
+    /// nothing: each goes on in a new segment first, so the one it was
+    /// writing goes too, and none is kept to be written over (gh #80).
+    pub fn empty_log(&self) -> Result<()> {
+        self.check()?;
+        let all: Vec<Arc<Branch>> = self.shared.branches().values().cloned().collect();
+        for b in &all {
+            b.wal.roll()?;
+        }
+        self.checkpoint()?;
+        for b in &all {
+            b.wal.drop_spares()?;
+        }
+        Ok(())
     }
 
     /// Makes `key` the data file's key (PLAN.md §M14.30 K3f): from now on
@@ -2490,6 +2564,12 @@ impl Store {
         op: Op<'_>,
     ) -> Result<(Checkpoint<'a>, Option<Arc<Branch>>)> {
         let sh = &*self.shared;
+        // One before that found no space: finished first.
+        let rest = lock(&sh.unfinished).take();
+        if let Some(rest) = rest {
+            rest.finish(sh)?;
+        }
+        let plain = matches!(op, Op::Nothing);
         let list: Vec<Arc<Branch>> = sh.branches().values().cloned().collect();
         // Every writer held, in id order (writers take only their own).
         let guards: Vec<MutexGuard<'_, (Lsn, u64)>> = list.iter().map(|b| b.writer()).collect();
@@ -2521,10 +2601,13 @@ impl Store {
         Ok((
             Checkpoint {
                 shared: sh,
-                lsns,
-                frozen,
-                dropped,
-                saves,
+                rest: Rest {
+                    plain,
+                    lsns,
+                    frozen,
+                    dropped,
+                    saves: saves.into(),
+                },
                 _running: running,
             },
             made,
@@ -2828,6 +2911,10 @@ impl Store {
         self.check()?;
         let sh = &*self.shared;
         let _running = self.running();
+        let rest = lock(&sh.unfinished).take();
+        if let Some(rest) = rest {
+            rest.finish(sh)?;
+        }
         let list: Vec<Arc<Branch>> = sh.branches().values().cloned().collect();
         let _guards: Vec<_> = list.iter().map(|b| b.writer()).collect();
         let pager = sh.pool.pager();
@@ -2899,17 +2986,15 @@ impl Store {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A checkpoint begun ([`Store::checkpoint_begin`]).
 #[must_use = "a checkpoint begun is finished by `finish`"]
 pub struct Checkpoint<'a> {
     shared: &'a Shared,
-    /// Each branch frozen, with the LSN its log is applied up to.
-    lsns: Vec<(Arc<Branch>, Lsn)>,
-    frozen: Frozen,
-    /// Branches dropped in it: their logs go once it is durable.
-    dropped: Vec<Arc<Branch>>,
-    /// The engines' states to save before it commits.
-    saves: Vec<Save>,
+    rest: Rest,
     _running: MutexGuard<'a, ()>,
 }
 
@@ -3001,51 +3086,100 @@ impl Checkpoint<'_> {
     /// The rest of the checkpoint, writes going on: the engines' states
     /// saved, each WAL durable up to its frozen LSN, the frozen pages written back, the pager's
     /// header committed, each WAL before its LSN dropped, dropped
-    /// branches' logs deleted.  A failure poisons the store.
+    /// branches' logs deleted.  A failure poisons the store — but for want
+    /// of space before the header: the next checkpoint finishes this one.
     pub fn finish(self) -> Result<()> {
-        let Checkpoint {
-            shared: s,
-            lsns,
-            frozen,
-            dropped,
-            saves,
-            _running,
-        } = self;
-        let result = (|| {
-            s.still_here()?;
-            // The engines' states (an LSM tree's memtable written as a
-            // run), writes going on (§M14.28 L4a).
-            let edir = engines::engines_dir(&s.dir);
-            for Save { saver, path, name } in saves {
-                saver(&s.efs, &edir, &path, &name)?;
-            }
-            // Nothing in the checkpoint may be less durable than the WALs.
-            for (b, lsn) in &lsns {
-                b.wal.sync_to(*lsn)?;
-            }
-            s.pool.flush_frozen()?;
-            s.pool.pager().commit_frozen(frozen)?;
-            // Asked again before files go by their names (the WAL's
-            // segments, the engines' stale files): the savers took a while.
-            s.still_here()?;
-            for (b, lsn) in &lsns {
-                b.checkpoint_lsn.store(*lsn, Ordering::Release);
-                if s.scrubbing.load(Ordering::Acquire) {
-                    let n = b.wal.truncate_before_zeroed(*lsn)?;
-                    s.wal_zeroed.fetch_add(n, Ordering::AcqRel);
-                } else {
-                    b.wal.truncate_before(*lsn)?;
+        self.rest.finish(self.shared)
+    }
+}
+
+/// What is left to do of a checkpoint, its state frozen.
+struct Rest {
+    /// It neither makes nor drops a branch.
+    plain: bool,
+    /// Each branch frozen, with the LSN its log is applied up to.
+    lsns: Vec<(Arc<Branch>, Lsn)>,
+    frozen: Frozen,
+    /// Branches dropped in it: their logs go once it is durable.
+    dropped: Vec<Arc<Branch>>,
+    /// The engines' states to save before it commits.
+    saves: std::collections::VecDeque<Save>,
+}
+
+/// How far a checkpoint got, which says what its failure means.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The frozen state is only memory's and unused pages'.
+    Writing,
+    /// The logs are synced.
+    Logs,
+    /// The header, or what follows it.
+    Header,
+}
+
+impl Rest {
+    fn finish(mut self, s: &Shared) -> Result<()> {
+        let mut at = Stage::Writing;
+        let result = self.run(s, &mut at);
+        if let Err(e) = &result {
+            match at {
+                // Tried again.  (A branch made or dropped is seen already:
+                // not left half done.)
+                Stage::Writing if self.plain && e.is_no_space() => {
+                    *lock(&s.unfinished) = Some(self);
                 }
+                // As a commit's sync that failed.
+                Stage::Logs if self.plain => s.refusing.store(true, Ordering::Release),
+                _ => s.poison(),
             }
-            for b in &dropped {
-                remove_wal_files(s.platform.fs(), &branch_wal(&s.dir, b.info.id))?;
+        }
+        result
+    }
+
+    fn run(&mut self, s: &Shared, at: &mut Stage) -> Result<()> {
+        s.still_here()?;
+        // The engines' states (an LSM tree's memtable written as a
+        // run), writes going on (§M14.28 L4a).
+        let edir = engines::engines_dir(&s.dir);
+        while let Some(Save { saver, path, name }) = self.saves.front() {
+            saver(&s.efs, &edir, path, name)?;
+            self.saves.pop_front();
+        }
+        // Nothing in the checkpoint may be less durable than the WALs.
+        *at = Stage::Logs;
+        for (b, lsn) in &self.lsns {
+            b.wal.sync_to(*lsn)?;
+        }
+        *at = Stage::Writing;
+        s.pool.flush_frozen()?;
+        s.pool
+            .pager()
+            .commit_frozen(&self.frozen)
+            .inspect_err(|_| {
+                if s.pool.pager().is_poisoned() {
+                    *at = Stage::Header;
+                }
+            })?;
+        *at = Stage::Header;
+        // Asked again before files go by their names (the WAL's
+        // segments, the engines' stale files): the savers took a while.
+        s.still_here()?;
+        for (b, lsn) in &self.lsns {
+            b.checkpoint_lsn.store(*lsn, Ordering::Release);
+            if s.scrubbing.load(Ordering::Acquire) {
+                let n = b.wal.truncate_before_zeroed(*lsn)?;
+                s.wal_zeroed.fetch_add(n, Ordering::AcqRel);
+            } else {
+                b.wal.truncate_before(*lsn)?;
             }
-            let keep: Vec<(u32, u64)> = lsns.iter().map(|(b, lsn)| (b.info.id, *lsn)).collect();
-            remove_stale_engine_files(s, &keep, lsns.iter().map(|(b, _)| b))?;
-            crate::metrics::CHECKPOINTS.inc();
-            Ok(())
-        })();
-        result.inspect_err(|_| s.poison())
+        }
+        for b in &self.dropped {
+            remove_wal_files(s.platform.fs(), &branch_wal(&s.dir, b.info.id))?;
+        }
+        let keep: Vec<(u32, u64)> = self.lsns.iter().map(|(b, lsn)| (b.info.id, *lsn)).collect();
+        remove_stale_engine_files(s, &keep, self.lsns.iter().map(|(b, _)| b))?;
+        crate::metrics::CHECKPOINTS.inc();
+        Ok(())
     }
 }
 

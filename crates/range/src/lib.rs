@@ -344,6 +344,9 @@ impl Kv for Ranged {
     fn is_replica(&self) -> bool {
         self.inner.is_replica()
     }
+    fn checkpoint(&self) -> Result<()> {
+        self.inner.checkpoint()
+    }
     fn wall_clock(&self) -> SystemTime {
         self.inner.wall_clock()
     }

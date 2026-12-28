@@ -525,6 +525,9 @@ pub struct BufferPool {
     /// [`hold_freed_frozen`]: Self::hold_freed_frozen
     /// [`flush_frozen`]: Self::flush_frozen
     orphans: Mutex<(bool, Vec<(PageId, Page)>)>,
+    /// The disk was full when a page was to make room for another: the
+    /// cache may be past its limit ([`make_room`](Self::make_room)).
+    crowded: AtomicBool,
 }
 
 impl std::fmt::Debug for BufferPool {
@@ -616,6 +619,7 @@ impl BufferPool {
             evictions: AtomicU64::new(0),
             writebacks: AtomicU64::new(0),
             flushing: Mutex::new(()),
+            crowded: AtomicBool::new(false),
             orphans: Mutex::new((false, Vec::new())),
         }
     }
@@ -1100,6 +1104,8 @@ impl BufferPool {
     /// pinned.
     fn evict(&self, inner: &mut Inner) -> Result<Option<usize>> {
         let (start, end) = (inner.start, inner.start + inner.ids.len());
+        // Once the disk is full, only a clean page makes room.
+        let mut full = false;
         // Two sweeps: the first may only clear reference bits.
         for _ in 0..2 * (end - start) {
             let frame = if inner.hand < end { inner.hand } else { start };
@@ -1114,6 +1120,9 @@ impl BufferPool {
             if f.referenced.swap(false, Ordering::Relaxed) {
                 continue;
             }
+            if full && f.dirty.load(Ordering::Acquire) {
+                continue;
+            }
             // A hit pins without the lock: once emptied, none can.
             if !self.empty(frame, id) {
                 continue;
@@ -1123,6 +1132,11 @@ impl BufferPool {
                 if let Err(e) = self.pager.write_page(id, &mut page) {
                     // Not emptied after all.
                     f.owner.store(id.0, Ordering::SeqCst);
+                    if e.is_no_space() {
+                        full = true;
+                        self.crowded.store(true, Ordering::Relaxed);
+                        continue;
+                    }
                     return Err(e);
                 }
                 f.dirty.store(false, Ordering::Release);
@@ -1135,6 +1149,18 @@ impl BufferPool {
             return Ok(Some(frame));
         }
         Ok(None)
+    }
+
+    /// Before a change: where the last ones found no room for their pages
+    /// on a full disk, and so none in the cache, its dirty pages written.
+    /// A disk still full is refused here ([`Error::is_no_space`]), with
+    /// nothing changed yet, rather than half way.
+    pub fn make_room(&self) -> Result<()> {
+        if self.crowded.load(Ordering::Relaxed) {
+            self.flush()?;
+            self.crowded.store(false, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Writes every dirty page to the pager.  Pages stay cached.
@@ -1166,22 +1192,40 @@ impl BufferPool {
     /// dirty flag is cleared only once the copy is written: an eviction
     /// meanwhile writes the same contents again rather than dropping a
     /// page not yet in the file.
+    ///
+    /// Failed, it may be called again: what it did not write is still to
+    /// be written.
     pub fn flush_frozen(&self) -> Result<()> {
         let _one = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        self.orphans.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
-        let flushed = self.flush_frozen_cached();
-        // The pages freed meanwhile, taken no more (one freed from now on
-        // is written as it goes).
-        let mut orphans = {
-            let mut o = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-            o.0 = false;
-            std::mem::take(&mut o.1)
-        };
-        flushed?;
+        let held = || self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        held().0 = true;
+        self.flush_frozen_cached()?;
+        loop {
+            // The pages freed meanwhile; once there are none, taken no more
+            // (one freed from now on is written as it goes).
+            let orphans = {
+                let mut o = held();
+                if o.1.is_empty() {
+                    o.0 = false;
+                    return Ok(());
+                }
+                std::mem::take(&mut o.1)
+            };
+            if let Err(e) = self.write_orphans(&orphans) {
+                held().1.extend(orphans);
+                return Err(e);
+            }
+        }
+    }
+
+    /// [`flush_frozen`](Self::flush_frozen)'s pages freed since they were
+    /// frozen.
+    fn write_orphans(&self, orphans: &[(PageId, Page)]) -> Result<()> {
+        let mut orphans: Vec<&(PageId, Page)> = orphans.iter().collect();
         orphans.sort_unstable_by_key(|(id, _)| *id);
         let mut run: Vec<Page> = Vec::with_capacity(RUN_PAGES);
         let mut first = PageId(0);
-        for (id, page) in orphans {
+        for &(id, ref page) in orphans {
             if !run.is_empty() && (id.0 != first.0 + run.len() as u64 || run.len() == RUN_PAGES) {
                 self.pager.write_run(first, &mut run)?;
                 self.writebacks
@@ -1191,7 +1235,7 @@ impl BufferPool {
             if run.is_empty() {
                 first = id;
             }
-            run.push(page);
+            run.push(page.clone());
         }
         if !run.is_empty() {
             self.pager.write_run(first, &mut run)?;

@@ -157,8 +157,9 @@ pub trait Engine: Send + Sync {
 /// Saves an engine's state as of a checkpoint, durably: `path` the file
 /// the checkpoint's LSN names, `dir` the directory of files it may share
 /// with other branches' engines (an LSM tree's runs), `name` unique to
-/// the branch, route and checkpoint, for the files it writes there.
-pub type Saver = Box<dyn FnOnce(&dyn FileSystem, &Path, &Path, &str) -> Result<()> + Send>;
+/// the branch, route and checkpoint, for the files it writes there.  One
+/// that failed for want of space is run again (gh #81).
+pub type Saver = Box<dyn Fn(&dyn FileSystem, &Path, &Path, &str) -> Result<()> + Send>;
 
 /// A job's result, for [`Engine::install`]; `None` when it stopped early.
 pub type Done = Box<dyn std::any::Any + Send>;

@@ -32,7 +32,9 @@ class Database private constructor(private var handle: Long, val path: String) :
         /**
          * Opens the database in directory [path] (made if missing), or a new
          * one in memory for `":memory:"`.  [options]: `"cache=64MB;
-         * sync=ordered|full; wal=minimal|full"`.  A directory this process
+         * checkpoint=16MB; sync=ordered|full; wal=minimal|full"`
+         * (`checkpoint`: the log kept before it is let go of; 16MB on
+         * Android unless given).  A directory this process
          * has open already is shared.
          */
         @JvmStatic

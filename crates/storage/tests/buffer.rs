@@ -441,3 +441,27 @@ fn memory_is_shared_by_use() {
     assert_eq!(share(100, 100, &[of(0, 0, 0); 3]), [100; 3]);
     assert!(share(100, 100, &[]).is_empty());
 }
+
+/// gh #81: a page frozen, then freed before it was written, is written by
+/// the flush tried again after the disk was full.
+#[test]
+fn a_flush_that_found_no_space_writes_every_page_when_tried_again() {
+    let (p, pool) = pool(64);
+    let ids = make_pages(&pool, 20);
+    let frozen = pool.pager().freeze(&[]).unwrap();
+    pool.hold_freed_frozen();
+    for id in &ids {
+        pool.free(*id).unwrap(); // the cache lets go of each
+    }
+    p.sim_fs().set_capacity(Some(p.sim_fs().used() + 8192));
+    assert!(pool.flush_frozen().unwrap_err().is_no_space());
+    assert!(pool.flush_frozen().unwrap_err().is_no_space());
+    p.sim_fs().set_capacity(None);
+    pool.flush_frozen().unwrap();
+    pool.pager().commit_frozen(&frozen).unwrap();
+    drop(pool);
+    let pager = Pager::open(p.fs(), Path::new("/db/data")).unwrap();
+    for id in ids {
+        assert_eq!(read_u64_at(pager.read_page(id).unwrap().payload(), 0), id.0);
+    }
+}

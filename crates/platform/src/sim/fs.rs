@@ -137,6 +137,8 @@ struct State {
     syncs_waiting: usize,
     /// What [`FileSystem::free_space`] answers ([`SimFs::set_free_space`]).
     free_space: Option<u64>,
+    /// How many bytes its files may hold together ([`SimFs::set_capacity`]).
+    capacity: Option<u64>,
 }
 
 /// The simulated file system.  Cloning gives another handle to the same one.
@@ -169,6 +171,7 @@ impl SimFs {
                 sync_delay: std::time::Duration::ZERO,
                 syncs_waiting: 0,
                 free_space: None,
+                capacity: None,
             })),
         }
     }
@@ -195,6 +198,18 @@ impl SimFs {
     /// not known).
     pub fn set_free_space(&self, bytes: Option<u64>) {
         self.lock().free_space = bytes;
+    }
+
+    /// Lets its files hold `bytes` together and no more (`None`: any
+    /// number): a write past that puts in what fits, then fails with
+    /// `StorageFull`, as a full disk's do.
+    pub fn set_capacity(&self, bytes: Option<u64>) {
+        self.lock().capacity = bytes;
+    }
+
+    /// The bytes its files hold together.
+    pub fn used(&self) -> u64 {
+        self.lock().used()
     }
 
     /// Changes the faults injected from now on.
@@ -315,6 +330,31 @@ impl State {
             Err(fault(SimFault::Injected))
         } else {
             Ok(())
+        }
+    }
+
+    /// The bytes of the files that have a name.
+    fn used(&self) -> u64 {
+        let named = self.current.values().filter_map(|e| match e {
+            Entry::File(id) => self.files.get(id),
+            Entry::Dir => None,
+        });
+        named.map(|f| f.current.len() as u64).sum()
+    }
+
+    /// How far file `id` may grow; a full disk's error where it wants to
+    /// be `to` bytes long and may not grow at all.
+    fn room(&self, id: u64, to: u64) -> io::Result<u64> {
+        let len = self.files.get(&id).map_or(0, |f| f.current.len() as u64);
+        let Some(capacity) = self.capacity.filter(|_| to > len) else {
+            return Ok(u64::MAX);
+        };
+        match capacity.saturating_sub(self.used()) {
+            0 => Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated: no space left on device",
+            )),
+            left => Ok(len + left),
         }
     }
 
@@ -697,6 +737,14 @@ impl File for SimFile {
         let mut s = self.begin()?;
         self.check_writable()?;
         s.inject(s.faults.write_error_ppm)?;
+        let room = s.room(self.id, offset + buf.len() as u64)?;
+        let buf = &buf[..buf.len().min(room.saturating_sub(offset) as usize)];
+        if buf.is_empty() && room != u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated: no space left on device",
+            ));
+        }
         let d = data(&mut s, self.id);
         write_into(&mut d.current, offset, buf);
         d.pending.push(Pending::Write {
@@ -745,6 +793,12 @@ impl File for SimFile {
         let mut s = self.begin()?;
         self.check_writable()?;
         s.inject(s.faults.write_error_ppm)?;
+        if s.room(self.id, len)? < len {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated: no space left on device",
+            ));
+        }
         let d = data(&mut s, self.id);
         set_len(&mut d.current, len);
         d.pending.push(Pending::SetLen(len));

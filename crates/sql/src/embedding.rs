@@ -679,7 +679,10 @@ thread_local! {
 
 /// Whether an error may pass when tried again.
 fn transient(e: &Error) -> bool {
-    matches!(e.code, "58030" | "40001" | "57014" | "53300" | "53400")
+    matches!(
+        e.code,
+        "58030" | "53100" | "40001" | "57014" | "53300" | "53400"
+    )
 }
 
 /// The next wait after `attempts` failed calls: a draw from zero to the

@@ -500,7 +500,7 @@ pub fn updatable(
             Ok(t.is_some_and(|t| t.columns.iter().any(|c| matches!(c.value, Expr::Column(_)))))
         }
         // A view that no longer binds (54001, 42P16) is not one either.
-        Err(e) if e.code == "58030" => Err(e),
+        Err(e) if matches!(e.code, "58030" | "53100") => Err(e),
         Err(_) => Ok(false),
     }
 }

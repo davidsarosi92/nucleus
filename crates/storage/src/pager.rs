@@ -707,6 +707,11 @@ impl Pager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a sync failed: it does nothing any more.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
     /// The state lock, unless the pager is poisoned.
     fn begin(&self) -> Result<MutexGuard<'_, State>> {
         let s = self.lock();
@@ -1020,24 +1025,32 @@ impl Pager {
             }
         }
         let cipher = self.keys();
-        RUN_BUFFER.with_borrow_mut(|buf| {
-            buf.resize(pages.len() * PAGE_SIZE, 0);
-            for (i, (page, out)) in pages
-                .iter_mut()
-                .zip(buf.as_chunks_mut::<PAGE_SIZE>().0)
-                .enumerate()
-            {
-                let id = PageId(first.0 + i as u64);
-                page.seal(id);
-                match cipher.as_deref() {
-                    None => out.copy_from_slice(page.bytes()),
-                    Some(c) => c
-                        .seal(id, page, out)
-                        .map_err(|reason| Error::Corrupt { page: id, reason })?,
+        RUN_BUFFER
+            .with_borrow_mut(|buf| {
+                buf.resize(pages.len() * PAGE_SIZE, 0);
+                for (i, (page, out)) in pages
+                    .iter_mut()
+                    .zip(buf.as_chunks_mut::<PAGE_SIZE>().0)
+                    .enumerate()
+                {
+                    let id = PageId(first.0 + i as u64);
+                    page.seal(id);
+                    match cipher.as_deref() {
+                        None => out.copy_from_slice(page.bytes()),
+                        Some(c) => c
+                            .seal(id, page, out)
+                            .map_err(|reason| Error::Corrupt { page: id, reason })?,
+                    }
                 }
-            }
-            Ok(self.file.write_all_at(buf, first.offset())?)
-        })
+                Ok(self.file.write_all_at(buf, first.offset())?)
+            })
+            .inspect_err(|_| {
+                // The file may be shorter than this run was to make it.
+                let mut s = self.lock();
+                if let Ok(len) = self.file.size() {
+                    s.known_len = s.known_len.min(len / PAGE_SIZE as u64);
+                }
+            })
     }
 
     /// Keeps of `ids` those [`is_frozen`](Self::is_frozen), under one look
@@ -1293,7 +1306,11 @@ impl Pager {
     /// must be dropped and the file reopened.
     pub fn sync(&self) -> Result<()> {
         let frozen = self.freeze(&[])?;
-        self.commit_frozen(frozen)
+        self.commit_frozen(&frozen).inspect_err(|_| {
+            // (Nobody is to try this one again.)
+            self.lock().poisoned = true;
+            self.poisoned.store(true, Ordering::Release);
+        })
     }
 
     /// Syncs and drops the pager.
@@ -1362,13 +1379,19 @@ impl Pager {
     /// The second half of a commit: `frozen`'s free list and header
     /// written, durable after its pages — without the state lock, so pages
     /// are allocated, freed and written meanwhile.  If this fails the pager
-    /// is poisoned (see [`sync`](Self::sync)).
-    pub fn commit_frozen(&self, frozen: Frozen) -> Result<()> {
-        let result = self.write_frozen(&frozen);
+    /// is poisoned (see [`sync`](Self::sync)) — but for want of space
+    /// before anything was synced ([`Error::is_no_space`]): then the commit
+    /// is still in flight, and to be tried again.
+    pub fn commit_frozen(&self, frozen: &Frozen) -> Result<()> {
+        let mut syncing = false;
+        let result = self.write_frozen(frozen, &mut syncing);
         // No page in a batch sealed again in place becomes free under it.
         let _batch = self.reseal_lock();
         let mut s = self.lock();
         if let Err(e) = result {
+            if e.is_no_space() && !syncing {
+                return Err(e);
+            }
             s.poisoned = true;
             self.poisoned.store(true, Ordering::Release);
             return Err(e);
@@ -1378,7 +1401,7 @@ impl Pager {
         s.free.extend(f.carry);
         s.free.extend(old_list);
         s.hdr.seq = frozen.hdr.seq;
-        s.durable = frozen.hdr;
+        s.durable = frozen.hdr.clone();
         // Every page sealed again and a header naming no previous key
         // durable: the previous key is let go (K3f).
         if s.durable.previous_check.is_none() && s.hdr.previous_check.is_none() {
@@ -1390,7 +1413,7 @@ impl Pager {
         Ok(())
     }
 
-    fn write_frozen(&self, f: &Frozen) -> Result<()> {
+    fn write_frozen(&self, f: &Frozen, syncing: &mut bool) -> Result<()> {
         if self.lock().poisoned {
             return Err(Error::Poisoned);
         }
@@ -1422,6 +1445,7 @@ impl Pager {
         }
         // The data the new header refers to, before it (ordering is all it
         // needs: the header's sync makes both durable).
+        *syncing = true;
         self.file.sync_order()?;
         write_header(self.file.as_ref(), &f.hdr, self.keys().as_deref())?;
         self.file.sync()?; // the header itself
@@ -1577,7 +1601,8 @@ const EXTEND_MAX: u64 = 8192;
 /// PostgreSQL's extension of a relation by many blocks at once and
 /// SQLite's `SQLITE_FCNTL_CHUNK_SIZE` know.  Pages past the header's
 /// count are not the database's: zeros there are ignored, and later
-/// allocations write over them.
+/// allocations write over them.  On a disk without room for that many, by
+/// as many as are needed (gh #81).
 fn extend(file: &dyn File, known: u64, upto: u64) -> Result<u64> {
     let have = file.size()? / PAGE_SIZE as u64;
     let from = known.max(have);
@@ -1589,7 +1614,18 @@ fn extend(file: &dyn File, known: u64, upto: u64) -> Result<u64> {
     let mut at = from;
     while at < to {
         let n = (to - at).min(EXTEND_MIN);
-        file.write_all_at(&zeros[..n as usize * PAGE_SIZE], at * PAGE_SIZE as u64)?;
+        let wrote = file.write_all_at(&zeros[..n as usize * PAGE_SIZE], at * PAGE_SIZE as u64);
+        if let Err(e) = wrote.map_err(Error::from) {
+            if !e.is_no_space() {
+                return Err(e);
+            }
+            // (Some of them may be there.)
+            let have = file.size()? / PAGE_SIZE as u64;
+            for p in have..upto {
+                file.write_all_at(&zeros[..PAGE_SIZE], p * PAGE_SIZE as u64)?;
+            }
+            return Ok(have.max(upto));
+        }
         at += n;
     }
     Ok(to)

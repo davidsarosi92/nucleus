@@ -79,10 +79,26 @@ pub fn registry() -> Arc<Registry> {
 /// directory), `upgrade-backup-keep` (`30d`): a database a newer release
 /// opens is backed up, then upgraded (PLAN.md §M29 U2).
 ///
+/// `checkpoint` (`16MB`): how much log (`wal/`) is kept before it is let go
+/// of, 1 MB at least — [`MOBILE_CHECKPOINT`] by default on Android and
+/// iOS, 1 GB elsewhere (64 MB on 32 bits), 16 MB in memory (gh #80).
+///
 /// `schedules` (`on` or `off`, the default) is [`Database::open`]'s: whether
 /// `CREATE SCHEDULE`'s statements run while it is open.
 pub fn options(text: &str, memory: bool) -> Result<Options, String> {
     Ok(read_options(text, memory)?.0)
+}
+
+/// The log kept before a checkpoint on a phone, whose storage is dear and
+/// whose apps are killed rather than closed: a server's 1 GiB saves
+/// checkpoints a phone's load never makes many of.
+pub const MOBILE_CHECKPOINT: u64 = 16 << 20;
+
+/// Keeps `bytes` of log before a checkpoint, in files small enough that
+/// letting go of it frees about as much.
+fn keep_log(o: &mut Options, bytes: u64) {
+    o.checkpoint_wal_bytes = bytes;
+    o.wal_segment_bytes = (bytes / 4).clamp(1 << 20, Options::default().wal_segment_bytes);
 }
 
 /// The options, and whether schedules run.
@@ -93,6 +109,9 @@ fn read_options(text: &str, memory: bool) -> Result<(Options, bool), String> {
     } else {
         Options::default()
     };
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        keep_log(&mut o, MOBILE_CHECKPOINT);
+    }
     for pair in text
         .split([';', ','])
         .map(str::trim)
@@ -106,6 +125,14 @@ fn read_options(text: &str, memory: bool) -> Result<(Options, bool), String> {
             "cache" => {
                 o.cache_bytes = nucleus_sql::dbsettings::memory(v)
                     .map_err(|e| format!("cache: {}", e.message))?
+            }
+            "checkpoint" => {
+                let bytes = nucleus_sql::dbsettings::memory(v)
+                    .map_err(|e| format!("checkpoint: {}", e.message))?;
+                if bytes < 1 << 20 {
+                    return Err("checkpoint takes 1MB or more".into());
+                }
+                keep_log(&mut o, bytes as u64);
             }
             "sync" => {
                 o.sync = match v {
@@ -136,8 +163,8 @@ fn read_options(text: &str, memory: bool) -> Result<(Options, bool), String> {
             other => {
                 if !o.upgrade.set(other, v)? {
                     return Err(format!(
-                        "no option {other:?} (there are: cache, sync, wal, history, schedules, \
-                         upgrade, upgrade-backup, upgrade-backup-keep)"
+                        "no option {other:?} (there are: cache, checkpoint, sync, wal, history, \
+                         schedules, upgrade, upgrade-backup, upgrade-backup-keep)"
                     ));
                 }
             }

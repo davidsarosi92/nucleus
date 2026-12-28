@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 16 MB of log are kept on the device before it is let go of, where it was
+  1 GB; the option `checkpoint=<size>` says otherwise, and the statement
+  `CHECKPOINT` lets go of it now (gh #80).
+- A full disk fails the write that finds no room (`53100`), not the
+  database: reads go on, and writes once there is room (gh #81).
+
 ## 0.2.4 — 2026-12-27 (preview)
 
 - Fixed (security, in the Java driver): a server that asked for the password

@@ -19,6 +19,17 @@ release's notes list what changed in them (`scripts/compat.py release`).
   a PL/pgSQL function 137 → 58 (gh #74).
 - Faster: a PL/pgSQL expression that reads no table and calls no routine is
   compiled: a loop of 1,000,000 `s := s + i` 166 → 29 ms (gh #74).
+- The embedded edition's option `checkpoint=16MB`: how much log (`wal/`) is
+  kept before it is let go of.  **On Android and iOS it is 16 MB unless
+  given**, where it was 1 GB; elsewhere it stays 1 GB (gh #80).
+- `CHECKPOINT` (a superuser's): what the log holds is written to the data
+  files and the log let go of (gh #80).
+- Fixed: on a full disk a write that found no room took the whole database
+  with it, reads too, until it was opened again.  Now the log is let go of
+  first and the write tried again; if there is no room still, that
+  transaction alone fails, with `53100` instead of `58030`, and the next
+  may succeed.  After a failed sync of the log writes are refused as
+  before, but reads go on (gh #81).
 
 ## 0.5.1 — 2026-12-28 (preview)
 

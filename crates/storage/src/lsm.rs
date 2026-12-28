@@ -2489,10 +2489,11 @@ impl Engine for LsmEngine {
     }
 
     fn saver(&self) -> Saver {
-        let mut levels = self.levels.clone();
+        let levels = self.levels.clone();
         let sealed = self.sealed.clone();
         let side = Arc::clone(&self.side);
         Box::new(move |fs, dir, path, name| {
+            let mut levels = levels.clone();
             let mut run = None;
             if let Some(m) = sealed.as_deref().filter(|m| !m.is_empty()) {
                 // Tombstones kept while older runs may hold what they hide.

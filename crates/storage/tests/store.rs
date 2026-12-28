@@ -307,7 +307,138 @@ fn a_failed_fsync_poisons_the_store() {
     assert!(matches!(store.commit(&b), Err(Error::Io(_))));
     p.sim_fs().set_faults(Faults::default());
     assert!(matches!(store.commit(&b), Err(Error::Poisoned)));
-    assert!(matches!(store.get(b"a"), Err(Error::Poisoned)));
+    // Reads go on: what is not durable is the layer above's not to show.
+    assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert!(matches!(store.checkpoint(), Err(Error::Poisoned)));
+}
+
+/// gh #81: a disk that fills up, again and again, fails the writes that
+/// find no room and nothing else: every one answered is there, now, after
+/// a checkpoint, and after a crash.
+#[test]
+fn a_full_disk_fails_the_write_alone() {
+    // (A cache smaller than the data, larger than a batch's pages.)
+    let open = |p: &Arc<SimPlatform>| {
+        let opts = StoreOptions {
+            cache_pages: 128,
+            ..opts()
+        };
+        Store::open(Arc::clone(p) as Arc<dyn Platform>, Path::new(DIR), &opts)
+            .unwrap()
+            .0
+    };
+    let mut refused = 0;
+    let mut unfinished = 0;
+    for seed in 0..16 {
+        let p = sim(seed);
+        let fs = p.sim_fs();
+        if seed % 3 == 0 {
+            fs.set_faults(Faults {
+                crash_mode: CrashMode::Torn,
+                ..Faults::default()
+            });
+        }
+        let rng = SplitMix64::new(seed ^ 0x81);
+        let mut model = Model::new();
+        let mut store = open(&p);
+        if seed % 4 == 1 {
+            // Some of the keys an LSM tree's: its runs find no space too.
+            store
+                .add_engine(b"k1", b"k2", nucleus_storage::EngineKind::Lsm)
+                .unwrap();
+        }
+        // (About what the data file is given at a time: it grows below.)
+        for i in 0..1400 + rng.below(400) {
+            let (k, v) = (format!("k{i:04}").into_bytes(), vec![1; 500]);
+            store
+                .write(Batch {
+                    meta: 0,
+                    ops: vec![(k.clone(), Some(v.clone()))],
+                })
+                .unwrap();
+            model.insert(k, v);
+        }
+        store.wait_durable(store.log_end()).unwrap();
+        for round in 0..400u64 {
+            match rng.below(16) {
+                // Some room or, more often, a few pages' or none.
+                0 | 1 => {
+                    let room = match rng.below(4) {
+                        0 => rng.below(60_000),
+                        n => (n - 1) * rng.below(12) * 4096,
+                    };
+                    fs.set_capacity(Some(fs.used() + room));
+                }
+                2 => fs.set_capacity(None),
+                3 | 4 => match if rng.below(2) == 0 {
+                    store.checkpoint()
+                } else {
+                    store.empty_log()
+                } {
+                    Ok(()) => store.check_pages().unwrap(),
+                    Err(e) => {
+                        assert!(e.is_no_space(), "seed {seed}: {e}");
+                        unfinished += 1;
+                    }
+                },
+                5 if rng.below(3) == 0 => {
+                    // (Opened on a disk still full, now and then.)
+                    drop(store);
+                    fs.crash();
+                    fs.set_capacity((rng.below(2) == 0).then(|| fs.used() + 4096));
+                    store = open(&p);
+                }
+                _ => {
+                    let ops: Vec<_> = (0..1 + rng.below(8))
+                        .map(|_| {
+                            let k = format!("k{:04}", rng.below(3000)).into_bytes();
+                            let v = (rng.below(5) != 0).then(|| {
+                                let n = if rng.below(6) == 0 { 9000 } else { 60 };
+                                vec![round as u8; rng.below(n) as usize]
+                            });
+                            (k, v)
+                        })
+                        .collect();
+                    match store.commit(&Batch {
+                        meta: round,
+                        ops: ops.clone(),
+                    }) {
+                        Ok(_) => {
+                            for (k, v) in ops {
+                                match v {
+                                    Some(v) => model.insert(k, v),
+                                    None => model.remove(&k),
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            assert!(e.is_no_space(), "seed {seed}: {e}");
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+            let k = format!("k{:04}", rng.below(3000)).into_bytes();
+            assert!(
+                store.get(&k).unwrap() == model.get(&k).cloned(),
+                "seed {seed}, round {round}: {k:?}"
+            );
+        }
+        fs.set_capacity(None);
+        store.checkpoint().unwrap();
+        store.check_pages().unwrap();
+        drop(store);
+        fs.crash();
+        let store = open(&p);
+        for (k, v) in &model {
+            assert!(
+                store.get(k).unwrap().as_ref() == Some(v),
+                "seed {seed}: {k:?}"
+            );
+        }
+        assert_eq!(contents(&store).len(), model.len(), "seed {seed}");
+    }
+    assert!(refused > 100 && unfinished > 10, "{refused} {unfinished}");
 }
 
 #[test]
@@ -917,7 +1048,7 @@ fn checkpoints_while_writing_on_real_files() {
                     for i in 0..400u32 {
                         let ops: Vec<_> = (0..1 + rng.below(8))
                             .map(|_| {
-                                let k = format!("{t}-{:03}", rng.below(300)).into_bytes();
+                                let k = format!("{t}-{:03}", rng.below(3000)).into_bytes();
                                 let v = (rng.below(5) != 0)
                                     .then(|| vec![i as u8; rng.below(600) as usize]);
                                 (k, v)

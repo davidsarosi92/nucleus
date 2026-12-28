@@ -2536,6 +2536,10 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Statement::Vacuum { analyze, tables })
             }
+            "checkpoint" => {
+                self.pos += 1;
+                Ok(Statement::Checkpoint)
+            }
             "rotate" => {
                 self.pos += 1;
                 self.expect_kw("key")?;

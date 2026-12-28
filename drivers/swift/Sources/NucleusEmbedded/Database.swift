@@ -31,8 +31,9 @@ public final class Database {
     deinit { try? close() }
 
     /// Opens the database in directory `path` (made if missing), or a new
-    /// one in memory for ":memory:".  `options`: "cache=64MB; sync=ordered|full;
-    /// wal=minimal|full".  A directory this process has open already is
+    /// one in memory for ":memory:".  `options`: "cache=64MB; checkpoint=16MB;
+    /// sync=ordered|full; wal=minimal|full" (`checkpoint`: the log kept before
+    /// it is let go of; 16MB on iOS, 1GB on macOS, unless given).  A directory this process has open already is
     /// shared; another process's is refused.
     public static func open(_ path: String = ":memory:", options: String = "") throws -> Database {
         var error: UnsafeMutablePointer<CChar>?

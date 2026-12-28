@@ -79,6 +79,21 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         matches!(self, Error::Conflict { .. })
     }
+
+    /// Whether the disk (or a quota on it) is full.  A transaction that
+    /// fails so is not committed; the database goes on, and takes writes
+    /// again once there is room (gh #81).
+    pub fn is_no_space(&self) -> bool {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(e) = next {
+            if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                return matches!(io.kind(), StorageFull | QuotaExceeded);
+            }
+            next = e.source();
+        }
+        false
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -461,6 +476,13 @@ pub trait Kv: Send + Sync {
     /// removed.  The default has nothing to do.
     fn vacuum(&self) -> Result<u64> {
         Ok(0)
+    }
+
+    /// Writes what the log holds to the data files and lets go of the log
+    /// before it, as far as nothing else holds it (a replica).  The
+    /// default has no log of its own.
+    fn checkpoint(&self) -> Result<()> {
+        Ok(())
     }
 
     /// [`vacuum`](Kv::vacuum) over the keys from `start` to `end`
@@ -2214,6 +2236,10 @@ impl Kv for Database {
 
     fn vacuum(&self) -> Result<u64> {
         Database::vacuum(self)
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        Ok(self.engine.empty_log()?)
     }
 
     fn vacuum_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {

@@ -336,6 +336,9 @@ struct Checkpointer {
     compactor_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// How long the checkpointer waits after it found the disk full.
+const FULL_DISK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// What wakes the checkpointer: (a checkpoint is due, stop).
 #[derive(Default)]
 struct Signal {
@@ -366,8 +369,13 @@ impl Checkpointer {
             .spawn(move || {
                 while s.wait() {
                     // A failure poisons the store: every later write and
-                    // read reports it.
+                    // read reports it.  A full disk does not: the next
+                    // commit wakes this again, a while from now at the
+                    // soonest.
                     match store.checkpoint_past(limit, unlogged_limit(limit)) {
+                        Err(e) if e.is_no_space() => {
+                            std::thread::sleep(FULL_DISK_PAUSE);
+                        }
                         Err(_) => return,
                         Ok(true) => cs.raise(),
                         Ok(false) => {}
@@ -659,7 +667,23 @@ impl Inner {
     /// limit — the checkpoint runs here (waiting for one running).  Writes
     /// without the WAL never wait for one: a crash replays none of them,
     /// and their commit checkpoints.
+    /// Nor does a full disk fail them: the log grows on while it can.
     fn checkpoint_if_due(&self) -> Result<()> {
+        match self.checkpoint_due() {
+            Err(e) if e.is_no_space() => Ok(()),
+            r => r,
+        }
+    }
+
+    /// After a write that found no space (its locks let go): a checkpoint,
+    /// which may free most of what the log takes.  Whether it did.
+    fn free_log(&self) -> bool {
+        // (Just after a checkpoint too: the segment being written and the
+        // spares are still there.)
+        self.store.takes_writes() && self.store.empty_log().is_ok()
+    }
+
+    fn checkpoint_due(&self) -> Result<()> {
         let limit = self.opts.checkpoint_wal_bytes;
         let over = self.store.wal_since_checkpoint();
         let unlogged = self.store.unlogged_since_checkpoint() > unlogged_limit(limit);
@@ -2289,6 +2313,7 @@ impl Engine {
             mirrors: None,
             savepoints: Vec::new(),
             restoring: false,
+            broken: false,
             appends: Vec::new(),
             emptied: Vec::new(),
             replicated: None,
@@ -2304,6 +2329,12 @@ impl Engine {
     /// go on while its slow half runs.
     pub fn checkpoint(&self) -> Result<()> {
         Ok(self.inner.store.checkpoint()?)
+    }
+
+    /// [`checkpoint`](Self::checkpoint), the log's files gone but for one
+    /// just begun (`Store::empty_log`).
+    pub fn empty_log(&self) -> Result<()> {
+        Ok(self.inner.store.empty_log()?)
     }
 
     /// Removes every version no snapshot can see any more, makes committed
@@ -4137,6 +4168,8 @@ pub struct Transaction {
     savepoints: Vec<Savepoint>,
     /// Restoring a savepoint's keys: their writes not remembered again.
     restoring: bool,
+    /// A write of its into the store failed half way: it cannot commit.
+    broken: bool,
     /// Its appends ([`Transaction::append`]), in order.
     appends: Vec<Append>,
     /// The key ranges it deleted whole ([`Transaction::emptied`]).
@@ -4324,7 +4357,7 @@ impl Drop for Transaction {
             });
             drop(last);
             if gone.is_err() {
-                self.leave(); // (The store is poisoned.)
+                self.leave(); // (In doubt until the next opening.)
             }
         }
         if !self.done {
@@ -4350,7 +4383,10 @@ impl Drop for Transaction {
                 .clear();
             for (start, end) in unlogged {
                 if self.engine.drop_unlogged(&start, &end).is_err() {
-                    // (The store is poisoned.)
+                    // (Poisoned — or full: what is left of the range must
+                    // not meet another writer's, so none writes till the
+                    // next opening has deleted it.)
+                    self.engine.store.refuse_writes();
                     let _last = lock(&self.engine.commit);
                     lock(&self.engine.unlogged).retain(|(s, _)| *s != start);
                 }
@@ -5298,6 +5334,20 @@ impl Transaction {
     /// commits).  Under the commit lock, each key is checked as a commit
     /// would check it; from then on, a commit of the same key conflicts.
     fn spill(&mut self) -> Result<()> {
+        let r = self.spill_writes();
+        if let Err(e) = &r
+            && !matches!(e, Error::Conflict { .. })
+        {
+            // Its writes may be neither here nor there.
+            self.broken = true;
+            if e.is_no_space() {
+                self.engine.free_log();
+            }
+        }
+        r
+    }
+
+    fn spill_writes(&mut self) -> Result<()> {
         let engine = Arc::clone(&self.engine);
         let last = lock(&engine.commit);
         let id = match self.spilled {
@@ -5557,8 +5607,29 @@ impl Transaction {
         self.fresh.clear();
     }
 
+    /// Refuses once a write of its was lost ([`broken`](Self::broken)).
+    fn whole(&self) -> Result<()> {
+        if self.broken {
+            return Err(Error::Storage(nucleus_storage::Error::Io(
+                std::io::Error::other("a write of the transaction failed: it cannot commit"),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The commit; once more, where the disk was full and a checkpoint
+    /// made room of the log.  (Nothing of the first try is left then: the
+    /// store refused its one write, with nothing written.)
     fn commit_by(&mut self) -> Result<Timestamp> {
+        match self.commit_once() {
+            Err(e) if e.is_no_space() && self.engine.free_log() => self.commit_once(),
+            r => r,
+        }
+    }
+
+    fn commit_once(&mut self) -> Result<Timestamp> {
         self.done = true;
+        self.whole()?;
         let unlogged = self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged);
         if self.writes.is_empty()
             && self.spilled.is_none()
@@ -5855,10 +5926,22 @@ impl Transaction {
     /// before then leaves it in doubt: the next opening finds it
     /// ([`Engine::in_doubt`]) and leaves it so until it is decided.
     pub fn prepare(mut self, id: [u8; 16]) -> Result<Prepared> {
+        if let Err(e) = self.prepare_in(id) {
+            if e.is_no_space() {
+                // Room for taking it back.
+                self.engine.free_log();
+            }
+            return Err(e);
+        }
+        Ok(Prepared { txn: self })
+    }
+
+    fn prepare_in(&mut self, id: [u8; 16]) -> Result<()> {
         self.savepoints.clear();
         if self.read_only {
             return Err(Error::ReadOnly);
         }
+        self.whole()?;
         let engine = Arc::clone(&self.engine);
         if self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged) {
             // Durable before its record is, as before a commit's (D16).
@@ -5903,7 +5986,7 @@ impl Transaction {
             self.prepared = Some((id, whole));
             let mut ops = Vec::with_capacity(self.writes.len() + 2);
             ops.push((NEXT_ID.to_vec(), Some((me + 1).to_be_bytes().to_vec())));
-            let record = Doubt::encode(&self, me, engine.store.info().id);
+            let record = Doubt::encode(self, me, engine.store.info().id);
             ops.push((prepared_key(&id), Some(record)));
             for (key, value) in self.writes.iter() {
                 ops.push((
@@ -5919,8 +6002,7 @@ impl Transaction {
             lsn
         };
         engine.store.wait_durable(lsn)?;
-        engine.checkpoint_if_due()?;
-        Ok(Prepared { txn: self })
+        engine.checkpoint_if_due()
     }
 
     /// Read validation: no key or range in the read set was written by a
@@ -6056,7 +6138,10 @@ impl Transaction {
                 .iter()
                 .map(|k| (encode_key(k, intent_ts(id)), None))
                 .collect();
-            engine.store.write(Batch { meta: *last, ops })?;
+            if let Err(e) = engine.store.write(Batch { meta: *last, ops }) {
+                self.broken = true;
+                return Err(e.into());
+            }
         }
         Ok(())
     }

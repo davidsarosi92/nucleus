@@ -35,7 +35,8 @@ pub enum Error {
     /// The page is pinned and cannot be freed.
     Pinned(PageId),
     /// An earlier `sync` failed, so it is unknown what reached the disk;
-    /// this handle refuses all further work.  Reopen the database.
+    /// this handle refuses to write — where memory may hold what the disk
+    /// does not, to read too.  Reopen the database.
     Poisoned,
     /// Another process (or another `Store` in this one) has the database
     /// open.
@@ -52,6 +53,17 @@ pub enum Error {
     /// The database is at a level this build does not know: a newer
     /// release raised it (PLAN.md §M29, [`crate::compat`]).
     Newer(String),
+}
+
+impl Error {
+    /// Whether the disk (or a quota on it) is full: what was to be written
+    /// was not, and the store goes on (gh #81).
+    pub fn is_no_space(&self) -> bool {
+        matches!(self, Error::Io(e) if matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ))
+    }
 }
 
 /// The result type of the storage layer.

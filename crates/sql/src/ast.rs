@@ -1262,6 +1262,9 @@ pub enum Statement {
         /// The tables named.
         tables: Vec<String>,
     },
+    /// `CHECKPOINT`: what the log holds is in the data files after it, and
+    /// the log is let go of (gh #80).
+    Checkpoint,
     /// `ROTATE KEY data` (PLAN.md §M14.30 K3f): a new key for the
     /// database's files, the old one's pages sealed again in the
     /// background ([`crate::keys::rotate`]).

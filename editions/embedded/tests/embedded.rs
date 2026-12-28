@@ -70,6 +70,80 @@ fn in_memory_sessions_share_one_database() {
     db.close().unwrap();
 }
 
+/// The bytes of the files under `dir`.
+fn size(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// gh #80: a cache rewritten again and again keeps to the log it is given,
+/// and `CHECKPOINT` lets go of what there is.
+#[test]
+fn the_log_is_kept_to_its_option_and_let_go_of_when_asked() {
+    let rounds = |c: &mut Client, n: usize| {
+        for i in 0..n {
+            let text = format!("{i:06}").repeat(60_000 / 6);
+            c.execute(
+                "INSERT INTO t VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                &[Value::Text(text)],
+            )
+            .unwrap();
+        }
+    };
+    let dir = TempDir::new("small-log");
+    let db = Database::open(dir.path(), "checkpoint=1MB").unwrap();
+    let mut c = client(&db);
+    c.execute("CREATE TABLE t (id int PRIMARY KEY, v text)", &[])
+        .unwrap();
+    let mut most = 0;
+    for _ in 0..10 {
+        rounds(&mut c, 40);
+        most = most.max(size(&dir.0));
+    }
+    // (24 MB were written.)
+    assert!(most < 12 << 20, "{most} bytes on disk");
+    drop(c);
+    db.close().unwrap();
+
+    let dir = TempDir::new("checkpoint");
+    let db = Database::open(dir.path(), "checkpoint=256MB").unwrap();
+    let mut c = client(&db);
+    c.execute("CREATE TABLE t (id int PRIMARY KEY, v text)", &[])
+        .unwrap();
+    rounds(&mut c, 700);
+    let before = size(&dir.0);
+    c.execute("CHECKPOINT", &[]).unwrap();
+    let after = size(&dir.0);
+    assert!(before > 40 << 20, "{before}");
+    assert!(after < 4 << 20, "{before} bytes, then {after}");
+    // In a block too, and by a superuser alone.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("CHECKPOINT", &[]).unwrap();
+    c.execute("COMMIT", &[]).unwrap();
+    c.execute("CREATE USER plain", &[]).unwrap();
+    c.execute("SET ROLE plain", &[]).unwrap();
+    let e = c.execute("CHECKPOINT", &[]).unwrap_err();
+    assert!(e.to_string().contains("superuser"), "{e}");
+    drop(c);
+    db.close().unwrap();
+
+    for (bad, says) in [
+        ("checkpoint=512kB", "1MB or more"),
+        ("checkpoint=x", "checkpoint"),
+    ] {
+        let e = Database::open(MEMORY, bad).err().unwrap();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
 #[test]
 fn a_directory_keeps_its_data_and_is_shared_in_the_process() {
     let dir = TempDir::new("keeps");
