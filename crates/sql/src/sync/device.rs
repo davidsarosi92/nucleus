@@ -21,13 +21,14 @@ use std::ops::Bound;
 use nucleus_kv::{KvTxn, TxnOptions};
 
 use super::{
-    TRIES, delete, document, elements, int, j_array, j_int, j_null, j_object, j_str, local_clock,
-    member, seen, shape_query, table_members, table_name, text, tick, upsert, values,
+    FORM, TRIES, delete, document, elements, int, j_array, j_int, j_null, j_object, j_str,
+    local_clock, member, seen, shape_query, table_members, table_name, text, tick, upsert, values,
 };
 use crate::catalog::Table;
 use crate::definitions::ident;
 use crate::encoding::{Reader, RowWriter, Writer};
 use crate::error::{Error, Result};
+use crate::json::form::{self, Node};
 use crate::live::Context;
 use crate::session::Output;
 use crate::types::{Row, Value};
@@ -75,6 +76,21 @@ struct Kept {
     table: String,
     /// The commit its rows are at (0: none yet).
     position: u64,
+    /// Its copy is not whole yet: how far it is, in the server's words
+    /// ([`super::parts`]).
+    upto: Option<String>,
+    /// Then, the keys of the rows here past it: this device's own writes,
+    /// which the server answered.  (As `json`: the key's columns.)
+    ahead: Vec<Vec<u8>>,
+}
+
+impl Kept {
+    /// Asked whole at the next request.
+    fn forget(&mut self) {
+        self.position = 0;
+        self.upto = None;
+        self.ahead.clear();
+    }
 }
 
 fn shape_key(name: &str) -> Vec<u8> {
@@ -99,19 +115,44 @@ fn shapes(txn: &dyn KvTxn) -> Result<Vec<Kept>> {
         .into_iter()
         .map(|(k, v)| {
             let mut r = Reader::new(&v);
-            Ok(Kept {
+            let mut s = Kept {
                 name: String::from_utf8_lossy(&k[SHAPES.len()..]).into_owned(),
                 query: r.str()?,
                 table: r.str()?,
                 position: r.u64()?,
-            })
+                upto: None,
+                ahead: Vec::new(),
+            };
+            if r.peek().is_some() {
+                s.position = r.u64()?;
+                s.upto = Some(r.str()?);
+                for _ in 0..r.u32()? {
+                    let n = r.u32()? as usize;
+                    s.ahead.push(r.take(n)?.to_vec());
+                }
+            }
+            Ok(s)
         })
         .collect()
 }
 
 fn put_shape(txn: &mut dyn KvTxn, s: &Kept) -> Result<()> {
     let mut w = Writer::default();
-    w.str(&s.query).str(&s.table).u64(s.position);
+    w.str(&s.query).str(&s.table);
+    match &s.upto {
+        None => {
+            w.u64(s.position);
+        }
+        Some(upto) => {
+            // (A nucleus before 0.5.3 reads no further: it asks for the
+            // shape whole.)
+            w.u64(0).u64(s.position).str(upto).u32(s.ahead.len() as u32);
+            for k in &s.ahead {
+                w.u32(k.len() as u32);
+                w.0.extend_from_slice(k);
+            }
+        }
+    }
     txn.put(&shape_key(&s.name), &w.0)?;
     Ok(())
 }
@@ -330,19 +371,18 @@ pub(crate) fn shape(cx: &Context<'_>, name: &str, query: &str) -> Result<Output>
         {
             mark(txn, &o.table, false)?;
         }
-        let position = match old {
-            Some(o) if o.query == query => o.position,
-            _ => 0,
-        };
-        put_shape(
-            txn,
-            &Kept {
+        let kept = match old {
+            Some(o) if o.query == query => o.clone(),
+            _ => Kept {
                 name: name.to_string(),
                 query: query.to_string(),
                 table: table.clone(),
-                position,
+                position: 0,
+                upto: None,
+                ahead: Vec::new(),
             },
-        )?;
+        };
+        put_shape(txn, &kept)?;
         if state(&*txn)?.is_none() {
             let device = new_device()?;
             put_state(
@@ -391,8 +431,11 @@ pub(crate) fn drop_shape(cx: &Context<'_>, name: &str) -> Result<Output> {
 }
 
 /// `SYNC REQUEST [WAIT ms]`: the device's request — its shapes and
-/// positions, and the outbox's first writes (then no wait).
-pub(crate) fn request(cx: &Context<'_>, wait_ms: u64) -> Result<Output> {
+/// positions, and the outbox's first writes (then no wait).  `takes`: the
+/// server's last answer to this session said it takes an update's changed
+/// columns alone; so once only, for the next answer may be another's.
+pub(crate) fn request(cx: &Context<'_>, wait_ms: u64, takes: &mut bool) -> Result<Output> {
+    let takes = std::mem::take(takes);
     let txn = cx.kv.begin(TxnOptions::read_only())?;
     let Some(st) = state(&*txn)? else {
         return Err(Error::prerequisite(
@@ -409,11 +452,15 @@ pub(crate) fn request(cx: &Context<'_>, wait_ms: u64) -> Result<Output> {
         } else {
             j_int(s.position as i64)
         };
-        ss.push(j_object(vec![
+        let mut pairs = vec![
             ("name", j_str(&s.name)),
             ("query", j_str(&s.query)),
             ("position", position),
-        ])?);
+        ];
+        if let Some(upto) = &s.upto {
+            pairs.push(("upto", j_str(upto)));
+        }
+        ss.push(j_object(pairs)?);
     }
     let mut ws = Vec::with_capacity(writes.len());
     for e in &writes {
@@ -423,14 +470,18 @@ pub(crate) fn request(cx: &Context<'_>, wait_ms: u64) -> Result<Output> {
             ("seq", j_int(e.seq as i64)),
             ("op", j_str(&e.op)),
             ("key", e.key.clone()),
-            ("after", opt(&e.after)),
             ("before", opt(&e.before)),
             ("clock", j_int(e.clock)),
         ]);
+        pairs.push(match (&e.before, &e.after) {
+            (Some(before), Some(after)) if takes => ("changed", changed(before, after)?),
+            _ => ("after", opt(&e.after)),
+        });
         ws.push(j_object(pairs)?);
     }
     let wait = if writes.is_empty() { wait_ms } else { 0 };
     let doc = j_object(vec![
+        ("form", j_int(FORM)),
         ("device", j_str(&st.device)),
         ("acked", j_int(st.acked as i64)),
         ("clock", j_int(tick(cx.kv))),
@@ -442,6 +493,47 @@ pub(crate) fn request(cx: &Context<'_>, wait_ms: u64) -> Result<Output> {
         columns: super::out_columns(),
         rows: vec![vec![crate::json::value(doc)]],
     })
+}
+
+/// The members of `after` that are not as `before` has them.
+fn changed(before: &[u8], after: &[u8]) -> Result<Vec<u8>> {
+    let Node::Object(o) = form::root(after)? else {
+        return Err(Error::internal("a malformed sync outbox entry"));
+    };
+    let mut pairs = Vec::new();
+    for i in 0..o.len() {
+        let (name, value) = (o.key(i)?, o.value_bytes(i)?);
+        if crate::json::ops::field(before, name)? != Some(value) {
+            pairs.push((name, value.to_vec()));
+        }
+    }
+    j_object(pairs)
+}
+
+/// The columns `row` holds set in the row of its key; `false`: there is
+/// none here.
+fn update(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, row: &[u8]) -> Result<bool> {
+    let (mut set, mut cond, mut params) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, v) in super::given(&*txn, t, row)? {
+        let is_key = t.primary_key.iter().any(|&c| t.columns[c].name == n);
+        if !is_key && super::numbered(t, &n) {
+            continue;
+        }
+        params.push(v);
+        let to = if is_key { &mut cond } else { &mut set };
+        to.push(format!("{} = ${}", ident(&n), params.len()));
+    }
+    if set.is_empty() || cond.len() != t.primary_key.len() {
+        return Ok(false);
+    }
+    let sql = format!(
+        "UPDATE {} SET {} WHERE {}",
+        ident(&t.name),
+        set.join(", "),
+        cond.join(" AND ")
+    );
+    let (out, _) = super::execute(cx, txn, &sql, &params)?;
+    Ok(super::count_of(&out) == 1)
 }
 
 /// A row's key as typed values of `t`'s primary key, from an object
@@ -458,6 +550,15 @@ fn key_row(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Row> {
                 .unwrap_or(Value::Null)
         })
         .collect())
+}
+
+/// The other way: a key's object.
+fn key_object(t: &Table, key: &[Value]) -> Result<Vec<u8>> {
+    let mut pairs = Vec::with_capacity(key.len());
+    for (&c, v) in t.primary_key.iter().zip(key) {
+        pairs.push((t.columns[c].name.as_str(), crate::json::ops::from_value(v)?));
+    }
+    j_object(pairs)
 }
 
 /// The table of a shape's answer here, made (or made again, from the
@@ -532,7 +633,9 @@ fn table_for(cx: &Context<'_>, txn: &mut dyn KvTxn, answer: &[u8], pending: bool
 }
 
 /// `SYNC APPLY <answer>`: the server's answer applied in one transaction.
-pub(crate) fn apply(cx: &Context<'_>, answer: &Value) -> Result<Output> {
+/// Its tag is `SYNC APPLY MORE` while a shape's copy is not whole and the
+/// next round goes on with it.  `takes` as [`request`]'s.
+pub(crate) fn apply(cx: &Context<'_>, answer: &Value, takes: &mut bool) -> Result<Output> {
     let b = document(answer)?;
     let clock = int(&b, "clock")?.unwrap_or(0);
     seen(cx.kv, clock);
@@ -541,7 +644,26 @@ pub(crate) fn apply(cx: &Context<'_>, answer: &Value) -> Result<Output> {
         .ok_or_else(|| Error::invalid_parameter("SYNC APPLY: the answer has its \"position\""))?
         as u64;
     let _applying = Applying::start();
-    in_txn(cx, |txn| apply_in(cx, txn, &b, clock, position))
+    let out = in_txn(cx, |txn| apply_in(cx, txn, &b, clock, position))?;
+    *takes = int(&b, "form")?.unwrap_or(0) >= 1;
+    Ok(out)
+}
+
+/// Whether every shape of answer `b` was asked for as it is kept here now
+/// (what it changes is told as against that): an answer that came twice,
+/// or after another's, is not.
+fn answers_this(b: &[u8], kept: &[Kept]) -> Result<bool> {
+    for sa in elements(member(b, "shapes")?)? {
+        let name = text(sa, "name")?.unwrap_or_default();
+        if let Some(k) = kept.iter().find(|k| k.name == name)
+            && (text(sa, "query")?.as_ref() != Some(&k.query)
+                || int(sa, "since")?.unwrap_or(0) as u64 != k.position
+                || text(sa, "from")? != k.upto)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn apply_in(
@@ -558,9 +680,16 @@ fn apply_in(
     };
     st.seen = st.seen.max(clock);
     let kept = shapes(&*txn)?;
+    let of_form = int(b, "form")?.unwrap_or(0);
+    if of_form >= 1 && !answers_this(b, &kept)? {
+        // Nothing of it is taken, its outcomes neither: the server gives
+        // them again.
+        return Ok(Output::Command("SYNC APPLY".into()));
+    }
     let results = elements(member(b, "results")?)?;
     // The outcomes: their writes out of the outbox, refusals kept.
     let mut answered = HashSet::new();
+    let mut sent: HashMap<u64, Vec<u8>> = HashMap::new();
     let mut outbox = entries(&*txn, usize::MAX)?;
     let by_seq: HashMap<u64, usize> = outbox.iter().enumerate().map(|(i, e)| (e.seq, i)).collect();
     for r in &results {
@@ -571,6 +700,9 @@ fn apply_in(
             continue;
         };
         txn.delete(&e.key_of_entry)?;
+        if let (Some(_), Some(after)) = (member(r, "same")?, &e.after) {
+            sent.insert(seq, after.clone());
+        }
         if text(r, "outcome")?.as_deref() == Some("refused") {
             let json = |b: &Option<Vec<u8>>| match b {
                 Some(b) => crate::json::value(b.clone()),
@@ -607,7 +739,8 @@ fn apply_in(
         }
     }
     // The shapes' changes, but for those rows.
-    let mut tables: Vec<Table> = Vec::new();
+    let mut tables: Vec<(Table, Kept)> = Vec::new();
+    let mut more = false;
     let shape_answers = elements(member(b, "shapes")?)?;
     for sa in &shape_answers {
         let name = text(sa, "name")?.unwrap_or_default();
@@ -616,7 +749,30 @@ fn apply_in(
         };
         let table = table_name(sa)?.unwrap_or_default();
         let waiting = outbox.iter().any(|e| e.table == table);
-        let t = table_for(cx, txn, sa, waiting)?;
+        let reset = text(sa, "reset")?.as_deref() == Some("true");
+        let t = if of_form < 1 || reset {
+            table_for(cx, txn, sa, waiting)?
+        } else {
+            match crate::catalog::get_table(&*txn, &table)? {
+                Some(t) => t,
+                None => {
+                    // Dropped here: asked whole again.
+                    k.forget();
+                    put_shape(txn, &k)?;
+                    continue;
+                }
+            }
+        };
+        let upto = text(sa, "upto")?;
+        // (A copy that had to begin again waits for the next round.)
+        more |= upto.is_some() && !(reset && k.upto.is_some());
+        let mut ahead = HashSet::new();
+        for key in &k.ahead {
+            ahead.insert(key_row(&*txn, &t, key)?);
+        }
+        if reset {
+            ahead.clear();
+        }
         // A row an answered write's result sets is set below, from the
         // same snapshot: its change is not applied twice.
         let mut resulted = HashSet::new();
@@ -632,7 +788,7 @@ fn apply_in(
             Ok(resulted.contains(&key) || pending.contains(&(t.name.clone(), key)))
         };
         let changes = elements(member(sa, "changes")?)?;
-        if text(sa, "reset")?.as_deref() == Some("true") {
+        if reset {
             // Every row here the answer does not hold goes.
             let mut there = HashSet::new();
             for c in &changes {
@@ -657,6 +813,7 @@ fn apply_in(
                 }
             }
         }
+        let mut lost = false;
         for c in &changes {
             let diff = crate::json::ops::element(c, 0)?
                 .map(crate::json::ops::as_text)
@@ -666,25 +823,43 @@ fn apply_in(
             let Some(row) = crate::json::ops::element(c, 1)? else {
                 continue;
             };
+            if !ahead.is_empty() {
+                ahead.remove(&key_row(&*txn, &t, row)?);
+            }
             if held(&*txn, row)? {
                 continue;
             }
-            if diff.starts_with('-') {
+            if diff == "2" {
+                lost |= !update(cx, txn, &t, row)?;
+            } else if diff.starts_with('-') {
                 let key = key_row(&*txn, &t, row)?;
                 delete(cx, txn, &t, &key)?;
             } else {
                 upsert(cx, txn, &t, row)?;
             }
         }
+        k.ahead.clear();
+        for key in ahead {
+            if upto.is_some() {
+                k.ahead.push(key_object(&t, &key)?);
+            } else if !pending.contains(&(t.name.clone(), key.clone())) {
+                // The copy is whole, and it was in none of its parts.
+                delete(cx, txn, &t, &key)?;
+            }
+        }
         k.position = position;
-        put_shape(txn, &k)?;
-        tables.push(t);
+        k.upto = upto;
+        if lost {
+            k.forget();
+        }
+        tables.push((t, k));
     }
     // Each answered write's row, as the server holds it.
     for r in &results {
         let table = table_name(r)?.unwrap_or_default();
-        let t = match tables.iter().find(|t| t.name == table) {
-            Some(t) => t.clone(),
+        let at = tables.iter().position(|(t, _)| t.name == table);
+        let t = match at {
+            Some(i) => tables[i].0.clone(),
             None => match crate::catalog::get_table(&*txn, &table)? {
                 Some(t) if t.synced => t,
                 _ => continue,
@@ -697,21 +872,48 @@ fn apply_in(
         if pending.contains(&(t.name.clone(), key.clone())) {
             continue;
         }
-        match member(r, "row")? {
+        let row = match member(r, "same")? {
+            Some(_) => {
+                let seq = int(r, "seq")?.unwrap_or(0) as u64;
+                match sent.get(&seq) {
+                    Some(after) => Some(after.as_slice()),
+                    None => continue,
+                }
+            }
+            None => member(r, "row")?,
+        };
+        if let Some(i) = at {
+            let ahead = &mut tables[i].1.ahead;
+            let object = key_object(&t, &key)?;
+            ahead.retain(|k| *k != object);
+            if row.is_some() && member(r, "ahead")?.is_some() {
+                ahead.push(object);
+            }
+        }
+        match row {
             Some(row) => upsert(cx, txn, &t, row)?,
             None => delete(cx, txn, &t, &key)?,
         }
     }
+    for (_, k) in &tables {
+        put_shape(txn, k)?;
+    }
     put_state(txn, &st)?;
-    Ok(Output::Command("SYNC APPLY".into()))
+    let tag = if more {
+        "SYNC APPLY MORE"
+    } else {
+        "SYNC APPLY"
+    };
+    Ok(Output::Command(tag.into()))
 }
 
-/// `nc_catalog.sync_shapes`: each shape's name, query, table and position
-/// (`NULL`: none yet).
+/// `nc_catalog.sync_shapes`: each shape's name, query, table, position
+/// (`NULL`: none yet) and whether its copy is whole.
 pub(crate) fn shape_rows(txn: &dyn KvTxn) -> Result<Vec<Row>> {
     Ok(shapes(txn)?
         .into_iter()
         .map(|s| {
+            let whole = s.position != 0 && s.upto.is_none();
             vec![
                 Value::Text(s.name),
                 Value::Text(s.query),
@@ -721,6 +923,7 @@ pub(crate) fn shape_rows(txn: &dyn KvTxn) -> Result<Vec<Row>> {
                 } else {
                     Value::Int(s.position as i64)
                 },
+                Value::Bool(whole),
             ]
         })
         .collect())

@@ -307,6 +307,58 @@ impl RowwisePlans {
         Ok(kept.rows.into_iter().map(|r| self.split(r)).collect())
     }
 
+    /// Up to `most` of the table's rows from the row key `start` on, up to
+    /// `last` and with it; and where the next begin, if any may be left.
+    pub(crate) fn batch(
+        &self,
+        txn: &dyn KvTxn,
+        start: Vec<u8>,
+        last: Option<&[u8]>,
+        most: usize,
+    ) -> Result<(Vec<Row>, Option<Vec<u8>>)> {
+        let past = |k: &[u8]| [k, &[0]].concat();
+        let scan = crate::storage::Scan {
+            txn,
+            table: &self.table,
+            start,
+            end: match last {
+                Some(k) => Some(past(k)),
+                None => nucleus_kv::prefix_end(&self.table.index_prefix(0)),
+            },
+            wanted: None,
+            validated: false,
+            bounds: Vec::new(),
+            dicts: Vec::new(),
+            fragment: None,
+        };
+        let mut rows = Vec::with_capacity(most);
+        for r in crate::storage::of(&self.table)?.rows(scan)? {
+            let (key, row) = r?;
+            rows.push(row);
+            if rows.len() == most {
+                return Ok((rows, Some(past(&key))));
+            }
+        }
+        Ok((rows, None))
+    }
+
+    /// The query's rows of `rows`, the table's whole ones, each with its
+    /// key: the filters, policies and projection run on them, as the
+    /// identity and within the budget there are.
+    pub(crate) fn run(
+        &self,
+        cx: &Context<'_>,
+        txn: &dyn KvTxn,
+        rows: Vec<Row>,
+    ) -> Result<Vec<(Vec<u8>, Row)>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut kept = Kept::default();
+        execute(txn, cx.reg, &self.over(rows), &[], &mut kept)?;
+        Ok(kept.rows.into_iter().map(|r| self.split(r)).collect())
+    }
+
     /// A watch of the table and the catalog, keeping the keys written of
     /// the table's rows (`None`: the store has none, or the database
     /// holds [`IN_DATABASE`] already).

@@ -83,6 +83,13 @@ final class NucleusEmbeddedTests: XCTestCase {
         let sql = "SELECT id, title, done FROM todos ORDER BY id"
         XCTAssertEqual(try device.query(sql).rows.map(\.values), try server.query(sql).rows.map(\.values))
         XCTAssertEqual(try device.query("SELECT code FROM nc_sync_refused").rows[0][0], "23N01")
+        // One round takes a copy in parts (of a few rows, for tests).
+        try server.query("CREATE TABLE many (id INT PRIMARY KEY)")
+        try server.query("INSERT INTO many SELECT g FROM generate_series(1, 20) g")
+        try server.query("SET sync_changes = 'parts'")
+        try device.query("SYNC SHAPE many AS SELECT * FROM many")
+        try device.sync(with: server)
+        XCTAssertEqual(try device.query("SELECT max(id) FROM many").rows[0][0].intValue, 20)
         device.close()
         server.close()
         try serverDb.close()

@@ -320,3 +320,109 @@ fn shapes_are_kept_dropped_and_refused() {
     assert_eq!(d.execute("SYNC DROP SHAPE a").unwrap_err().code, "42704");
     assert_eq!(d.execute("BEGIN; SYNC REQUEST").unwrap_err().code, "25001");
 }
+
+/// A round given and taken by hand: the request, the answer.
+fn half(d: &mut Session, server: &mut Session) -> (String, String) {
+    let req = one(d, "SYNC REQUEST", &[]).render();
+    let ans = one(server, "SYNC $1", &[Value::Text(req.clone())]).render();
+    (req, ans)
+}
+
+#[test]
+fn an_update_goes_as_its_changed_columns_to_a_server_that_takes_them() {
+    let (mut server, mut d) = devices();
+    run(
+        &mut server,
+        "CREATE TABLE w (id int PRIMARY KEY, a text, b text, n int GENERATED ALWAYS AS (length(a)) STORED); \
+         INSERT INTO w (id, a, b) VALUES (1, 'a', 'b'), (2, 'a', 'b')",
+    );
+    run(&mut d, "SYNC SHAPE w AS SELECT * FROM w");
+    round(&mut d, &mut server);
+    run(&mut d, "UPDATE w SET b = 'mine' WHERE id = 1");
+    let (req, _) = half(&mut d, &mut server);
+    assert!(req.contains(r#""changed": {"b": "mine"}"#), "{req}");
+    assert!(!req.contains(r#""after""#), "{req}");
+    // The answer was lost; the next one's server may be another: whole.
+    let (req, ans) = half(&mut d, &mut server);
+    assert!(req.contains(r#""after""#), "{req}");
+    assert!(!req.contains(r#""changed""#), "{req}");
+    // The server has it as it was written, and says no more.
+    assert!(ans.contains(r#""same": true"#), "{ans}");
+    assert!(!ans.contains(r#""row""#), "{ans}");
+    apply(&mut d, Value::Text(ans));
+    // Not as it was written (a generated column): it says how it is.
+    run(&mut d, "UPDATE w SET a = 'aaa' WHERE id = 2");
+    let (req, ans) = half(&mut d, &mut server);
+    assert!(req.contains(r#""changed": {"a": "aaa"}"#), "{req}");
+    assert!(ans.contains(r#""row""#), "{ans}");
+    apply(&mut d, Value::Text(ans));
+    let all = "SELECT * FROM w ORDER BY id";
+    assert_eq!(texts(&mut d, all), ["1 a mine 1", "2 aaa b 3"]);
+    assert_eq!(texts(&mut d, all), texts(&mut server, all));
+}
+
+#[test]
+fn an_answer_to_another_request_is_let_go() {
+    let (mut server, mut d) = devices();
+    run(
+        &mut server,
+        "CREATE TABLE w (id int PRIMARY KEY, v int, x int); INSERT INTO w VALUES (1, 1, 1), (2, 2, 2)",
+    );
+    run(&mut d, "SYNC SHAPE w AS SELECT * FROM w WHERE id = 1");
+    let (_, late) = half(&mut d, &mut server);
+    // Another query meanwhile, held at no commit either.
+    run(&mut d, "SYNC SHAPE w AS SELECT * FROM w WHERE id = 2");
+    apply(&mut d, Value::Text(late));
+    round(&mut d, &mut server);
+    assert_eq!(texts(&mut d, "SELECT * FROM w"), ["2 2 2"]);
+    // One overtaken: what it says changed is no longer so.
+    run(&mut server, "UPDATE w SET v = 20 WHERE id = 2");
+    let (_, late) = half(&mut d, &mut server);
+    run(&mut server, "UPDATE w SET v = 2, x = 20 WHERE id = 2");
+    round(&mut d, &mut server);
+    apply(&mut d, Value::Text(late));
+    round(&mut d, &mut server);
+    assert_eq!(texts(&mut d, "SELECT * FROM w"), ["2 2 20"]);
+}
+
+#[test]
+fn a_copy_in_parts_goes_on_where_it_was() {
+    let (mut server, mut d) = devices();
+    run(
+        &mut server,
+        "SET sync_changes = 'parts'; CREATE TABLE w (id int PRIMARY KEY, v int); \
+         INSERT INTO w SELECT g, g FROM generate_series(1, 8) g",
+    );
+    run(&mut d, "SYNC SHAPE w AS SELECT * FROM w");
+    let state = |d: &mut Session| texts(d, "SELECT whole FROM nc_catalog.sync_shapes");
+    let mut tag = |d: &mut Session| {
+        let (_, ans) = half(d, &mut server);
+        match d
+            .run(
+                &parse("SYNC APPLY $1").unwrap().remove(0),
+                &[Value::Text(ans)],
+            )
+            .unwrap()
+        {
+            Output::Command(c) => c,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(state(&mut d), ["f"]);
+    assert_eq!(tag(&mut d), "SYNC APPLY MORE");
+    assert_eq!(state(&mut d), ["f"]);
+    assert_eq!(texts(&mut d, "SELECT count(*), max(id) FROM w"), ["3 3"]);
+    // A write of its own past the part: sent, answered, and there.
+    run(&mut d, "INSERT INTO w VALUES (100, 1)");
+    assert_eq!(tag(&mut d), "SYNC APPLY MORE");
+    assert_eq!(texts(&mut d, "SELECT count(*), max(id) FROM w"), ["7 100"]);
+    assert_eq!(tag(&mut d), "SYNC APPLY");
+    assert_eq!(state(&mut d), ["t"]);
+    assert_eq!(texts(&mut d, "SELECT count(*), max(id) FROM w"), ["9 100"]);
+    // The device's table dropped: asked whole again, not its changes.
+    run(&mut d, "DROP TABLE w");
+    tag(&mut d);
+    assert_eq!(state(&mut d), ["f"]);
+    while tag(&mut d).ends_with("MORE") {}
+    assert_eq!(texts(&mut d, "SELECT count(*), max(id) FROM w"), ["9 100"]);
+}

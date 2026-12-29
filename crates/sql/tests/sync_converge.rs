@@ -31,6 +31,12 @@ struct Node {
     kv: Option<Arc<dyn Kv>>,
     s: Option<Session>,
     user: Option<&'static str>,
+    /// `sync_changes`, set in each session (a server's).
+    how: Option<&'static str>,
+    /// As a nucleus before 0.5.3: its request says no form.
+    old: bool,
+    /// An answer on its way, to come after others.
+    late: Option<Value>,
 }
 
 impl Node {
@@ -41,6 +47,9 @@ impl Node {
             kv: None,
             s: None,
             user,
+            how: None,
+            old: false,
+            late: None,
         };
         n.open();
         n
@@ -63,6 +72,9 @@ impl Node {
         let mut s = Session::new(kv.clone());
         if let Some(u) = self.user {
             s.login(u).unwrap();
+        }
+        if let Some(how) = self.how {
+            s.execute(&format!("SET sync_changes = '{how}'")).unwrap();
         }
         self.kv = Some(kv);
         self.s = Some(s);
@@ -123,6 +135,8 @@ enum Fault {
     RequestLost,
     AnswerLost,
     AnswerTwice,
+    /// It comes after others ([`Node::late`]).
+    AnswerLate,
 }
 
 /// One exchange of device `d` with the server; `false` when it failed
@@ -134,12 +148,21 @@ fn exchange(d: &mut Node, server: &mut Node, fault: Fault) -> bool {
     if let Fault::RequestLost = fault {
         return false;
     }
-    let Ok(Some(ans)) = server.exec("SYNC $1", &[Value::Text(req.render())]) else {
+    let mut req = req.render();
+    if d.old {
+        assert!(req.contains("\"form\": 1"), "{req}");
+        req = req.replace("\"form\": 1", "\"form\": 0");
+    }
+    let Ok(Some(ans)) = server.exec("SYNC $1", &[Value::Text(req)]) else {
         return false;
     };
     let ans = Value::Text(ans.render());
     match fault {
         Fault::AnswerLost => false,
+        Fault::AnswerLate => {
+            d.late = Some(ans);
+            false
+        }
         Fault::AnswerTwice => {
             d.exec("SYNC APPLY $1", std::slice::from_ref(&ans)).is_ok()
                 && d.exec("SYNC APPLY $1", &[ans]).is_ok()
@@ -148,11 +171,12 @@ fn exchange(d: &mut Node, server: &mut Node, fault: Fault) -> bool {
     }
 }
 
-/// Exchanges until device `d` has nothing left to send.
+/// Exchanges until device `d` has nothing left to send, its copies whole.
 fn settle(d: &mut Node, server: &mut Node) {
-    for _ in 0..50 {
+    for _ in 0..500 {
         if exchange(d, server, Fault::None)
             && d.texts("SELECT count(*) FROM nc_catalog.sync_outbox") == ["0"]
+            && d.texts("SELECT count(*) FROM nc_catalog.sync_shapes WHERE NOT whole") == ["0"]
         {
             return;
         }
@@ -163,22 +187,21 @@ fn settle(d: &mut Node, server: &mut Node) {
 /// What one run checks: the devices' committed log rows, and those
 /// whose commits a crash left unknown.
 fn converge(seed: u64, rule: &str, history: u64) {
-    // Each way of finding the changes (gh #76).
-    for how in ["auto", "whole"] {
+    // Each way of finding the changes (gh #76), copies in parts, and a
+    // device that knows neither those nor changed columns (gh #79).
+    for how in ["auto", "whole", "parts", "old"] {
         converge_by(seed, rule, history, how);
     }
 }
 
-fn converge_by(seed: u64, rule: &str, history: u64, how: &str) {
+fn converge_by(seed: u64, rule: &str, history: u64, how: &'static str) {
     let rng = SplitMix64::new(seed);
     let mut server = Node::new(seed, history, None);
+    if how != "old" {
+        server.how = Some(how);
+        server.open();
+    }
     server.exec(MERGE_COLUMNS, &[]).unwrap();
-    server
-        .exec(
-            &format!("ALTER DATABASE nucleus SET sync_changes = '{how}'"),
-            &[],
-        )
-        .unwrap();
     server
         .exec(
             &format!(
@@ -192,6 +215,9 @@ fn converge_by(seed: u64, rule: &str, history: u64, how: &str) {
     let mut devices: Vec<Node> = (0..DEVICES)
         .map(|i| Node::new(seed ^ (0x9e37 + i as u64), 0, None))
         .collect();
+    for d in &mut devices {
+        d.old = how == "old";
+    }
     let mut committed: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); DEVICES];
     let mut maybe: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); DEVICES];
     let mut next = [0u64; DEVICES];
@@ -246,11 +272,30 @@ fn converge_by(seed: u64, rule: &str, history: u64, how: &str) {
                     &[],
                 );
             }
+            5 if rng.below(8) == 0 => {
+                // Another query for a shape: copied from its beginning, the
+                // device's writes and the others' going on meanwhile.
+                let least = rng.below(3) as i64 - 3;
+                let q = [
+                    format!("t AS SELECT * FROM t WHERE id > {least}"),
+                    format!("log AS SELECT * FROM log WHERE device = 'd{i}' AND n > {least}"),
+                ];
+                let _ = devices[i].exec(&format!("SYNC SHAPE {}", q[rng.below(2) as usize]), &[]);
+            }
             5..=7 => {
-                let fault = match rng.below(6) {
+                // (What a server before 0.5.3 answers does not say to what.)
+                if rng.below(4) == 0
+                    && !devices[i].old
+                    && let Some(late) = devices[i].late.take()
+                {
+                    let _ = devices[i].exec("SYNC APPLY $1", &[late]);
+                    continue;
+                }
+                let fault = match rng.below(7) {
                     0 => Fault::RequestLost,
                     1 => Fault::AnswerLost,
                     2 => Fault::AnswerTwice,
+                    3 => Fault::AnswerLate,
                     _ => Fault::None,
                 };
                 exchange(&mut devices[i], &mut server, fault);
@@ -283,7 +328,7 @@ fn converge_by(seed: u64, rule: &str, history: u64, how: &str) {
             settle(d, &mut server);
         }
     }
-    let ctx = format!("seed {seed:#x}, {rule}");
+    let ctx = format!("seed {seed:#x}, {rule}, {how}");
     let table = server.texts("SELECT * FROM t ORDER BY id");
     for (i, d) in devices.iter_mut().enumerate() {
         assert_eq!(
@@ -372,6 +417,9 @@ fn a_device_holds_only_what_its_user_may_read() {
         kv: Some(kv),
         s: Some(alice),
         user: Some("alice"),
+        how: None,
+        old: false,
+        late: None,
     };
     let mut d = Node::new(6, 0, None);
     d.exec("SYNC SHAPE notes AS SELECT * FROM notes", &[])

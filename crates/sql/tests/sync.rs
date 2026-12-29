@@ -1383,3 +1383,189 @@ fn no_commit_is_missed_while_others_write() {
     );
     assert_eq!(held, now.into_iter().collect());
 }
+
+/// Asks as a device that knows form 1 (gh #79): a shape held at
+/// `position` (0: not at all), up to `upto` if its copy is not whole.
+fn asked(s: &mut Session, query: &str, position: i64, upto: Option<&str>) -> Value {
+    let at = match position {
+        0 => "null".into(),
+        n => n.to_string(),
+    };
+    let upto = upto.map_or(String::new(), |u| format!(r#", "upto": "{u}""#));
+    let req = format!(
+        r#"{{"form": 1, "shapes": [{{"name": "s", "query": "{query}", "position": {at}{upto}}}]}}"#
+    );
+    one(s, "SYNC $1", &[Value::Text(req)])
+}
+
+#[test]
+fn a_changed_row_comes_as_its_changed_columns() {
+    let mut s = Session::new(db(1_000_000));
+    run(
+        &mut s,
+        "CREATE TABLE t (a int, b text, c numeric, d text, PRIMARY KEY (a, b)); \
+         INSERT INTO t VALUES (1, 'x', 1.0, 'one'), (2, 'y', 2.0, 'two'), (3, 'z', 3.0, 'three')",
+    );
+    let q = "SELECT * FROM t";
+    let first = asked(&mut s, q, 0, None);
+    assert_eq!(at(&mut s, &first, "form"), "1");
+    assert_eq!(at(&mut s, &first, "shapes,0,reset"), "true");
+    assert_eq!(at(&mut s, &first, "shapes,0,query"), q);
+    assert_eq!(changes(&mut s, &first).len(), 3);
+    let held = position(&mut s, &first);
+    run(
+        &mut s,
+        "UPDATE t SET d = 'zwei' WHERE a = 2; UPDATE t SET c = 1.5, d = 'eins' WHERE a = 1; \
+         DELETE FROM t WHERE a = 3; INSERT INTO t VALUES (4, 'w', 4, 'four')",
+    );
+    for how in ["auto", "whole"] {
+        run(&mut s, &format!("SET sync_changes = '{how}'"));
+        let next = asked(&mut s, q, held, None);
+        assert_eq!(
+            changes(&mut s, &next),
+            [
+                r#"-1 {"a": 3, "b": "z", "c": 3, "d": "three"}"#,
+                r#"1 {"a": 1, "b": "x", "c": 1.5, "d": "eins"}"#,
+                r#"2 {"a": 2, "b": "y", "d": "zwei"}"#,
+                r#"1 {"a": 4, "b": "w", "c": 4, "d": "four"}"#,
+            ],
+            "{how}"
+        );
+        // What the device has it is not told again; to what it is an
+        // answer, it is.
+        assert_eq!(at(&mut s, &next, "shapes,0,since"), held.to_string());
+        for none in ["columns", "key", "reset", "upto", "from"] {
+            assert_eq!(at(&mut s, &next, &format!("shapes,0,{none}")), "NULL");
+        }
+        // A device that did not say so is answered as before.
+        let old = sync(&mut s, q, held, 0);
+        assert_eq!(at(&mut s, &old, "form"), "NULL");
+        assert_eq!(at(&mut s, &old, "shapes,0,reset"), "false");
+        assert!(at(&mut s, &old, "shapes,0,columns").contains("numeric"));
+        assert!(
+            changes(&mut s, &old)
+                .contains(&r#"1 {"a": 2, "b": "y", "c": 2, "d": "zwei"}"#.to_string())
+        );
+    }
+}
+
+/// The ids of an answer's rows now there.
+fn ids(s: &mut Session, answer: &Value) -> Vec<i64> {
+    let sql = "SELECT (c -> 1 ->> 'id')::int FROM json_array_elements($1::json #> '{shapes,0,changes}') c \
+               WHERE c ->> 0 <> '-1'";
+    let texts = texts(s, sql, std::slice::from_ref(answer));
+    texts.iter().map(|t| t.parse().unwrap()).collect()
+}
+
+#[test]
+fn a_large_shape_is_copied_in_parts() {
+    let kv = db(1_000_000);
+    let mut s = Session::new(kv.clone());
+    run(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY, v int, owner text); \
+         INSERT INTO t SELECT g, 0, CASE WHEN g % 20 = 0 THEN 'bob' ELSE 'ann' END \
+           FROM generate_series(1, 110000) g; \
+         CREATE ROLE ann LOGIN; GRANT SELECT ON t TO ann; ALTER TABLE t ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY own ON t USING (owner = current_user)",
+    );
+    let q = "SELECT id, v FROM t";
+    let login = || {
+        let mut s = Session::new(kv.clone());
+        s.login("ann").unwrap();
+        s
+    };
+    let mut ann = login();
+    let refused = |s: &mut Session, req: &str| {
+        s.run(
+            &parse("SYNC $1").unwrap().remove(0),
+            &[Value::Text(req.into())],
+        )
+        .unwrap_err()
+    };
+    let old = format!(r#"{{"shapes": [{{"name": "s", "query": "{q}"}}]}}"#);
+    assert_eq!(refused(&mut ann, &old).code, "54000");
+    let mut held = std::collections::BTreeMap::new();
+    let (mut from, mut upto, mut parts) = (0, None::<String>, 0);
+    loop {
+        let a = asked(&mut ann, q, from, upto.as_deref());
+        parts += 1;
+        let got = ids(&mut s, &a);
+        assert!(got.len() <= 10_010, "{}", got.len());
+        if parts == 3 {
+            // Row 1 changed below, and 9 was let go of: told with the part.
+            let c = changes(&mut s, &a);
+            assert_eq!(
+                c[..2],
+                [r#"-1 {"v": 0, "id": 9}"#, r#"1 {"v": 5, "id": 1}"#]
+            );
+            held.remove(&9);
+        }
+        for id in got {
+            held.insert(id, ());
+        }
+        from = position(&mut s, &a);
+        let next = at(&mut s, &a, "shapes,0,upto");
+        if next == "NULL" {
+            break;
+        }
+        // The key it ends with is of the last row sent (`id` is the key's
+        // last bytes): never one ann may not read.
+        let last = i64::from_str_radix(&next[next.len() - 8..], 16).unwrap() & 0x7fff_ffff;
+        assert_eq!(Some(&last), held.keys().last(), "{next}");
+        upto = Some(next);
+        match parts {
+            2 => run(
+                &mut s,
+                "UPDATE t SET v = 5 WHERE id IN (1, 100001); UPDATE t SET owner = 'bob' WHERE id IN (9, 100009)",
+            ),
+            // Another session knows nothing of the keys written: it merges.
+            4 => {
+                run(&mut s, "UPDATE t SET v = 6 WHERE id = 2");
+                ann = login();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(parts, 11);
+    let there = texts(
+        &mut s,
+        "SELECT id FROM t WHERE owner = 'ann' ORDER BY id",
+        &[],
+    );
+    let held: Vec<String> = held.keys().map(|k| k.to_string()).collect();
+    assert!(held == there);
+    // Whole now: compared as it is, by a session that followed and not.
+    run(&mut s, "UPDATE t SET v = 7 WHERE id = 100011");
+    for mut one in [ann, login()] {
+        let a = asked(&mut one, q, from, None);
+        assert_eq!(changes(&mut s, &a), [r#"1 {"v": 7, "id": 100011}"#]);
+        assert_eq!(at(&mut s, &a, "shapes,0,upto"), "NULL");
+    }
+    // A key no server told, and one without its position.
+    let mut ann = login();
+    for (position, upto) in [("7", "zz"), ("7", ""), ("null", "00")] {
+        let req = format!(
+            r#"{{"form": 1, "shapes": [{{"name": "s", "query": "{q}", "position": {position}, "upto": "{upto}"}}]}}"#
+        );
+        assert_eq!(refused(&mut ann, &req).code, "22023", "{upto}");
+    }
+}
+
+#[test]
+fn a_large_shape_needs_the_history() {
+    let mut s = Session::new(db(0));
+    run(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t SELECT g FROM generate_series(1, 100001) g",
+    );
+    let req = r#"{"form": 1, "shapes": [{"name": "s", "query": "SELECT * FROM t"}]}"#;
+    let e = s
+        .run(
+            &parse("SYNC $1").unwrap().remove(0),
+            &[Value::Text(req.into())],
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "54000");
+    assert!(e.hint.as_ref().unwrap().contains("--history"), "{e:?}");
+}

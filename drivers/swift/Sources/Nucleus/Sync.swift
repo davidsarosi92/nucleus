@@ -13,11 +13,18 @@ extension Connection {
     /// with nothing to send waits up to that long for a change to the
     /// device's shapes.  A failure on the way loses nothing: run the round
     /// again.
+    ///
+    /// A large shape's first copy comes in parts: then this is as many
+    /// exchanges as it takes, each part kept as it comes.
     public func sync(with server: Connection, waitMs: UInt32? = nil) throws {
-        let req = waitMs.map { "SYNC REQUEST WAIT \($0)" } ?? "SYNC REQUEST"
-        let request = try jsonText(query(req))
-        let answer = try jsonText(server.query("SYNC $1", [.text(request)]))
-        try query("SYNC APPLY $1", [.text(answer)])
+        var ask = waitMs.map { "SYNC REQUEST WAIT \($0)" } ?? "SYNC REQUEST"
+        while true {
+            let request = try jsonText(query(ask))
+            let answer = try jsonText(server.query("SYNC $1", [.text(request)]))
+            let done = try query("SYNC APPLY $1", [.text(answer)])
+            if done.command != "SYNC APPLY MORE" { return }
+            ask = "SYNC REQUEST"
+        }
     }
 
     /// Rounds of `sync(with:)` until this device has nothing left to send

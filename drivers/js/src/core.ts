@@ -1790,12 +1790,19 @@ export class Client {
    * change to the device's shapes.  Both go as their text, so no number
    * passes through a JavaScript number.  A failure on the way loses
    * nothing: run the round again.
+   *
+   * A large shape's first copy comes in parts: then this is as many
+   * exchanges as it takes, each part kept as it comes.
    */
   async sync(server: Client, waitMs?: number): Promise<void> {
-    const req = waitMs == null ? "SYNC REQUEST" : `SYNC REQUEST WAIT ${Math.max(0, Math.trunc(waitMs))}`;
-    const request = await this.textValue(req, []);
-    const answer = await server.textValue("SYNC $1", [request]);
-    await this.query("SYNC APPLY $1", [answer]);
+    let req = waitMs == null ? "SYNC REQUEST" : `SYNC REQUEST WAIT ${Math.max(0, Math.trunc(waitMs))}`;
+    for (;;) {
+      const request = await this.textValue(req, []);
+      const answer = await server.textValue("SYNC $1", [request]);
+      const r = await this.query("SYNC APPLY $1", [answer]);
+      if (r.command !== "SYNC APPLY MORE") return;
+      req = "SYNC REQUEST";
+    }
   }
 
   /** Rounds of `sync` until this device has nothing left to send (at

@@ -124,6 +124,13 @@ class DatabaseTest {
                 val sql = "SELECT id, title, done FROM todos ORDER BY id"
                 assertEquals(server.query(sql).rows(), device.query(sql).rows())
                 assertEquals("23N01", device.query("SELECT code FROM nc_sync_refused").rows()[0][0])
+                // One round takes a copy in parts (of a few rows, for tests).
+                server.query("CREATE TABLE many (id INT PRIMARY KEY)")
+                server.query("INSERT INTO many SELECT g FROM generate_series(1, 20) g")
+                server.query("SET sync_changes = 'parts'")
+                device.query("SYNC SHAPE many AS SELECT * FROM many")
+                device.sync(server)
+                assertEquals(20, device.query("SELECT max(id) FROM many").rows()[0][0])
                 device.close()
                 server.close()
             }

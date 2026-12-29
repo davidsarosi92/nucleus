@@ -12014,6 +12014,47 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
   - `columns` gives each column's type as the catalog writes it, and
     whether it is `NOT NULL`. `key` gives the primary key's columns.
   - A position past the server's newest commit is `22023`.
+- **The form** (gh #79). A request with `"form": 1` says the device
+  understands what follows; the answer then says `"form": 1` as well. A
+  side that does not say it is spoken to as before 0.5.3, so either may be
+  updated first.
+  - A row changed is `[2, row]`, `row` holding the key's columns and those
+    that changed. (One whose every column changed is `[1, row]`.)
+  - `reset`, `columns` and `key` come only with a shape sent whole.
+  - A shape's answer says what it is an answer to: its `query`, `since`,
+    the position asked with, and `from`, the `upto` asked with. The device
+    takes an answer only if it still holds just that. One that came
+    twice, or was overtaken by another, is let go, its outcomes too: the
+    server gives them again.
+  - A device's update may have `changed`, the columns it changed, in
+    place of `after`. `before` stays whole, for the rules compare it.
+  - A result says `"same": true` in place of `row` where the row is as
+    the device wrote it.
+- **A large shape in parts** (gh #79). A shape of up to 100,000 rows comes
+  in one answer; a larger one is copied in parts of 10,000 rows, or about
+  8 MB, in the order of its key.
+  - An answer with `upto` holds the rows up to there, and there are more.
+    The device keeps `upto`, a text of the server's own, and asks with it
+    and the position. It is then sent the changes since the position of
+    the rows up to `upto`, and the next part, both at one snapshot. So
+    after each part it holds the shape's rows up to a key as one commit
+    left them; the answer without `upto` makes the copy whole.
+  - Nothing is held open between the parts, and a copy goes on where it
+    was: after a crash, on another connection, days later.
+  - Its own writes are answered meanwhile (`"ahead": true` on a result
+    whose row lies past the part), and reads see what is there so far.
+  - `upto` is the key of the last row sent, never of one the user may not
+    read.
+  - It needs a server with a history, and a shape whose rows each stand
+    alone, as "By what was written" below says; else such a shape is
+    `54000`. Where the history no longer reaches the position, the copy
+    begins again.
+  - Compared whole, such a shape is read at both snapshots side by side in
+    the order of its key, neither held in memory; if more than 100,000
+    rows changed, it is copied again.
+
+> **New in 0.5.3.** A shape may have more than 100,000 rows, and a changed row is sent as its changed columns. Both sides must be 0.5.3; with an older one either goes on as before.
+
 - **Waiting.** With `wait` (ms, at most an hour) and nothing to send,
   the server waits for a commit that writes a shape's table, as
   `CHANGES … WAIT` does (§8.47), and answers once a shape changed or
@@ -12203,6 +12244,8 @@ SELECT * FROM nc_sync_refused; -- the writes the server refused
   the device's id, its last acknowledged `seq`, its clock, its shapes
   with their positions, and the outbox's first 1,000 writes. `wait`
   goes only when there are none. Before any `SYNC SHAPE` it is `55000`.
+  An update goes as its changed columns if the session's last request was
+  answered by a server that takes them, else whole.
 - **`SYNC APPLY <answer>`** applies the server's answer in one
   serializable transaction, run again on a serialization failure. The
   answer's own writes are not captured.
@@ -12215,13 +12258,17 @@ SELECT * FROM nc_sync_refused; -- the writes the server refused
   3. Each answered write's row is set to the server's (`null`: deleted).
   4. The shapes' positions and the device's state are stored.
 
+  Its command tag is `SYNC APPLY MORE` while a large shape's copy has
+  parts to come: the drivers' round goes on until it is `SYNC APPLY`. (Not
+  so when a copy had to begin again: that waits for the next round.)
+
   A row that a write still in the outbox changed is left as the device
   wrote it, both by the shapes' changes and by the rows. Its own
   answer brings the server's row later. So the application always reads
   its own writes, and every row ends as the server's (Firestore's
   latency compensation, Replicache's rebase of pending writes).
 - `nc_catalog.sync_shapes` shows the shapes (`name`, `query`,
-  `table_name`, `position`).
+  `table_name`, `position`, and `whole`: `false` until the first copy is).
 - A device may also be a server's table: these are statements of any
   database. They are not limited to the embedded editions.
 
@@ -12256,9 +12303,12 @@ device.sync_pending()               # writes not yet answered
 | JavaScript (Node, the browser) | `await device.sync(server, waitMs?)` | `device.syncSettle(server)` | `device.syncPending()` |
 | Swift | `try device.sync(with: server, waitMs:)` | `device.syncSettle(with:)` | `device.syncPending()` |
 | Java, Kotlin (Android) | `device.sync(server[, waitMs])` | `device.syncSettle(server, rounds)` | `device.syncPending()` |
+| Dart, Flutter | `await device.sync(server, waitMs:)` | `device.syncSettle(server)` | `device.syncPending()` |
 
 The request and the answer pass between the connections as text, so no
-value goes through a JavaScript number. A round that fails on the way
+value goes through a JavaScript number. While a large shape is copied, a
+round is as many exchanges as it has parts, each kept as it comes; a driver
+from before 0.5.3 takes one part a round. A round that fails on the way
 loses nothing: the device keeps its writes until an answer it applied
 says what became of them, and the server applies a write sent twice only
 once. So an application simply runs the round again: on a timer, when
@@ -12284,7 +12334,11 @@ Tests: `crates/sql/tests/sync.rs`:
   row never there, equal clocks, the server's own write, and the rule
   set back;
 - a merge function (a test module adding to a counter): no conflict, a
-  conflict merged, a delete that loses, and the function's refusal.
+  conflict merged, a delete that loses, and the function's refusal;
+- a shape of 110,000 rows under a policy, copied in parts while rows
+  before and after the part change and leave, then compared whole by a
+  session that followed it and one that did not; no key told of a row the
+  user may not read; changed columns, for a device that asks for them.
 
 `crates/sql/tests/sync_device.rs`, the device against a server:
 
@@ -12303,7 +12357,11 @@ requests and answers are lost or doubled and the devices and the server
 crash (now, or within their next operations). Each write also logs a
 row of its device. When the network heals, every device holds its shapes
 of the server's state, and the server holds every committed write once:
-none lost, none made up, none applied twice. It runs under
+none lost, none made up, none applied twice. Answers also come late,
+after others, and a device takes another query for a shape now and then,
+which copies it from the beginning. Each seed runs with the changes found
+by keys, by comparing whole, with copies in parts of three rows, and with a
+device that does not know the form. It runs under
 `server_wins` and `last_writer_wins`, and with a history of three
 commits, so that most rounds send their shapes whole. A device behind
 the history gets its shape whole, keeping its own write. A device of a

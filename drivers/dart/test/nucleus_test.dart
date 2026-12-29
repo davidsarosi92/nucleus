@@ -315,6 +315,31 @@ void vm() {
         : null,
   );
 
+  test(
+    'sync: one round takes a copy in parts',
+    () async {
+      final server = await connect(options);
+      final device = await connectTo(':memory:');
+      try {
+        final t = table();
+        await server.query('CREATE TABLE $t (id INT PRIMARY KEY)');
+        await server.query('INSERT INTO $t SELECT g FROM generate_series(1, 20) g');
+        // (Parts of a few rows, for tests: else a shape past 100,000 is.)
+        await server.query("SET sync_changes = 'parts'");
+        await device.query('SYNC SHAPE s AS SELECT * FROM $t');
+        await device.sync(server);
+        eq((await device.query('SELECT count(*)::int, max(id) FROM $t')).rows[0].values, [20, 20]);
+        eq((await device.query('SELECT whole FROM nc_catalog.sync_shapes')).rows[0][0], true);
+      } finally {
+        await device.close();
+        await server.close();
+      }
+    },
+    skip: !embedded || env['NUCLEUS_PORT'] == null
+        ? 'the device is a database in the process, the server a server'
+        : null,
+  );
+
   test('a database in memory, and one on files', () async {
     final a = await connectTo(':memory:');
     final b = await connectTo(':memory:');

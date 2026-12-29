@@ -10,12 +10,29 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.3 — 2026-12-29 (preview)
+
 - A release publishes the Dart package `nucleus_graphql` as well, when its
   version is new; `docs/compatibility.md` lists it.
 - `GET DIAGNOSTICS … = PG_CONTEXT` tells the whole stack of calls, as
   PostgreSQL does: each routine under way, and the SQL that called it (gh
   #84).  An error's context names functions in SQL too (`SQL function "f"
   statement 2`), and `PERFORM`'s statement as a `SELECT`.
+- Sync: a changed row is sent as its key and its changed columns, a
+  device's update likewise beside the row as it was, and a row the server
+  has as the device wrote it is not sent back.  One cell changed in rows of
+  5, 20 and 100 columns: 95, 445 and 2,365 bytes → 29; written on the
+  device, both ways: 550, 1,950 and 9,630 → 327, 677
+  and 2,597 (gh #79).
+- Sync: a shape may have more than 100,000 rows.  Its first copy comes in
+  parts of 10,000, each kept as it comes, so that a copy broken off goes on
+  where it was; 1,000,000 rows took 100 exchanges, the longest answer
+  39 ms.  `SYNC APPLY`'s tag is `SYNC APPLY MORE` while there are parts to
+  come, which every driver's `sync` follows; `nc_catalog.sync_shapes` has
+  the column `whole` (gh #79).
+- Sync: an answer that comes twice or late, after another was applied, is
+  let go.  It could leave a row on the device as it was not on the server,
+  until the row changed again.
 - `nucleus_db` 0.1.7 and `nucleus_graphql` 0.1.1 on pub.dev have an example
   each, and their sources are formatted (160 of 160 points, from 140).
 

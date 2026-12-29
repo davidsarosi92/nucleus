@@ -1511,11 +1511,17 @@ class Connection:
         the server's answer (``SYNC $1``), the answer applied here (``SYNC
         APPLY $1``).  With ``wait_ms``, a server with nothing to send waits
         up to that long for a change to the device's shapes.  A failure on
-        the way loses nothing: run the round again."""
+        the way loses nothing: run the round again.
+
+        A large shape's first copy comes in parts: then this is as many
+        exchanges as it takes, each part kept as it comes."""
         req = "SYNC REQUEST" if wait_ms is None else f"SYNC REQUEST WAIT {int(wait_ms)}"
-        request = self.query(req, text=True)[-1].rows[0][0]
-        answer = server.query("SYNC $1", (request,), text=True)[-1].rows[0][0]
-        self.execute("SYNC APPLY $1", (answer,))
+        more = True
+        while more:
+            request = self.query(req, text=True)[-1].rows[0][0]
+            answer = server.query("SYNC $1", (request,), text=True)[-1].rows[0][0]
+            more = self.query("SYNC APPLY $1", (answer,))[-1].command == "SYNC APPLY MORE"
+            req = "SYNC REQUEST"
 
     def sync_settle(self, server, rounds=10):
         """Rounds of ``sync`` until this device has nothing left to send

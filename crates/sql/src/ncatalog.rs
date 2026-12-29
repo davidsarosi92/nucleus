@@ -599,6 +599,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("query", T),
             ("table_name", T),
             ("position", I),
+            ("whole", B),
         ],
     ),
     (

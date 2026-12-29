@@ -1644,6 +1644,9 @@ public final class NucleusClient implements AutoCloseable {
      * device's request ({@code SYNC REQUEST}), the server's answer ({@code SYNC $1}), the answer
      * applied here ({@code SYNC APPLY $1}). A failure on the way loses nothing: run the round
      * again.
+     *
+     * <p>A large shape's first copy comes in parts: then this is as many exchanges as it takes,
+     * each part kept as it comes.
      */
     public void sync(NucleusClient server) {
         sync(server, -1);
@@ -1654,9 +1657,14 @@ public final class NucleusClient implements AutoCloseable {
      * (none if negative) for a change to the device's shapes.
      */
     public void sync(NucleusClient server, int waitMs) {
-        String request = jsonText(query(waitMs < 0 ? "SYNC REQUEST" : "SYNC REQUEST WAIT " + waitMs));
-        String answer = jsonText(server.query("SYNC $1", request));
-        query("SYNC APPLY $1", answer);
+        String ask = waitMs < 0 ? "SYNC REQUEST" : "SYNC REQUEST WAIT " + waitMs;
+        String done;
+        do {
+            String request = jsonText(query(ask));
+            String answer = jsonText(server.query("SYNC $1", request));
+            done = query("SYNC APPLY $1", answer).command();
+            ask = "SYNC REQUEST";
+        } while ("SYNC APPLY MORE".equals(done));
     }
 
     /**

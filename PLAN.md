@@ -26110,3 +26110,22 @@ has the feature), DOCS, changelog.
   half of `eval` into the frequent one.  A sample of both programs showed
   it at once; packing the place into one number, the guess before it, had
   changed nothing.
+- **2026-12-29** — **0.5.3: sync sends less, and copies more (gh #79).**
+  Measured first, on 0.5.2: one cell changed in rows of 5 / 20 / 100
+  columns 95 / 445 / 2,365 bytes; 100,000 rows in one answer of 11 MB, and
+  no more than those.  *Changed columns:* 29 bytes each; a device's update
+  keeps `before` whole, for the rules compare every column, so 100 columns
+  go 9,630 → 2,597 there and back.  (A digest of the unchanged columns
+  would be smaller, but a merge function is given the row.)  *Parts:* the
+  device's state is a position and a key; an answer is the changes up to
+  the key and the next part, at one snapshot.  DBLog's idea; its watermarks
+  are not needed, for the history gives both snapshots.  1,000,000 rows:
+  100 exchanges, answered in 1.95 s in all (39 ms the longest), applied in
+  24.8 s, 25 µs a row as before; compared whole by a merge in 1.2 s.
+  *Said by both sides* (`form`), so that either may be updated first.
+  *Found on the way:* a late or doubled answer moved the device's position
+  back and kept newer rows; harmless while rows came whole, unless one
+  changed back.  An answer now says what it is an answer to, the query
+  too.  The simulation got late answers, shapes begun again, parts of three
+  rows and a device of the old form; of nine faults put in, seven were
+  caught, one does nothing but repeat work, and one has a test of its own.

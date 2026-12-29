@@ -1118,6 +1118,20 @@ class Sync(unittest.TestCase):
             self.assertEqual(device.query(f"SELECT * FROM {t} ORDER BY id")[-1].rows, want)
             self.assertEqual(device.query("SELECT code FROM nc_sync_refused")[-1].rows, [("23N01",)])
 
+    @unittest.skipUnless(_has_embedded(), "no embedded library")
+    def test_one_round_takes_a_copy_in_parts(self):
+        t = table()
+        with connect() as server, nucleus.open(":memory:") as device:
+            server.execute(f"CREATE TABLE {t} (id int PRIMARY KEY)")
+            server.execute(f"INSERT INTO {t} SELECT g FROM generate_series(1, 20) g")
+            # (Parts of a few rows, for tests: else a shape past 100,000 is.)
+            server.execute("SET sync_changes = 'parts'")
+            device.execute(f"SYNC SHAPE s AS SELECT * FROM {t}")
+            device.sync(server)
+            self.assertEqual(device.query(f"SELECT count(*), max(id) FROM {t}")[-1].rows, [(20, 20)])
+            self.assertEqual(device.query("SELECT whole FROM nc_catalog.sync_shapes")[-1].rows, [(True,)])
+
+
 @server_only
 class Targets(unittest.TestCase):
     """Targets against the one server (a primary)."""

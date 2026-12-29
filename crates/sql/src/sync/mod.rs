@@ -17,6 +17,7 @@
 //! no longer reaches it.  While its session lives, the rows compared are
 //! those written since alone ([`rounds`], gh #76).  Prior art: ElectricSQL's shapes (one table, a
 //! `WHERE`, an offset to resume from, a refetch when it is gone).
+//! A shape larger than one answer is copied in parts ([`parts`], gh #79).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -35,7 +36,14 @@ use crate::types::{DataType, Row, Value};
 use rounds::Rounds;
 
 pub mod device;
+mod parts;
 pub(crate) mod rounds;
+
+/// The exchange's form, as a request and its answer say it (`form`; one
+/// without is 0): from 1 on, a changed row comes as its changed columns, a
+/// device's update goes so, and a large shape is copied in parts (gh #79).
+/// Each side uses it with a side that said it.
+const FORM: i64 = 1;
 
 /// The most shapes one request may name.
 pub const SHAPES: usize = 64;
@@ -214,6 +222,23 @@ pub(crate) fn row_object(columns: &[OutColumn], row: &[Value]) -> Result<Vec<u8>
     j_object(pairs)
 }
 
+/// Of a row, the columns `which` alone.
+fn some_object(columns: &[OutColumn], row: &[Value], which: &[usize]) -> Result<Vec<u8>> {
+    let mut pairs = Vec::with_capacity(which.len());
+    for &i in which {
+        pairs.push((
+            columns[i].name.as_str(),
+            crate::json::ops::from_value(&row[i])?,
+        ));
+    }
+    j_object(pairs)
+}
+
+/// A commit.
+fn j_position(at: Timestamp) -> Vec<u8> {
+    j_int(i64::try_from(u64::from(at)).unwrap_or(i64::MAX))
+}
+
 // ------------------------------------------------------------ shapes
 
 /// A shape a request names.
@@ -226,6 +251,18 @@ pub(crate) struct Shape {
     pub(crate) table: String,
     /// The commit the device holds it at (`None`: it holds none).
     pub(crate) position: Option<Timestamp>,
+    /// The key it holds the rows up to ([`parts::told`]), its first copy
+    /// not whole yet.
+    pub(crate) upto: Option<String>,
+}
+
+/// A change a device is told.
+struct Change {
+    /// `1`: a row there now; `-1`: one gone; `2`: a row it has, changed.
+    what: i64,
+    row: Row,
+    /// `2`: the columns told, the key's among them.
+    columns: Vec<usize>,
 }
 
 /// The query of a shape: `SELECT columns FROM t [WHERE …]` — one table,
@@ -306,14 +343,18 @@ fn read_shape(cx: &Context<'_>, s: &Shape, txn: &mut dyn KvTxn) -> Result<crate:
 /// What a device is told of a shape.
 struct ShapeAnswer {
     name: String,
+    query: String,
     table: String,
     reset: bool,
     columns: Vec<OutColumn>,
     /// The table's definitions of `columns`, and its primary key.
     defined: Vec<(String, String, bool)>,
     key: Vec<String>,
-    /// `(+1, row)` a row there now, `(-1, row)` one gone.
-    changes: Vec<(i64, Row)>,
+    changes: Vec<Change>,
+    /// What the device held as it asked, and how far its copy is now.
+    since: Option<Timestamp>,
+    from: Option<String>,
+    upto: Option<Vec<u8>>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     /// The table, and its rows now by key (kept when writes are answered).
     defined_table: Table,
@@ -359,6 +400,7 @@ fn answer_shape(
     now: &mut dyn KvTxn,
     writes: &[Write],
     rounds: &mut Rounds,
+    form: i64,
 ) -> Result<ShapeAnswer> {
     of_a_table(cx, &s.table)?;
     let Some(t) = crate::catalog::get_table(&*now, &s.table)? else {
@@ -394,10 +436,11 @@ fn answer_shape(
         )));
     }
     let keep = writes.iter().any(|w| w.table == s.table);
-    let read = match rounds.written(cx, s, &*now, &t, &bound_check, writes)? {
-        Some(r) => r,
-        None => compared_whole(cx, s, now, &t)?,
+    let held = match &s.upto {
+        Some(k) => Some(parts::key_told(&t, k)?),
+        None => None,
     };
+    let read = compared(cx, s, now, &t, &bound_check, writes, rounds, form, &held)?;
     let keys = key_positions(&t, &read.columns)?;
     let key_of = |r: &Row| -> Row { keys.iter().map(|&i| r[i].clone()).collect() };
     let defined = read
@@ -418,54 +461,185 @@ fn answer_shape(
         .collect();
     let mut changes = Vec::new();
     let reset = read.past.is_none();
+    let there = |row: Row| Change {
+        what: 1,
+        row,
+        columns: Vec::new(),
+    };
+    // (A row of the device's own write may lie past what it holds.)
+    let past_held = |r: &Row| match &held {
+        Some(k) => crate::catalog::row_key(&t, &key_of(r)) > *k,
+        None => false,
+    };
     match read.past {
-        None => changes.extend(read.rows.iter().map(|r| (1, r.clone()))),
+        None => changes.extend(read.rows.iter().cloned().map(there)),
         Some(old) => {
             let mut before: HashMap<Row, Row> = HashMap::with_capacity(old.len());
             for r in old {
-                before.insert(key_of(&r), r);
+                if !past_held(&r) {
+                    before.insert(key_of(&r), r);
+                }
             }
             let mut came = Vec::new();
             for r in &read.rows {
                 match before.remove(&key_of(r)) {
                     Some(o) if &o == r => {}
-                    _ => came.push((1, r.clone())),
+                    Some(o) if form >= 1 => {
+                        let columns = columns_changed(&keys, &o, r)?;
+                        came.push(match columns.len() < r.len() {
+                            true => Change {
+                                what: 2,
+                                row: r.clone(),
+                                columns,
+                            },
+                            false => there(r.clone()),
+                        });
+                    }
+                    None if past_held(r) => {}
+                    _ => came.push(there(r.clone())),
                 }
             }
-            let mut gone: Vec<(i64, Row)> = before.into_values().map(|r| (-1, r)).collect();
+            let mut gone: Vec<Row> = before.into_values().collect();
             gone.sort_by(|a, b| {
-                let (x, y) = (key_of(&a.1), key_of(&b.1));
+                let (x, y) = (key_of(a), key_of(b));
                 x.iter()
                     .zip(&y)
                     .map(|(u, v)| u.sort_cmp(v))
                     .find(|o| o.is_ne())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            changes.extend(gone);
+            changes.extend(gone.into_iter().map(|row| Change {
+                what: -1,
+                row,
+                columns: Vec::new(),
+            }));
             changes.extend(came);
         }
     }
+    changes.extend(read.part.into_iter().map(there));
     if !read.by_keys {
         rounds.compared(s, now.read_ts(), !reset && changes.is_empty());
     } else if changes.is_empty() {
         rounds.quiet(s, now.read_ts());
     }
     let current = if keep {
-        read.rows.iter().map(|r| (key_of(r), r.clone())).collect()
+        let own = read.own.as_ref().unwrap_or(&read.rows);
+        own.iter().map(|r| (key_of(r), r.clone())).collect()
     } else {
         HashMap::new()
     };
     Ok(ShapeAnswer {
         current,
         name: s.name.clone(),
+        query: s.query.clone(),
         table: t.name.clone(),
         reset,
         columns: read.columns,
         defined,
         key,
         changes,
+        since: s.position,
+        from: s.upto.clone(),
+        upto: read.upto,
         ranges: read.ranges,
         defined_table: t,
+    })
+}
+
+/// The columns of a row changed from `was` to `is` a device is told: the
+/// key's, and those whose `json` is another now.
+fn columns_changed(keys: &[usize], was: &[Value], is: &[Value]) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for (i, (a, b)) in was.iter().zip(is).enumerate() {
+        if keys.contains(&i) || crate::json::ops::from_value(a)? != crate::json::ops::from_value(b)?
+        {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
+/// What is compared of shape `s` for a device that holds it at its
+/// position, up to the key `held` (`None`: all of it).
+#[allow(clippy::too_many_arguments)]
+fn compared(
+    cx: &Context<'_>,
+    s: &Shape,
+    now: &mut dyn KvTxn,
+    t: &Table,
+    bound: &crate::binder::Bound,
+    writes: &[Write],
+    rounds: &mut Rounds,
+    form: i64,
+    held: &Option<Vec<u8>>,
+) -> Result<Compared> {
+    let by_keys = rounds.written(cx, s, &*now, t, bound, writes, held.as_deref())?;
+    if held.is_none() {
+        if let Some(c) = by_keys {
+            return Ok(c);
+        }
+        if form < 1 || !rounds.small {
+            match compared_whole(cx, s, now, t, s.position) {
+                // Too large for one answer.
+                Err(e) if e.code == "54000" && form >= 1 => {}
+                r => return r,
+            }
+        }
+    }
+    let plans = match cx.kv.keeps_history() {
+        true => rounds::rowwise(bound, &*now),
+        false => None,
+    };
+    let Some(plans) = plans else {
+        // Whole, or why not.  (A copy begun in parts begins again.)
+        let position = s.position.filter(|_| held.is_none());
+        return compared_whole(cx, s, now, t, position).map_err(|e| match e.code {
+            "54000" => e.with_hint(
+                "A larger shape is copied in parts by a server that keeps its history (--history), where each row's WHERE and policies read that row alone",
+            ),
+            _ => e,
+        });
+    };
+    let now: &dyn KvTxn = now;
+    let next = |after: Option<&[u8]>| parts::next(cx, &plans, now, after, rounds.small);
+    let own = parts::written(cx, s, t, &plans, now, writes)?;
+    let fresh = |rows, past| Compared {
+        columns: rounds::columns_of(bound),
+        rows,
+        past,
+        ranges: plans.ranges(),
+        by_keys: false,
+        own: Some(own),
+        part: Vec::new(),
+        upto: None,
+    };
+    let known = match (by_keys, s.position) {
+        (Some(c), _) => c,
+        (None, position) => {
+            let differ = match position {
+                Some(at) => parts::differ(cx, s, t, &plans, now, at, held.as_deref())?,
+                None => None,
+            };
+            match differ {
+                Some(d) => fresh(d.now, Some(d.then)),
+                None => {
+                    let part = next(None)?;
+                    return Ok(Compared {
+                        upto: part.upto,
+                        ..fresh(part.rows, None)
+                    });
+                }
+            }
+        }
+    };
+    let Some(held) = held else {
+        return Ok(known);
+    };
+    let part = next(Some(held))?;
+    Ok(Compared {
+        part: part.rows,
+        upto: part.upto,
+        ..known
     })
 }
 
@@ -478,14 +652,27 @@ pub(crate) struct Compared {
     pub(crate) past: Option<Vec<Row>>,
     pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) by_keys: bool,
+    /// The rows of the device's own writes now, where `rows` may be
+    /// without them.
+    pub(crate) own: Option<Vec<Row>>,
+    /// The rows of the next part of a copy, and the key it ends with
+    /// (`None`: the copy is whole).
+    pub(crate) part: Vec<Row>,
+    pub(crate) upto: Option<Vec<u8>>,
 }
 
-/// The shape read whole, now and at the device's position.
-fn compared_whole(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn, t: &Table) -> Result<Compared> {
+/// The shape read whole, now and at the device's `position`.
+fn compared_whole(
+    cx: &Context<'_>,
+    s: &Shape,
+    now: &mut dyn KvTxn,
+    t: &Table,
+    position: Option<Timestamp>,
+) -> Result<Compared> {
     crate::metrics::SYNC_WHOLE.inc();
     let ran = read_shape(cx, s, now)?;
     key_positions(t, &ran.columns)?;
-    let past = match s.position {
+    let past = match position {
         None => None,
         Some(at) => past_rows(cx, s, t, &ran.columns, at)?,
     };
@@ -495,7 +682,18 @@ fn compared_whole(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn, t: &Table) -
         past,
         ranges: ran.ranges,
         by_keys: false,
+        own: None,
+        part: Vec::new(),
+        upto: None,
     })
+}
+
+/// Whether shape `s`'s table was `t` at `old`, with the same columns and
+/// key.
+fn same_table(old: &dyn KvTxn, s: &Shape, t: &Table) -> Result<bool> {
+    let was = crate::catalog::get_table(old, &s.table)?;
+    Ok(was
+        .is_some_and(|o| o.id == t.id && o.columns == t.columns && o.primary_key == t.primary_key))
 }
 
 /// The shape's rows at commit `at` — `None` where they cannot be read
@@ -517,9 +715,8 @@ fn past_rows(
         Err(nucleus_kv::Error::SnapshotTooOld) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    match crate::catalog::get_table(&*old, &s.table)? {
-        Some(o) if o.id == t.id && o.columns == t.columns && o.primary_key == t.primary_key => {}
-        _ => return Ok(None),
+    if !same_table(&*old, s, t)? {
+        return Ok(None);
     }
     match read_shape(cx, s, &mut *old) {
         Ok(ran) if ran.columns == columns => Ok(Some(ran.rows)),
@@ -533,6 +730,8 @@ fn past_rows(
 
 /// A request read: the shapes and how long to wait.
 struct Request {
+    /// [`FORM`], as the device knows it.
+    form: i64,
     shapes: Vec<Shape>,
     wait: Duration,
     /// The device's clock.
@@ -548,6 +747,7 @@ fn request(b: &[u8]) -> Result<Request> {
             "SYNC: the request is a json object",
         ));
     }
+    let form = int(b, "form")?.unwrap_or(0);
     let mut shapes = Vec::new();
     for s in elements(member(b, "shapes")?)? {
         let name = text(s, "name")?
@@ -567,6 +767,15 @@ fn request(b: &[u8]) -> Result<Request> {
                 ));
             }
         };
+        let upto = match form >= 1 {
+            true => text(s, "upto")?,
+            false => None,
+        };
+        if upto.is_some() && position.is_none() {
+            return Err(Error::invalid_parameter(
+                "SYNC: a shape's \"upto\" goes with its position",
+            ));
+        }
         let (stmt, table) = shape_query(&query)?;
         if shapes
             .iter()
@@ -582,6 +791,7 @@ fn request(b: &[u8]) -> Result<Request> {
             stmt,
             table,
             position,
+            upto,
         });
     }
     if shapes.len() > SHAPES {
@@ -612,6 +822,7 @@ fn request(b: &[u8]) -> Result<Request> {
     }
     let acked = int(b, "acked")?.unwrap_or(0).max(0) as u64;
     Ok(Request {
+        form,
         shapes,
         wait,
         clock,
@@ -673,11 +884,18 @@ pub(crate) fn exchange(
         let at = now.read_ts();
         let mut answers = Vec::with_capacity(req.shapes.len());
         for s in &req.shapes {
-            answers.push(answer_shape(cx, s, &mut *now, &req.writes, rounds)?);
+            answers.push(answer_shape(
+                cx,
+                s,
+                &mut *now,
+                &req.writes,
+                rounds,
+                req.form,
+            )?);
         }
-        let results = results(&*now, &req.writes, &outcomes, &answers)?;
+        let results = results(&*now, &req.writes, &outcomes, &answers, req.form)?;
         drop(now);
-        let quiet = answers.iter().all(|a| a.changes.is_empty() && !a.reset);
+        let quiet = (answers.iter()).all(|a| a.changes.is_empty() && !a.reset && a.from.is_none());
         let left = deadline.saturating_duration_since(Instant::now());
         if quiet && !left.is_zero() && !answers.is_empty() {
             let w = match &watch {
@@ -698,7 +916,7 @@ pub(crate) fn exchange(
             }
             continue;
         }
-        return answer(cx.kv, at, &answers, results);
+        return answer(cx.kv, at, &answers, results, req.form);
     }
 }
 
@@ -707,6 +925,7 @@ fn answer(
     at: Timestamp,
     shapes: &[ShapeAnswer],
     results: Vec<Vec<u8>>,
+    form: i64,
 ) -> Result<Output> {
     let mut out = Vec::with_capacity(shapes.len());
     for a in shapes {
@@ -725,25 +944,49 @@ fn answer(
         let changes: Vec<Vec<u8>> = a
             .changes
             .iter()
-            .map(|(d, r)| j_array(&[j_int(*d), row_object(&a.columns, r)?]))
+            .map(|c| {
+                let row = match c.what {
+                    2 => some_object(&a.columns, &c.row, &c.columns)?,
+                    _ => row_object(&a.columns, &c.row)?,
+                };
+                j_array(&[j_int(c.what), row])
+            })
             .collect::<Result<_>>()?;
         let mut pairs = vec![("name", j_str(&a.name))];
         pairs.extend(table_members(&a.table));
-        pairs.extend([
-            ("reset", j_bool(a.reset)),
-            ("columns", j_array(&columns)?),
-            ("key", j_array(&key)?),
-            ("changes", j_array(&changes)?),
-        ]);
+        if form < 1 || a.reset {
+            pairs.extend([
+                ("reset", j_bool(a.reset)),
+                ("columns", j_array(&columns)?),
+                ("key", j_array(&key)?),
+            ]);
+        }
+        if form >= 1 {
+            // What it is an answer to, and how far the copy is with it.
+            pairs.push(("query", j_str(&a.query)));
+            if let Some(at) = a.since {
+                pairs.push(("since", j_position(at)));
+            }
+            if let Some(k) = &a.from {
+                pairs.push(("from", j_str(k)));
+            }
+            if let Some(k) = &a.upto {
+                pairs.push(("upto", j_str(&parts::told(k))));
+            }
+        }
+        pairs.push(("changes", j_array(&changes)?));
         out.push(j_object(pairs)?);
     }
-    let position = i64::try_from(u64::from(at)).unwrap_or(i64::MAX);
-    let doc = j_object(vec![
-        ("position", j_int(position)),
+    let mut doc = vec![
+        ("position", j_position(at)),
         ("clock", j_int(tick(kv))),
         ("shapes", j_array(&out)?),
         ("results", j_array(&results)?),
-    ])?;
+    ];
+    if form >= 1 {
+        doc.push(("form", j_int(FORM)));
+    }
+    let doc = j_object(doc)?;
     Ok(Output::Rows {
         columns: out_columns(),
         rows: vec![vec![crate::json::value(doc)]],
@@ -1054,6 +1297,12 @@ fn writes(b: &[u8]) -> Result<Vec<Write>> {
             .ok_or_else(|| Error::invalid_parameter("SYNC: a write has its row's \"key\""))?;
         let after = object("after")?;
         let before = object("before")?;
+        // An update may give the columns it changed alone.
+        let changed = object("changed")?.filter(|_| op == Op::Update);
+        let after = match (after, changed, &before) {
+            (None, Some(c), Some(b)) => Some(crate::json::ops::concat(b, &c)?),
+            (after, ..) => after,
+        };
         if (op != Op::Delete && after.is_none()) || (op != Op::Insert && before.is_none()) {
             return Err(Error::invalid_parameter(
                 "SYNC: an insert has \"after\", an update both, a delete \"before\"",
@@ -1615,6 +1864,7 @@ fn results(
     ws: &[Write],
     outcomes: &[Outcome],
     shapes: &[ShapeAnswer],
+    form: i64,
 ) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::with_capacity(ws.len());
     for (w, o) in ws.iter().zip(outcomes) {
@@ -1642,8 +1892,19 @@ fn results(
         let mut pairs = vec![
             ("seq", j_int(i64::try_from(w.seq).unwrap_or(i64::MAX))),
             ("key", w.key.clone()),
-            ("row", row),
         ];
+        if form >= 1 && w.after.as_ref() == Some(&row) {
+            // As the device wrote it.
+            pairs.push(("same", j_bool(true)));
+        } else {
+            pairs.push(("row", row));
+        }
+        if let Some(upto) = &s.upto
+            && crate::catalog::row_key(t, &key) > *upto
+        {
+            // Past what the device's copy holds: a later part has it.
+            pairs.push(("ahead", j_bool(true)));
+        }
         pairs.extend(table_members(&w.table));
         match &o.refused {
             None => pairs.push(("outcome", j_str("applied"))),
@@ -1694,8 +1955,8 @@ pub(crate) fn run(
                     }
                 },
             };
-            device::request(cx, ms)
+            device::request(cx, ms, &mut rounds.takes_changed)
         }
-        Sync::Apply(a) => device::apply(cx, &arg(a, params)?),
+        Sync::Apply(a) => device::apply(cx, &arg(a, params)?, &mut rounds.takes_changed),
     }
 }

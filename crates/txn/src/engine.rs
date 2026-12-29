@@ -2219,6 +2219,11 @@ impl Engine {
             .map(|(_, time)| time))
     }
 
+    /// Whether commits are kept readable at all.
+    pub fn keeps_history(&self) -> bool {
+        self.inner.opts.history > 0 || self.inner.opts.history_time > 0
+    }
+
     /// The retention by time, in µs ([`EngineOptions::history_time`]).
     pub fn history_time(&self) -> u64 {
         self.inner.opts.history_time

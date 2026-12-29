@@ -28,6 +28,10 @@ use crate::{Client, Error, Value};
 /// APPLY $1`).  With `wait_ms`, a server with nothing to send waits up to
 /// that long for a change to the device's shapes.
 ///
+/// A large shape's first copy comes in parts: then this is as many
+/// exchanges as it takes, each part kept as it comes, so that after a
+/// failure the next round goes on from there.
+///
 /// A failure on the way loses nothing: the device keeps its writes until
 /// an answer it applied says what became of them, and the server applies
 /// a write sent again only once.  So after an error the round is simply
@@ -38,7 +42,16 @@ pub fn round(device: &mut Client, server: &mut Client, wait_ms: Option<u32>) -> 
         None => one(device, "SYNC REQUEST", &[])?,
     };
     let answer = one(server, "SYNC $1", &[Value::Text(request)])?;
-    device.execute("SYNC APPLY $1", &[Value::Text(answer)])?;
+    let mut tag = device
+        .execute("SYNC APPLY $1", &[Value::Text(answer)])?
+        .command;
+    while tag == "SYNC APPLY MORE" {
+        let request = one(device, "SYNC REQUEST", &[])?;
+        let answer = one(server, "SYNC $1", &[Value::Text(request)])?;
+        tag = device
+            .execute("SYNC APPLY $1", &[Value::Text(answer)])?
+            .command;
+    }
     Ok(())
 }
 

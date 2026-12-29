@@ -967,6 +967,25 @@ test("sync: a device in the process and a server", { skip: !embedded && "the dev
   }
 });
 
+test("sync: one round takes a copy in parts", { skip: !embedded && "the device is a database in the process" }, async () => {
+  const server = await connect(options);
+  const device = await connectTo(":memory:");
+  try {
+    const t = table();
+    await server.query(`CREATE TABLE ${t} (id INT PRIMARY KEY)`);
+    await server.query(`INSERT INTO ${t} SELECT g FROM generate_series(1, 20) g`);
+    // (Parts of a few rows, for tests: else a shape past 100,000 is.)
+    await server.query("SET sync_changes = 'parts'");
+    await device.query(`SYNC SHAPE s AS SELECT * FROM ${t}`);
+    await device.sync(server);
+    assert.deepEqual((await device.query(`SELECT count(*)::int, max(id) FROM ${t}`)).rows, [[20, 20]]);
+    assert.deepEqual((await device.query("SELECT whole FROM nc_catalog.sync_shapes")).rows, [[true]]);
+  } finally {
+    await device.close();
+    await server.close();
+  }
+});
+
 test("a target settles or refuses", { skip: url !== undefined && "over TCP to one server" }, async () => {
   await assert.rejects(connect({ ...options, target: "replica" }), (e: NucleusError) => e.message.includes("is a primary"));
   const p = await connect({ ...options, target: "prefer-replica" });

@@ -29,8 +29,9 @@ use crate::error::{Error, Result};
 use crate::live::{Context, RowwisePlans};
 
 /// The setting that chooses: `auto`, or `whole` (always the whole shape);
-/// `keys`, for tests: `55000` where a device's position is not answered
-/// from the keys.
+/// for tests also `keys`: `55000` where a device's position is not
+/// answered from the keys, and `parts`: every shape that may be is copied
+/// in parts, of a few rows.
 pub(crate) const SETTING: &str = "sync_changes";
 
 /// The shapes a session follows, by their query's text.
@@ -39,6 +40,11 @@ pub(crate) struct Rounds {
     by_query: HashMap<String, Followed>,
     /// `keys`: nothing but them.
     only: bool,
+    /// `parts`: a shape in parts, small ones, whatever its size.
+    pub(crate) small: bool,
+    /// On a device: the server that answered this session last takes a
+    /// write's changed columns alone.
+    pub(crate) takes_changed: bool,
 }
 
 struct Followed {
@@ -96,7 +102,8 @@ impl Rounds {
             None => crate::dbsettings::get(&*txn, SETTING)?,
         };
         self.only = how.eq_ignore_ascii_case("keys");
-        if !self.only && !choice(&how)?.eq("auto") {
+        self.small = how.eq_ignore_ascii_case("parts");
+        if !self.only && !self.small && !choice(&how)?.eq("auto") {
             self.by_query.clear();
             return Ok(());
         }
@@ -126,8 +133,10 @@ impl Rounds {
     }
 
     /// The rows of `s` that may differ from the device's: those written
-    /// since its position, and those of its own `writes` (answered with
-    /// their rows).  `None`: the whole is to be compared.
+    /// since its position (up to the key `upto`, if it holds no more), and
+    /// those of its own `writes` (answered with their rows).  `None`: the
+    /// whole is to be compared.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn written(
         &mut self,
         cx: &Context<'_>,
@@ -136,8 +145,9 @@ impl Rounds {
         t: &Table,
         bound: &Bound,
         writes: &[Write],
+        upto: Option<&[u8]>,
     ) -> Result<Option<Compared>> {
-        let r = self.written_rows(cx, s, now, t, bound, writes)?;
+        let r = self.written_rows(cx, s, now, t, bound, writes, upto)?;
         if r.is_none() && self.only && s.position.is_some() {
             return Err(Error::prerequisite(format!(
                 "SYNC: shape \"{}\"'s changes are not known by their keys",
@@ -147,6 +157,7 @@ impl Rounds {
         Ok(r)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn written_rows(
         &mut self,
         cx: &Context<'_>,
@@ -155,6 +166,7 @@ impl Rounds {
         t: &Table,
         bound: &Bound,
         writes: &[Write],
+        upto: Option<&[u8]>,
     ) -> Result<Option<Compared>> {
         let (Some(position), Some(f)) = (s.position, self.by_query.get_mut(&s.query)) else {
             return Ok(None);
@@ -175,6 +187,9 @@ impl Rounds {
             Err(e) => return Err(e.into()),
         };
         let mut keys = f.keys.clone();
+        if let Some(upto) = upto {
+            keys.retain(|k| k.as_slice() <= upto);
+        }
         for w in writes.iter().filter(|w| w.table == s.table) {
             // (One that is no key of the table was refused.)
             if let Ok(k) = super::key_values(now, t, w) {
@@ -193,6 +208,9 @@ impl Rounds {
             past: Some(read(&*past)?),
             ranges: plans.ranges(),
             by_keys: true,
+            own: None,
+            part: Vec::new(),
+            upto: None,
         }))
     }
 
@@ -214,12 +232,16 @@ impl Rounds {
 }
 
 /// A shape's plan over its table's rows, where each is its own answer.
-fn rowwise(bound: &Bound, txn: &dyn KvTxn) -> Option<RowwisePlans> {
+pub(crate) fn rowwise(bound: &Bound, txn: &dyn KvTxn) -> Option<RowwisePlans> {
     let plan = crate::optimizer::optimize(bound.plan.clone(), txn);
     RowwisePlans::of(&plan).filter(RowwisePlans::alone)
 }
 
-fn plans_of(cx: &Context<'_>, s: &Shape, txn: &dyn KvTxn) -> Result<Option<RowwisePlans>> {
+pub(crate) fn plans_of(
+    cx: &Context<'_>,
+    s: &Shape,
+    txn: &dyn KvTxn,
+) -> Result<Option<RowwisePlans>> {
     let Statement::Query(q) = &s.stmt else {
         return Ok(None);
     };
@@ -227,7 +249,7 @@ fn plans_of(cx: &Context<'_>, s: &Shape, txn: &dyn KvTxn) -> Result<Option<Rowwi
     Ok(rowwise(&bound, txn))
 }
 
-fn columns_of(bound: &Bound) -> Vec<crate::session::OutColumn> {
+pub(crate) fn columns_of(bound: &Bound) -> Vec<crate::session::OutColumn> {
     crate::session::columns_of(bound.scope.cols.iter().map(|c| (c.name.clone(), c.ty)))
 }
 

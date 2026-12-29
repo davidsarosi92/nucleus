@@ -782,10 +782,18 @@ class Client {
   /// One round of sync (nucleus DOCS.md §8.48), this client the device and
   /// [server] the server.  With [waitMs], a server with nothing to send
   /// waits up to that long for a change.
+  ///
+  /// A large shape's first copy comes in parts: then this is as many
+  /// exchanges as it takes, each part kept as it comes.
   Future<void> sync(Client server, {int? waitMs}) async {
-    final request = await _textValue(waitMs == null ? 'SYNC REQUEST' : 'SYNC REQUEST WAIT ${max(0, waitMs)}');
-    final answer = await server._textValue(r'SYNC $1', [request]);
-    await query(r'SYNC APPLY $1', [answer]);
+    var ask = waitMs == null ? 'SYNC REQUEST' : 'SYNC REQUEST WAIT ${max(0, waitMs)}';
+    while (true) {
+      final request = await _textValue(ask);
+      final answer = await server._textValue(r'SYNC $1', [request]);
+      final r = await query(r'SYNC APPLY $1', [answer]);
+      if (r.command != 'SYNC APPLY MORE') return;
+      ask = 'SYNC REQUEST';
+    }
   }
 
   /// Rounds of [sync] until this device has nothing left to send (at most

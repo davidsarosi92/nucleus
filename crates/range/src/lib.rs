@@ -392,6 +392,9 @@ impl Kv for Ranged {
     fn history_time(&self) -> Duration {
         self.inner.history_time()
     }
+    fn keeps_history(&self) -> bool {
+        self.inner.keeps_history()
+    }
     fn newest(&self) -> Option<Timestamp> {
         self.inner.newest()
     }

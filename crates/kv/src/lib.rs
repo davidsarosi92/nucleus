@@ -525,6 +525,12 @@ pub trait Kv: Send + Sync {
         Duration::ZERO
     }
 
+    /// Whether snapshots stay readable after commits past them
+    /// ([`Options::history`], [`Options::history_time`]).  The default: yes.
+    fn keeps_history(&self) -> bool {
+        true
+    }
+
     /// The newest snapshot: that of the last commit.  The default: none
     /// known.
     fn newest(&self) -> Option<Timestamp> {
@@ -2266,6 +2272,10 @@ impl Kv for Database {
 
     fn history_time(&self) -> Duration {
         Duration::from_micros(self.engine.history_time())
+    }
+
+    fn keeps_history(&self) -> bool {
+        self.engine.keeps_history()
     }
 
     fn newest(&self) -> Option<Timestamp> {
