@@ -16,6 +16,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
   PostgreSQL does: each routine under way, and the SQL that called it (gh
   #84).  An error's context names functions in SQL too (`SQL function "f"
   statement 2`), and `PERFORM`'s statement as a `SELECT`.
+- `nucleus_db` 0.1.7 and `nucleus_graphql` 0.1.1 on pub.dev have an example
+  each, and their sources are formatted (160 of 160 points, from 140).
 
 ## 0.5.2 — 2026-12-28 (preview)
 

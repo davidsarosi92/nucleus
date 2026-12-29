@@ -49,14 +49,14 @@ class NucleusStore extends Store {
     void Function(Object error, StackTrace stack)? onError,
   }) async {
     final limited = maxBytes != null || maxEntries != null || maxAge != null;
-    return NucleusStore(await boxes.memoryBox(
-      name,
-      limits: limited
-          ? BoxLimits(maxBytes: maxBytes, maxEntries: maxEntries, maxAge: maxAge, keep: isRoot)
-          : null,
-      copy: copy,
-      onError: onError ?? (_, _) {},
-    ));
+    return NucleusStore(
+      await boxes.memoryBox(
+        name,
+        limits: limited ? BoxLimits(maxBytes: maxBytes, maxEntries: maxEntries, maxAge: maxAge, keep: isRoot) : null,
+        copy: copy,
+        onError: onError ?? (_, _) {},
+      ),
+    );
   }
 
   @override

@@ -55,8 +55,7 @@ class _Engine {
   int _next = 1;
   final Map<int, Completer<JSAny?>> _waiting = {};
 
-  _Engine(String worker, String? wasm, String? pool)
-      : _w = _Worker(worker.toJS, _object({'type': 'module'.toJS})) {
+  _Engine(String worker, String? wasm, String? pool) : _w = _Worker(worker.toJS, _object({'type': 'module'.toJS})) {
     _w.onmessage = ((JSObject ev) {
       final d = ev['data'] as JSObject;
       final c = _waiting.remove((d['id'] as JSNumber).toDartInt);
@@ -74,9 +73,11 @@ class _Engine {
       }
       _waiting.clear();
     }).toJS;
-    unawaited(call('init', [
-      _object({'wasm': wasm?.toJS, 'pool': pool?.toJS})
-    ]).catchError((_) => null));
+    unawaited(
+      call('init', [
+        _object({'wasm': wasm?.toJS, 'pool': pool?.toJS}),
+      ]).catchError((_) => null),
+    );
   }
 
   Future<JSAny?> call(String op, List<JSAny?> args) {
@@ -106,7 +107,13 @@ class Database {
   /// `nucleus/dist/worker.js`, where setup_web puts it), [wasm] the engine
   /// (default: `wasm/nucleus.wasm` beside the worker), [pool] the OPFS
   /// directory databases are kept in (default `.nucleus`).
-  static Future<Database> open([String path = ':memory:', String options = '', String? worker, String? wasm, String? pool]) async {
+  static Future<Database> open([
+    String path = ':memory:',
+    String options = '',
+    String? worker,
+    String? wasm,
+    String? pool,
+  ]) async {
     final e = _engine(worker ?? 'nucleus/dist/worker.js', wasm, pool);
     final db = await e.call('open', [path.toJS, options.toJS]);
     return Database._(path, e, (db as JSNumber).toDartInt);
@@ -115,7 +122,11 @@ class Database {
   bool get isOpen => _db != null;
 
   /// A new session, as [user] (who it runs as: there is no login).
-  Future<Client> connect({String user = 'nucleus', String database = 'nucleus', String clientName = 'nucleus-dart'}) async {
+  Future<Client> connect({
+    String user = 'nucleus',
+    String database = 'nucleus',
+    String clientName = 'nucleus-dart',
+  }) async {
     final db = _db;
     if (db == null) throw NucleusError('the database is closed', '08003');
     final x = (await _e.call('session', [db.toJS]) as JSNumber).toDartInt;
@@ -292,10 +303,13 @@ Future<Transport> _openWebSocket(String url, Duration timeout) async {
   ws.onerror = ((JSObject _) {
     if (!opened.isCompleted) opened.completeError(NucleusError('cannot connect to $url', '08001'));
   }).toJS;
-  await opened.future.timeout(timeout, onTimeout: () {
-    ws.close();
-    throw NucleusError('cannot connect to $url: timed out', '08001');
-  });
+  await opened.future.timeout(
+    timeout,
+    onTimeout: () {
+      ws.close();
+      throw NucleusError('cannot connect to $url: timed out', '08001');
+    },
+  );
   return _WebSocketTransport(ws, url.startsWith('wss:'));
 }
 

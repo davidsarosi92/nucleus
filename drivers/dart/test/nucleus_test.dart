@@ -51,20 +51,24 @@ void _all() {
   vm();
 }
 
-
-Uint8List _hex(String s) => Uint8List.fromList([for (var i = 0; i < s.length; i += 2) int.parse(s.substring(i, i + 2), radix: 16)]);
+Uint8List _hex(String s) =>
+    Uint8List.fromList([for (var i = 0; i < s.length; i += 2) int.parse(s.substring(i, i + 2), radix: 16)]);
 String _toHex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
 
 void vm() {
-  final loginSkip = embedded ? 'a database in the process has no login' : url != null ? 'over the URL given' : null;
+  final loginSkip = embedded
+      ? 'a database in the process has no login'
+      : url != null
+      ? 'over the URL given'
+      : null;
   final tlsCa = env['NUCLEUS_TLS_CA'];
 
   // The pool: of the server's connections, or of a database it opens.
   Future<Pool> pool({int maxSize = 10, Duration timeout = const Duration(seconds: 5)}) => embedded
       ? Pool.open(':memory:', maxSize: maxSize, timeout: timeout)
       : url != null
-          ? Pool.open(url!, options: options, maxSize: maxSize, timeout: timeout)
-          : Future.value(Pool(() => connect(options), maxSize: maxSize, timeout: timeout));
+      ? Pool.open(url!, options: options, maxSize: maxSize, timeout: timeout)
+      : Future.value(Pool(() => connect(options), maxSize: maxSize, timeout: timeout));
 
   test('another database of the server', () async {
     final here = await connect(options);
@@ -107,10 +111,13 @@ void vm() {
     final t = 'dpool_${DateTime.now().microsecondsSinceEpoch}';
     await p.query('CREATE TABLE $t (id int PRIMARY KEY)');
     await p.transaction((c) => c.query('INSERT INTO $t VALUES (1)'));
-    await fails(null, () => p.transaction((c) async {
-          await c.query('INSERT INTO $t VALUES (2)');
-          throw StateError('no');
-        }));
+    await fails(
+      null,
+      () => p.transaction((c) async {
+        await c.query('INSERT INTO $t VALUES (2)');
+        throw StateError('no');
+      }),
+    );
     eq((await p.query('SELECT count(*) FROM $t')).rows[0][0], 1);
     await p.query('DROP TABLE $t');
     await p.close();
@@ -155,16 +162,15 @@ void vm() {
 
   test("the encrypted columns' vectors", () async {
     final script = File.fromUri(Platform.script).parent;
-    final path = env['NUCLEUS_VECTORS'] ??
+    final path =
+        env['NUCLEUS_VECTORS'] ??
         [
           '${script.parent.path}/encrypted-columns.txt',
           '${script.parent.parent.path}/encrypted-columns.txt',
         ].firstWhere((p) => File(p).existsSync());
-    final lines = File(path)
-        .readAsLinesSync()
-        .where((l) => l.isNotEmpty && !l.startsWith('#'))
-        .map((l) => l.split(' '))
-        .toList();
+    final lines = File(
+      path,
+    ).readAsLinesSync().where((l) => l.isNotEmpty && !l.startsWith('#')).map((l) => l.split(' ')).toList();
     final master = _hex(lines[0][1]);
     for (final [name, kind, raw, nonce, sealed, index] in lines.skip(1)) {
       final value = raw == '-' ? '' : raw;
@@ -210,8 +216,10 @@ void vm() {
 
   test('token', () async {
     final db = await connect(options.copyWith(user: '', token: env['NUCLEUS_TOKEN']));
-    eq((await db.query("SELECT current_user, current_setting('nucleus.claims.tenant')")).rows[0].values,
-        ['drivers_oidc', 'acme']);
+    eq((await db.query("SELECT current_user, current_setting('nucleus.claims.tenant')")).rows[0].values, [
+      'drivers_oidc',
+      'acme',
+    ]);
     await db.close();
     await fails('28000', () => connect(options.copyWith(token: 'not.a.token')));
   }, skip: loginSkip ?? (env['NUCLEUS_TOKEN'] == null ? 'the server has no issuer' : null));
@@ -227,8 +235,14 @@ void vm() {
     await fails(null, () => connect(options.copyWith(tls: true)));
     // A client certificate naming the user stands in for its password.
     if (env['NUCLEUS_TLS_CERT'] != null) {
-      final byCert = await connect(options.copyWith(
-          tlsCa: tlsCa, tlsCert: env['NUCLEUS_TLS_CERT'], tlsKey: env['NUCLEUS_TLS_KEY'], password: 'wrong'));
+      final byCert = await connect(
+        options.copyWith(
+          tlsCa: tlsCa,
+          tlsCert: env['NUCLEUS_TLS_CERT'],
+          tlsKey: env['NUCLEUS_TLS_KEY'],
+          password: 'wrong',
+        ),
+      );
       eq((await byCert.query('SELECT current_user')).rows[0][0], 'nucleus');
       await byCert.close();
     }
@@ -243,46 +257,63 @@ void vm() {
     check(e!.message.contains('TLS is not offered'), 'TLS refused on a socket');
   }, skip: loginSkip ?? (env['NUCLEUS_SOCKET'] == null || Platform.isWindows ? 'the server has no socket' : null));
 
-  test('a WebSocket', () async {
-    final db = await connect(options.copyWith(webSocket: env['NUCLEUS_WS']));
-    eq((await db.query(r'SELECT $1::text', ['over a websocket'])).rows[0][0], 'over a websocket');
-    eq((await (await db.cursor('SELECT * FROM generate_series(1, 3000)', const [], 100)).all()).length, 3000);
-    await db.close();
-  }, skip: url != null ? 'over the URL given' : env['NUCLEUS_WS'] == null ? 'the server has no web front end' : null);
+  test(
+    'a WebSocket',
+    () async {
+      final db = await connect(options.copyWith(webSocket: env['NUCLEUS_WS']));
+      eq((await db.query(r'SELECT $1::text', ['over a websocket'])).rows[0][0], 'over a websocket');
+      eq((await (await db.cursor('SELECT * FROM generate_series(1, 3000)', const [], 100)).all()).length, 3000);
+      await db.close();
+    },
+    skip: url != null
+        ? 'over the URL given'
+        : env['NUCLEUS_WS'] == null
+        ? 'the server has no web front end'
+        : null,
+  );
 
-  test('sync: a device in the process and a server', () async {
-    final server = await connect(options);
-    final device = await connectTo(':memory:');
-    try {
-      final t = table();
-      // A key past 2^53: the request and the answer go as text.
-      const big = 4611686018427387905;
-      await server.query('CREATE TABLE $t (id BIGINT PRIMARY KEY, title TEXT, done BOOLEAN)');
-      await server.query("INSERT INTO $t VALUES (\$1, 'milk', false), (2, 'eggs', false)", [big]);
-      await device.query('SYNC SHAPE s AS SELECT * FROM $t');
-      await device.sync(server);
-      eq([for (final r in (await device.query('SELECT * FROM $t ORDER BY id')).rows) r.values], [
-        [2, 'eggs', false],
-        [big, 'milk', false]
-      ]);
-      // Offline on both sides; the server's write wins the row both changed.
-      await device.query('UPDATE $t SET done = true WHERE id = \$1', [big]);
-      await device.query("UPDATE $t SET title = 'mine' WHERE id = 2");
-      await server.query("UPDATE $t SET title = 'theirs' WHERE id = 2");
-      eq(await device.syncPending(), 2);
-      eq(await device.syncSettle(server), true);
-      final want = [
-        [2, 'theirs', false],
-        [big, 'milk', true]
-      ];
-      eq([for (final r in (await server.query('SELECT * FROM $t ORDER BY id')).rows) r.values], want);
-      eq([for (final r in (await device.query('SELECT * FROM $t ORDER BY id')).rows) r.values], want);
-      eq([for (final r in (await device.query('SELECT code FROM nc_sync_refused')).rows) r[0]], ['23N01']);
-    } finally {
-      await device.close();
-      await server.close();
-    }
-  }, skip: !embedded || env['NUCLEUS_PORT'] == null ? 'the device is a database in the process, the server a server' : null);
+  test(
+    'sync: a device in the process and a server',
+    () async {
+      final server = await connect(options);
+      final device = await connectTo(':memory:');
+      try {
+        final t = table();
+        // A key past 2^53: the request and the answer go as text.
+        const big = 4611686018427387905;
+        await server.query('CREATE TABLE $t (id BIGINT PRIMARY KEY, title TEXT, done BOOLEAN)');
+        await server.query("INSERT INTO $t VALUES (\$1, 'milk', false), (2, 'eggs', false)", [big]);
+        await device.query('SYNC SHAPE s AS SELECT * FROM $t');
+        await device.sync(server);
+        eq(
+          [for (final r in (await device.query('SELECT * FROM $t ORDER BY id')).rows) r.values],
+          [
+            [2, 'eggs', false],
+            [big, 'milk', false],
+          ],
+        );
+        // Offline on both sides; the server's write wins the row both changed.
+        await device.query('UPDATE $t SET done = true WHERE id = \$1', [big]);
+        await device.query("UPDATE $t SET title = 'mine' WHERE id = 2");
+        await server.query("UPDATE $t SET title = 'theirs' WHERE id = 2");
+        eq(await device.syncPending(), 2);
+        eq(await device.syncSettle(server), true);
+        final want = [
+          [2, 'theirs', false],
+          [big, 'milk', true],
+        ];
+        eq([for (final r in (await server.query('SELECT * FROM $t ORDER BY id')).rows) r.values], want);
+        eq([for (final r in (await device.query('SELECT * FROM $t ORDER BY id')).rows) r.values], want);
+        eq([for (final r in (await device.query('SELECT code FROM nc_sync_refused')).rows) r[0]], ['23N01']);
+      } finally {
+        await device.close();
+        await server.close();
+      }
+    },
+    skip: !embedded || env['NUCLEUS_PORT'] == null
+        ? 'the device is a database in the process, the server a server'
+        : null,
+  );
 
   test('a database in memory, and one on files', () async {
     final a = await connectTo(':memory:');
@@ -301,10 +332,9 @@ void vm() {
       final c2 = await db.connect();
       eq((await c2.query('SELECT n FROM kept')).rows[0][0], 7);
       // A checkpoint, sessions open, lets go of the log.
-      int log() => Directory('${dir.path}/wal')
-          .listSync(recursive: true)
-          .whereType<File>()
-          .fold(0, (n, f) => n + f.lengthSync());
+      int log() => Directory(
+        '${dir.path}/wal',
+      ).listSync(recursive: true).whereType<File>().fold(0, (n, f) => n + f.lengthSync());
       await c1.query("INSERT INTO kept SELECT 7 FROM generate_series(1, 200000)");
       final before = log();
       await db.checkpoint();

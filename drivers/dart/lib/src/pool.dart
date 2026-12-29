@@ -87,14 +87,15 @@ class Pool {
   /// A database the pool opened, closed with it.
   Database? _owned;
 
-  Pool(Future<Client> Function() connect,
-      {this.minSize = 0,
-      this.maxSize = 10,
-      this.timeout = const Duration(seconds: 30),
-      this.maxLifetime = const Duration(hours: 1),
-      this.maxIdle = const Duration(minutes: 10),
-      this.reset = true})
-      : _make = connect {
+  Pool(
+    Future<Client> Function() connect, {
+    this.minSize = 0,
+    this.maxSize = 10,
+    this.timeout = const Duration(seconds: 30),
+    this.maxLifetime = const Duration(hours: 1),
+    this.maxIdle = const Duration(minutes: 10),
+    this.reset = true,
+  }) : _make = connect {
     if (maxSize < 1 || minSize < 0 || minSize > maxSize) {
       throw ArgumentError('a pool needs 0 <= minSize <= maxSize and maxSize >= 1');
     }
@@ -105,14 +106,16 @@ class Pool {
   /// server's `nucleus://…` (or `ws://…`), or `file:…` / `:memory:` — a
   /// database opened once for the pool (closed with it), each connection
   /// a session of it.
-  static Future<Pool> open(String target,
-      {ConnectOptions options = const ConnectOptions(),
-      int minSize = 0,
-      int maxSize = 10,
-      Duration timeout = const Duration(seconds: 30),
-      Duration? maxLifetime = const Duration(hours: 1),
-      Duration? maxIdle = const Duration(minutes: 10),
-      bool reset = true}) async {
+  static Future<Pool> open(
+    String target, {
+    ConnectOptions options = const ConnectOptions(),
+    int minSize = 0,
+    int maxSize = 10,
+    Duration timeout = const Duration(seconds: 30),
+    Duration? maxLifetime = const Duration(hours: 1),
+    Duration? maxIdle = const Duration(minutes: 10),
+    bool reset = true,
+  }) async {
     final t = parseTarget(target, options);
     Database? db;
     Future<Client> Function() make;
@@ -123,14 +126,15 @@ class Pool {
     } else {
       make = () => connect(t as ConnectOptions);
     }
-    return Pool(make,
-        minSize: minSize,
-        maxSize: maxSize,
-        timeout: timeout,
-        maxLifetime: maxLifetime,
-        maxIdle: maxIdle,
-        reset: reset)
-      .._owned = db;
+    return Pool(
+      make,
+      minSize: minSize,
+      maxSize: maxSize,
+      timeout: timeout,
+      maxLifetime: maxLifetime,
+      maxIdle: maxIdle,
+      reset: reset,
+    ).._owned = db;
   }
 
   // --- lending ---------------------------------------------------------------
@@ -177,8 +181,10 @@ class Pool {
       }
       final left = deadline - now;
       if (left <= Duration.zero) {
-        throw PoolTimeout('no connection came free within ${limit.inMilliseconds} ms '
-            '($maxSize lent; raise maxSize, or give them back sooner)');
+        throw PoolTimeout(
+          'no connection came free within ${limit.inMilliseconds} ms '
+          '($maxSize lent; raise maxSize, or give them back sooner)',
+        );
       }
       await _wait(left);
     }
@@ -209,8 +215,7 @@ class Pool {
   // --- for a statement, a transaction, a function ------------------------------
 
   /// [Client.query] on a connection lent for that statement.
-  Future<Result> query(String sql, [List<Object?> params = const []]) =>
-      connection((c) => c.query(sql, params));
+  Future<Result> query(String sql, [List<Object?> params = const []]) => connection((c) => c.query(sql, params));
 
   /// [Client.queryAll] on a connection lent for those statements.
   Future<List<Result>> queryAll(String sql, [List<Object?> params = const []]) =>
@@ -229,29 +234,27 @@ class Pool {
 
   /// [fn] with a connection in a transaction block: committed when it
   /// returns, rolled back if it throws, then given back (transaction mode).
-  Future<T> transaction<T>(Future<T> Function(Client c) fn, {Duration? wait}) =>
-      connection((c) async {
-        await c.query('BEGIN');
-        T value;
+  Future<T> transaction<T>(Future<T> Function(Client c) fn, {Duration? wait}) => connection((c) async {
+    await c.query('BEGIN');
+    T value;
+    try {
+      value = await fn(c);
+    } catch (_) {
+      if (c.status != TransactionStatus.idle && !c.isClosed) {
         try {
-          value = await fn(c);
-        } catch (_) {
-          if (c.status != TransactionStatus.idle && !c.isClosed) {
-            try {
-              await c.query('ROLLBACK');
-            } catch (_) {}
-          }
-          rethrow;
-        }
-        if (c.status != TransactionStatus.idle) await c.query('COMMIT');
-        return value;
-      }, wait: wait);
+          await c.query('ROLLBACK');
+        } catch (_) {}
+      }
+      rethrow;
+    }
+    if (c.status != TransactionStatus.idle) await c.query('COMMIT');
+    return value;
+  }, wait: wait);
 
   // --- the pool itself -----------------------------------------------------------
 
   /// `size` (open or being made), `idle`, `lent`, `waiting`.
-  Map<String, int> stats() =>
-      {'size': _size, 'idle': _idle.length, 'lent': _lent.length, 'waiting': _waiters.length};
+  Map<String, int> stats() => {'size': _size, 'idle': _idle.length, 'lent': _lent.length, 'waiting': _waiters.length};
 
   /// Closes the idle connections now and each lent one when it is given
   /// back; [acquire] throws [PoolClosed] from then on.

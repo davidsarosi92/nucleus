@@ -641,33 +641,37 @@ void common() {
     eq(SparseVector.of({3: 2.0, 0: 1.0, 5: 0}, 10).toString(), '{1:1,4:2}/10');
   });
 
-  dbTest('a statement is cancelled, and that one alone', (db) async {
-    const long = 'SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1';
-    final running = CancelToken();
-    final stopped = Future.delayed(const Duration(milliseconds: 200), running.cancel);
-    await fails('57014', () => db.query(long, const [], running));
-    eq(await stopped, true);
-    eq((await db.query('SELECT 1')).rows.length, 1);
-    // One that waits its turn is not sent; those around it run.
-    final waiting = CancelToken();
-    final before = db.query('SELECT 1');
-    final refused = fails('57014', () => db.query('SELECT 2', const [], waiting));
-    final after = db.query('SELECT 3');
-    eq(await waiting.cancel(), true);
-    await refused;
-    eq((await before).rows.length + (await after).rows.length, 2);
-    // Late: nothing, not the statement that runs then.
-    final late = CancelToken();
-    await db.query('SELECT 1', const [], late);
-    final next = db.query('SELECT count(*) FROM generate_series(1, 1000) a, generate_series(1, 1000) b');
-    eq(await late.cancel(), false);
-    eq((await next).rows[0][0], 1000000);
-  },
-      skip: stepped
-          ? 'a statement in a page runs on its own thread'
-          : noCancel
-              ? 'a server from before protocol 17'
-              : null);
+  dbTest(
+    'a statement is cancelled, and that one alone',
+    (db) async {
+      const long =
+          'SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1';
+      final running = CancelToken();
+      final stopped = Future.delayed(const Duration(milliseconds: 200), running.cancel);
+      await fails('57014', () => db.query(long, const [], running));
+      eq(await stopped, true);
+      eq((await db.query('SELECT 1')).rows.length, 1);
+      // One that waits its turn is not sent; those around it run.
+      final waiting = CancelToken();
+      final before = db.query('SELECT 1');
+      final refused = fails('57014', () => db.query('SELECT 2', const [], waiting));
+      final after = db.query('SELECT 3');
+      eq(await waiting.cancel(), true);
+      await refused;
+      eq((await before).rows.length + (await after).rows.length, 2);
+      // Late: nothing, not the statement that runs then.
+      final late = CancelToken();
+      await db.query('SELECT 1', const [], late);
+      final next = db.query('SELECT count(*) FROM generate_series(1, 1000) a, generate_series(1, 1000) b');
+      eq(await late.cancel(), false);
+      eq((await next).rows[0][0], 1000000);
+    },
+    skip: stepped
+        ? 'a statement in a page runs on its own thread'
+        : noCancel
+        ? 'a server from before protocol 17'
+        : null,
+  );
 
   dbTest("a subject's key", (admin) async {
     final name = table();
@@ -846,9 +850,9 @@ void common() {
     }
     box.putAll({
       'a': {
-        'x': [1, 2]
+        'x': [1, 2],
       },
-      7: null
+      7: null,
     });
     box.delete('theme');
     eq(box.length, 3);
@@ -906,18 +910,18 @@ void common() {
     eq(again.toMap(), {'last': 'x', 'later': 3, 'own': 1});
     // Copied: a value in the hand is not the box's.
     final m = <String, dynamic>{
-      'a': <dynamic>[1]
+      'a': <dynamic>[1],
     };
     again.put('m', m);
     (m['a'] as List).add(2);
     ((again.get('m') as Map)['a'] as List).add(3);
     eq(again.get('m'), {
-      'a': [1]
+      'a': [1],
     });
     await store.close(); // (writes it)
     final s2 = BoxStore(await open(), open);
     eq(await (await s2.box<Object?>(name)).get('m'), {
-      'a': [1]
+      'a': [1],
     });
     await s2.deleteBox(name);
     await s2.close();
@@ -962,8 +966,16 @@ void common() {
     final store = BoxStore(await open(), open);
     for (final memory in [false, true]) {
       final name = table();
-      Future<(Future<void> Function(Object, Object?), Future<Object?> Function(Object), Future<List<Object>> Function(), Future<BoxStats> Function(), Future<void> Function())>
-          opened(BoxStore s, BoxLimits limits, [String? n]) async {
+      Future<
+        (
+          Future<void> Function(Object, Object?),
+          Future<Object?> Function(Object),
+          Future<List<Object>> Function(),
+          Future<BoxStats> Function(),
+          Future<void> Function(),
+        )
+      >
+      opened(BoxStore s, BoxLimits limits, [String? n]) async {
         if (memory) {
           final b = await s.memoryBox<Object?>(n ?? name, limits: limits);
           return (b.put, (Object k) async => b.get(k), () async => b.keys, () async => b.stats, b.flush);
@@ -1001,8 +1013,7 @@ void common() {
 
       // Bytes: an entry that can never fit is refused.
       final sized = table();
-      (put, get, keys, stats, flush) =
-          await opened(store, const BoxLimits(maxBytes: 1000, evict: Evict.oldest), sized);
+      (put, get, keys, stats, flush) = await opened(store, const BoxLimits(maxBytes: 1000, evict: Evict.oldest), sized);
       for (var i = 0; i < 20; i++) {
         await put(i, 'x' * 98); // (100 as json, and its key)
         await get(0);
@@ -1025,8 +1036,7 @@ void common() {
 
       // Too old: not read, then deleted.
       final aged = table();
-      (put, get, keys, stats, flush) =
-          await opened(store, const BoxLimits(maxAge: Duration(milliseconds: 600)), aged);
+      (put, get, keys, stats, flush) = await opened(store, const BoxLimits(maxAge: Duration(milliseconds: 600)), aged);
       await put('a', 1);
       eq(await get('a'), 1);
       await Future<void>.delayed(const Duration(milliseconds: 700));

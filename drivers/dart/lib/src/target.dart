@@ -57,7 +57,9 @@ Object parseTarget(String target, [ConnectOptions base = const ConnectOptions()]
     };
   }
   if (u.scheme != 'nucleus') {
-    return o.copyWith(webSocket: u.replace(userInfo: '', query: '').toString().replaceFirst(RegExp(r'\?$'), ''));
+    return o.copyWith(
+      webSocket: u.replace(userInfo: '', query: '').toString().replaceFirst(RegExp(r'\?$'), ''),
+    );
   }
   final db = u.path.replaceFirst('/', '');
   return o.copyWith(

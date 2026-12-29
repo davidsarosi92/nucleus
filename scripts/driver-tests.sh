@@ -207,10 +207,12 @@ for lang in "${langs[@]}"; do
       # its build hook's packages fetched when not in the cache.
       (cd "$root/drivers/dart" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
         && dart analyze --fatal-infos . >/dev/null \
+        && dart format -o none --set-exit-if-changed . >/dev/null \
         && dart run test/nucleus_test.dart)
       # The graphql package's store over it (its one dependency besides).
       (cd "$root/drivers/dart_graphql" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
         && dart analyze --fatal-infos . >/dev/null \
+        && dart format -o none --set-exit-if-changed . >/dev/null \
         && NUCLEUS_URL="nucleus://$NUCLEUS_HOST:$NUCLEUS_PORT/nucleus" dart run test/store_test.dart) ;;
     dart-embedded)
       # The Dart suite on a database in the process (PLAN.md §M14.36 DF2,
@@ -225,7 +227,10 @@ for lang in "${langs[@]}"; do
       printf 'name: dart_app\nenvironment:\n  sdk: ^3.10.0\ndependencies:\n  nucleus_db:\n    path: %s\nhooks:\n  user_defines:\n    nucleus_db:\n      library: %s\n' \
         "$root/drivers/dart" "$lib" >"$app/pubspec.yaml"
       printf "import '%s' as t;\nFuture<void> main() => t.main();\n" "$root/drivers/dart/test/nucleus_test.dart" >"$app/bin/main.dart"
-      (cd "$app" && dart pub get >/dev/null && NUCLEUS_URL="file:$work/dart-embedded" dart run bin/main.dart) ;;
+      (cd "$app" && dart pub get >/dev/null && NUCLEUS_URL="file:$work/dart-embedded" dart run bin/main.dart)
+      # The package's example, as its page on pub.dev shows it.
+      printf "import '%s' as e;\nFuture<void> main() => e.main();\n" "$root/drivers/dart/example/main.dart" >"$app/bin/example.dart"
+      (cd "$app" && dart run bin/example.dart) ;;
     swift)
       # The driver over the C driver; NucleusEmbedded too when its
       # XCFramework is built (drivers/swift/build-xcframework.sh).

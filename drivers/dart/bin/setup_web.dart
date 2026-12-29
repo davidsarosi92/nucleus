@@ -53,8 +53,10 @@ Map<String, Uint8List> _fromDir(String dir) {
   final files = <String, Uint8List>{};
   final dist = Directory('$dir/dist');
   if (!dist.existsSync() || !File('$dir/wasm/nucleus.wasm').existsSync()) {
-    stderr.writeln('setup_web: $dir has no dist/ or wasm/nucleus.wasm '
-        '(nucleus: drivers/js/wasm/build.sh, then npx tsc in drivers/js)');
+    stderr.writeln(
+      'setup_web: $dir has no dist/ or wasm/nucleus.wasm '
+      '(nucleus: drivers/js/wasm/build.sh, then npx tsc in drivers/js)',
+    );
     exit(1);
   }
   for (final f in dist.listSync().whereType<File>().where((f) => f.path.endsWith('.js'))) {
@@ -74,8 +76,10 @@ Future<Map<String, Uint8List>> _download() async {
   final root = await _packageRoot();
   final engines = File.fromUri(root.resolve('hook/engines.json'));
   if (!engines.existsSync()) {
-    stderr.writeln('setup_web: this copy of nucleus_db names no release (no hook/engines.json): '
-        'use --from <dir> with a build of your own');
+    stderr.writeln(
+      'setup_web: this copy of nucleus_db names no release (no hook/engines.json): '
+      'use --from <dir> with a build of your own',
+    );
     exit(1);
   }
   final e = jsonDecode(engines.readAsStringSync()) as Map<String, Object?>;
@@ -88,7 +92,7 @@ Future<Map<String, Uint8List>> _download() async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
   try {
     final url = Uri.parse('${e['url']}/$name');
-    for (var attempt = 1;; attempt++) {
+    for (var attempt = 1; ; attempt++) {
       try {
         final rs = await (await client.getUrl(url)).close().timeout(const Duration(minutes: 5));
         if (rs.statusCode != 200) throw HttpException('HTTP ${rs.statusCode}', uri: url);

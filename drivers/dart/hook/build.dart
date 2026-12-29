@@ -82,8 +82,10 @@ void main(List<String> args) async {
       final asset = 'nucleus_embedded-${engines['version']}-$target$ext';
       final sum = sums[asset];
       if (sum == null) {
-        say('no engine for $target in this release of the package: Database.open will say so '
-            '(hooks.user_defines.nucleus_db.library names one of your own)');
+        say(
+          'no engine for $target in this release of the package: Database.open will say so '
+          '(hooks.user_defines.nucleus_db.library names one of your own)',
+        );
         return;
       }
       final cached = File.fromUri(input.outputDirectoryShared.resolve('$sum/$fileName'));
@@ -102,12 +104,9 @@ void main(List<String> args) async {
       library = cached.uri;
     }
 
-    output.assets.code.add(CodeAsset(
-      package: input.packageName,
-      name: 'nucleus_embedded',
-      linkMode: DynamicLoadingBundled(),
-      file: library,
-    ));
+    output.assets.code.add(
+      CodeAsset(package: input.packageName, name: 'nucleus_embedded', linkMode: DynamicLoadingBundled(), file: library),
+    );
   });
 }
 
@@ -116,7 +115,7 @@ String _hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).jo
 Future<List<int>> _download(Uri from) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
   try {
-    for (var attempt = 1;; attempt++) {
+    for (var attempt = 1; ; attempt++) {
       try {
         final request = await client.getUrl(from);
         final response = await request.close().timeout(const Duration(minutes: 5));

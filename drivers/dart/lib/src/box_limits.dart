@@ -46,9 +46,9 @@ class BoxLimits {
   final double target;
 
   const BoxLimits({this.maxEntries, this.maxBytes, this.maxAge, this.evict = Evict.lru, this.keep, this.target = 0.9})
-      : assert(maxEntries == null || maxEntries > 0),
-        assert(maxBytes == null || maxBytes > 0),
-        assert(target > 0 && target <= 1);
+    : assert(maxEntries == null || maxEntries > 0),
+      assert(maxBytes == null || maxBytes > 0),
+      assert(target > 0 && target <= 1);
 }
 
 /// What a box holds, and what has left it since it was opened.
@@ -157,7 +157,7 @@ class Keeper {
     if (cut == null || _first == null || _first! > cut) return const [];
     final out = [
       for (final e in _entries.entries)
-        if (e.value.at <= cut) e.key
+        if (e.value.at <= cut) e.key,
     ];
     out.forEach(remove);
     _first = null;

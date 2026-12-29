@@ -67,7 +67,10 @@ class MemoryBox<V> {
     final db = await _client();
     if (follow) {
       // (Set up before the entries are read, so none is missed.)
-      _following = (await box.watching()).listen((e) => _seen(e.key), onError: (Object e, StackTrace s) => _failed(e, s));
+      _following = (await box.watching()).listen(
+        (e) => _seen(e.key),
+        onError: (Object e, StackTrace s) => _failed(e, s),
+      );
     }
     final keeper = _keeper;
     for (final e in await box._load(db, keeper)) {
@@ -176,8 +179,8 @@ class MemoryBox<V> {
 
   /// How many entries are changed in memory and not yet durable.
   int get unsaved => {
-        for (final w in [_unsaved, _writing, _waiting]) ...?w?.entries.keys
-      }.length;
+    for (final w in [_unsaved, _writing, _waiting]) ...?w?.entries.keys,
+  }.length;
 
   /// Completes once every write made so far is durable, those that failed
   /// before tried again: for when an app goes to the background.  Throws
@@ -198,14 +201,14 @@ class MemoryBox<V> {
 
   /// [flush], then the box is closed.  A write that fails leaves it open.
   Future<void> close() => _closing ??= () async {
-        try {
-          if (_closed) return;
-          await flush();
-          await _end();
-        } finally {
-          if (!_closed) _closing = null;
-        }
-      }();
+    try {
+      if (_closed) return;
+      await flush();
+      await _end();
+    } finally {
+      if (!_closed) _closing = null;
+    }
+  }();
 
   Future<void> _end() async {
     _closed = true;
@@ -309,7 +312,8 @@ class MemoryBox<V> {
         final now = await box._read(await _client(), keys);
         if (_touchedAll || _closed) continue;
         bool ours(Object k) =>
-            _touched.contains(k) || [_unsaved, _writing, _waiting].any((w) => w != null && (w.clear || w.entries.containsKey(k)));
+            _touched.contains(k) ||
+            [_unsaved, _writing, _waiting].any((w) => w != null && (w.clear || w.entries.containsKey(k)));
         for (final k in keys) {
           if (ours(k)) continue;
           final e = now[k];
@@ -333,7 +337,7 @@ class MemoryBox<V> {
 
 /// [v], json's, its maps and lists made anew.
 Object? _copyOf(Object? v) => switch (v) {
-      Map() => <String, dynamic>{for (final e in v.entries) e.key as String: _copyOf(e.value)},
-      List() => <dynamic>[for (final x in v) _copyOf(x)],
-      _ => v,
-    };
+  Map() => <String, dynamic>{for (final e in v.entries) e.key as String: _copyOf(e.value)},
+  List() => <dynamic>[for (final x in v) _copyOf(x)],
+  _ => v,
+};

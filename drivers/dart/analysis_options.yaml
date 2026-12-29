@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+formatter:
+  page_width: 120
+
+# Of `package:lints/core.yaml`, which pub.dev scores by: what the analyzer
+# does not ask for by itself.
+linter:
+  rules:
+    - unintended_html_in_doc_comment

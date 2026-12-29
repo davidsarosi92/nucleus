@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7 — unreleased (preview)
+
+- An example, `example/main.dart`; the sources formatted.
+
 ## 0.1.6 — 2026-12-28 (preview)
 
 - `BoxStore.memoryBox`: a box held in memory — `get`, `containsKey`,

@@ -63,8 +63,13 @@ Future<int> _run() async {
 }
 
 void main() {
-  globalContext['done'] = _run().then((n) => n.toJS, onError: (Object e, StackTrace s) {
-    log('FAIL  $e\n$s');
-    return 1.toJS;
-  }).toJS;
+  globalContext['done'] = _run()
+      .then(
+        (n) => n.toJS,
+        onError: (Object e, StackTrace s) {
+          log('FAIL  $e\n$s');
+          return 1.toJS;
+        },
+      )
+      .toJS;
 }

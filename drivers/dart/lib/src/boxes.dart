@@ -87,11 +87,13 @@ class BoxStore {
   ///   a [Map].
   ///
   /// Open already, the box is as it was opened.
-  Future<MemoryBox<V>> memoryBox<V>(String name,
-      {BoxLimits? limits,
-      void Function(Object error, StackTrace stack)? onError,
-      bool follow = false,
-      bool copy = false}) async {
+  Future<MemoryBox<V>> memoryBox<V>(
+    String name, {
+    BoxLimits? limits,
+    void Function(Object error, StackTrace stack)? onError,
+    bool follow = false,
+    bool copy = false,
+  }) async {
     final open = _memory[name] ??= () async {
       final box = MemoryBox<V>._(await _make<V>(name, null), limits == null ? null : Keeper(limits), copy, onError);
       try {
@@ -231,11 +233,12 @@ class Box<V> {
       _Stored(row[0]!, row[1] as V, row[2] as int, row[3] is int ? row[3] as int : Keeper.now());
 
   Future<Map<Object, _Stored<V>>> _read(Client db, List<Object> keys) async {
-    final sql = "SELECT _id, doc -> 'v', octet_length((doc -> 'v')::text) + octet_length(_id::text), doc -> 'at' "
+    final sql =
+        "SELECT _id, doc -> 'v', octet_length((doc -> 'v')::text) + octet_length(_id::text), doc -> 'at' "
         'FROM $_t WHERE _id = \$1';
     final out = <Object, _Stored<V>>{};
     for (final r in await db.pipeline([
-      for (final k in keys) Statement(sql, [_key(k)])
+      for (final k in keys) Statement(sql, [_key(k)]),
     ])) {
       if (r is NucleusError) throw r;
       for (final row in (r as Result).rows) {
@@ -271,7 +274,7 @@ class Box<V> {
     keeper.moved = false;
     await db.query('CREATE COLLECTION IF NOT EXISTS $_order');
     await db.query('INSERT INTO $_order $_upsert', [
-      Json({'_id': name, 'keys': List.of(keeper.order)})
+      Json({'_id': name, 'keys': List.of(keeper.order)}),
     ]);
   }
 
@@ -333,9 +336,8 @@ class Box<V> {
 
   /// The condition that an entry is not too old yet, its bound parameter
   /// [n] ([_cut]).
-  String _fresh(String before, [int n = 1]) => _keeper?.limits.maxAge == null
-      ? ''
-      : "$before (doc ->> 'at' IS NULL OR (doc ->> 'at')::bigint > \$$n::bigint)";
+  String _fresh(String before, [int n = 1]) =>
+      _keeper?.limits.maxAge == null ? '' : "$before (doc ->> 'at' IS NULL OR (doc ->> 'at')::bigint > \$$n::bigint)";
 
   List<Object?> get _cut => [?_keeper?.oldest];
 
@@ -357,20 +359,21 @@ class Box<V> {
   // -------------------------------------------------------------------------
 
   /// Puts [value] at [key] (replacing what was there).
-  Future<void> put(Object key, V value) => _keeper != null ? _change({key: value}, const []) : _db.query(
-        'INSERT INTO $_t (doc) VALUES (\$1) ON CONFLICT (_id) DO UPDATE SET doc = excluded.doc',
-        [Json({'_id': key, 'v': value})],
-      );
+  Future<void> put(Object key, V value) => _keeper != null
+      ? _change({key: value}, const [])
+      : _db.query('INSERT INTO $_t (doc) VALUES (\$1) ON CONFLICT (_id) DO UPDATE SET doc = excluded.doc', [
+          Json({'_id': key, 'v': value}),
+        ]);
 
   /// Puts every entry of [entries], all or none.
   Future<void> putAll(Map<Object, V> entries) async {
     if (_keeper != null) return _change(entries, const []);
-    await _db.executeMany(
-      'INSERT INTO $_t (doc) VALUES (\$1) ON CONFLICT (_id) DO UPDATE SET doc = excluded.doc',
-      [
-        for (final e in entries.entries) [Json({'_id': e.key, 'v': e.value})]
-      ],
-    );
+    await _db.executeMany('INSERT INTO $_t (doc) VALUES (\$1) ON CONFLICT (_id) DO UPDATE SET doc = excluded.doc', [
+      for (final e in entries.entries)
+        [
+          Json({'_id': e.key, 'v': e.value}),
+        ],
+    ]);
   }
 
   /// The value at [key], or [defaultValue].
@@ -385,31 +388,37 @@ class Box<V> {
       (await _db.query('SELECT 1 FROM $_t WHERE _id = \$1${_fresh(' AND', 2)}', [_key(key), ..._cut])).rows.isNotEmpty;
 
   /// Deletes the value at [key].
-  Future<void> delete(Object key) => _keeper != null ? _change(const {}, [key]) : _db.query('DELETE FROM $_t WHERE _id = \$1', [_key(key)]);
+  Future<void> delete(Object key) =>
+      _keeper != null ? _change(const {}, [key]) : _db.query('DELETE FROM $_t WHERE _id = \$1', [_key(key)]);
 
   /// Deletes the values at [keys].
   Future<void> deleteAll(Iterable<Object> keys) async {
     if (_keeper != null) return _change(const {}, keys);
     await _db.executeMany('DELETE FROM $_t WHERE _id = \$1', [
-      for (final k in keys) [_key(k)]
+      for (final k in keys) [_key(k)],
     ]);
   }
 
   /// The keys, in json values' order (texts before numbers).
-  Future<List<Object>> keys() async =>
-      [for (final r in (await _db.query('SELECT _id FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows) r[0]!];
+  Future<List<Object>> keys() async => [
+    for (final r in (await _db.query('SELECT _id FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows) r[0]!,
+  ];
 
   /// The values, in the keys' order.
-  Future<List<V>> values() async =>
-      [for (final r in (await _db.query('SELECT doc -> \'v\' FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows) r[0] as V];
+  Future<List<V>> values() async => [
+    for (final r in (await _db.query('SELECT doc -> \'v\' FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows)
+      r[0] as V,
+  ];
 
   /// The entries as a map.
   Future<Map<Object, V>> toMap() async => {
-        for (final r in (await _db.query('SELECT _id, doc -> \'v\' FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows) r[0]!: r[1] as V
-      };
+    for (final r in (await _db.query('SELECT _id, doc -> \'v\' FROM $_t${_fresh(' WHERE')} ORDER BY _id', _cut)).rows)
+      r[0]!: r[1] as V,
+  };
 
   /// How many entries.
-  Future<int> get length async => (await _db.query('SELECT count(*)::int FROM $_t${_fresh(' WHERE')}', _cut)).rows[0][0] as int;
+  Future<int> get length async =>
+      (await _db.query('SELECT count(*)::int FROM $_t${_fresh(' WHERE')}', _cut)).rows[0][0] as int;
 
   /// Deletes every entry; how many there were.
   Future<int> clear() async {
@@ -463,8 +472,9 @@ class _Watch {
       _box._store._watchers.add(c);
       final key = _key;
       final where = key == null ? '' : r' WHERE _id = $1';
-      final live = await c.subscribe(
-          'SELECT _id, doc -> \'v\' AS v FROM ${_box._t}$where', [if (key != null) Box._key(key)]);
+      final live = await c.subscribe('SELECT _id, doc -> \'v\' AS v FROM ${_box._t}$where', [
+        if (key != null) Box._key(key),
+      ]);
       ready.complete();
       while (!cancelled) {
         // In a page a wait holds the engine up: there, polled.

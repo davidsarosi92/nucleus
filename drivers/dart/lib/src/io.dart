@@ -56,7 +56,8 @@ class _WebSocketTransport implements Transport {
   _WebSocketTransport(this._ws, this._secure);
 
   @override
-  Stream<Uint8List> get input => _ws.where((m) => m is List<int>).map((m) => m is Uint8List ? m : Uint8List.fromList(m as List<int>));
+  Stream<Uint8List> get input =>
+      _ws.where((m) => m is List<int>).map((m) => m is Uint8List ? m : Uint8List.fromList(m as List<int>));
 
   @override
   void add(Uint8List bytes) => _ws.add(bytes);
@@ -91,18 +92,22 @@ Future<Client> connect([ConnectOptions options = const ConnectOptions()]) async 
     options.timeout,
     onTimeout: () => throw NucleusError('cannot connect to ${options.host}:${options.port}: timed out', '08001'),
   );
-  return Client.hello(transport, options, dial: () => _open(options).timeout(options.timeout)).timeout(options.timeout, onTimeout: () {
-    transport.destroy();
-    throw NucleusError('the server did not answer the login in time', '08001');
-  });
+  return Client.hello(transport, options, dial: () => _open(options).timeout(options.timeout)).timeout(
+    options.timeout,
+    onTimeout: () {
+      transport.destroy();
+      throw NucleusError('the server did not answer the login in time', '08001');
+    },
+  );
 }
 
 Future<Transport> _open(ConnectOptions o) async {
   final url = o.webSocket;
   if (url != null) {
-    final ws = await WebSocket.connect(url, protocols: const ['ncp']).catchError(
-      (Object e) => throw NucleusError('cannot connect to $url: $e', '08001'),
-    );
+    final ws = await WebSocket.connect(
+      url,
+      protocols: const ['ncp'],
+    ).catchError((Object e) => throw NucleusError('cannot connect to $url: $e', '08001'));
     return _WebSocketTransport(ws, url.startsWith('wss:'));
   }
   final local = o.host.startsWith('/');
@@ -139,8 +144,7 @@ Future<Transport> _open(ConnectOptions o) async {
 /// one), `nucleus://user:password@host:port/database` a server over TCP,
 /// `ws://…/ncp` or `wss://…/ncp` one over a WebSocket.  [options] gives
 /// what the string does not.
-Future<Client> connectTo(String target,
-    {ConnectOptions options = const ConnectOptions(), String? libraryPath}) async {
+Future<Client> connectTo(String target, {ConnectOptions options = const ConnectOptions(), String? libraryPath}) async {
   final t = parseTarget(target, options);
   if (t is FileTarget) {
     final db = await Database.open(t.path, t.options, libraryPath);

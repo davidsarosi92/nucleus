@@ -94,17 +94,17 @@ final class _Api {
   final _DeallocD dealloc;
 
   _Api(this.addresses)
-      : version = Pointer<NativeFunction<_Version>>.fromAddress(addresses[0]).asFunction(),
-        open = Pointer<NativeFunction<_OpenN>>.fromAddress(addresses[1]).asFunction(),
-        connect = Pointer<NativeFunction<_ConnectN>>.fromAddress(addresses[2]).asFunction(),
-        send = Pointer<NativeFunction<_SendN>>.fromAddress(addresses[3]).asFunction(),
-        recv = Pointer<NativeFunction<_RecvN>>.fromAddress(addresses[4]).asFunction(),
-        end = Pointer<NativeFunction<_EndN>>.fromAddress(addresses[5]).asFunction(),
-        disconnect = Pointer<NativeFunction<_EndN>>.fromAddress(addresses[6]).asFunction(),
-        close = Pointer<NativeFunction<_CloseN>>.fromAddress(addresses[7]).asFunction(),
-        freeError = Pointer<NativeFunction<_FreeErrorN>>.fromAddress(addresses[8]).asFunction(),
-        alloc = Pointer<NativeFunction<_AllocN>>.fromAddress(addresses[9]).asFunction(),
-        dealloc = Pointer<NativeFunction<_DeallocN>>.fromAddress(addresses[10]).asFunction();
+    : version = Pointer<NativeFunction<_Version>>.fromAddress(addresses[0]).asFunction(),
+      open = Pointer<NativeFunction<_OpenN>>.fromAddress(addresses[1]).asFunction(),
+      connect = Pointer<NativeFunction<_ConnectN>>.fromAddress(addresses[2]).asFunction(),
+      send = Pointer<NativeFunction<_SendN>>.fromAddress(addresses[3]).asFunction(),
+      recv = Pointer<NativeFunction<_RecvN>>.fromAddress(addresses[4]).asFunction(),
+      end = Pointer<NativeFunction<_EndN>>.fromAddress(addresses[5]).asFunction(),
+      disconnect = Pointer<NativeFunction<_EndN>>.fromAddress(addresses[6]).asFunction(),
+      close = Pointer<NativeFunction<_CloseN>>.fromAddress(addresses[7]).asFunction(),
+      freeError = Pointer<NativeFunction<_FreeErrorN>>.fromAddress(addresses[8]).asFunction(),
+      alloc = Pointer<NativeFunction<_AllocN>>.fromAddress(addresses[9]).asFunction(),
+      dealloc = Pointer<NativeFunction<_DeallocN>>.fromAddress(addresses[10]).asFunction();
 
   /// [s] as a NUL-terminated C string of the engine's memory; [use] it, then
   /// freed.
@@ -210,8 +210,8 @@ class Database {
 
   /// Opens it.  [options]: `"cache=64MB; sync=ordered|full; wal=minimal|full;
   /// history=1h; checkpoint=16MB; upgrade=auto|hold;
-  /// upgrade-backup=on|off|<dir>"`.  `checkpoint` is how much log is kept
-  /// on disk before it is let go of: 16MB on Android and iOS unless given,
+  /// upgrade-backup=on|off|DIR"`.  `checkpoint` is how much log is kept on
+  /// disk before it is let go of: 16MB on Android and iOS unless given,
   /// 1GB elsewhere.
   /// [libraryPath] names the engine's library instead of the bundled one.
   static Future<Database> open([String path = ':memory:', String options = '', String? libraryPath]) async {
@@ -220,7 +220,9 @@ class Database {
     // Recovering a database's log may take a while: not on this isolate.
     final (db, error) = await Isolate.run(() {
       final e = _Api(addresses);
-      final (p, error) = e.withError((err) => e.withString(path, (cp) => e.withString(options, (co) => e.open(cp, co, err))));
+      final (p, error) = e.withError(
+        (err) => e.withString(path, (cp) => e.withString(options, (co) => e.open(cp, co, err))),
+      );
       return (p.address, error);
     });
     if (db == 0) throw NucleusError('cannot open $path: ${error ?? 'unknown error'}', '58000');
@@ -230,10 +232,18 @@ class Database {
   bool get isOpen => _db != 0;
 
   /// A new session, as [user] (who it runs as: there is no login).
-  Future<Client> connect({String user = 'nucleus', String database = 'nucleus', String clientName = 'nucleus-dart'}) async {
+  Future<Client> connect({
+    String user = 'nucleus',
+    String database = 'nucleus',
+    String clientName = 'nucleus-dart',
+  }) async {
     final s = await _session();
     try {
-      return await Client.hello(s, ConnectOptions(user: user, database: database, clientName: clientName), dial: _session);
+      return await Client.hello(
+        s,
+        ConnectOptions(user: user, database: database, clientName: clientName),
+        dial: _session,
+      );
     } catch (_) {
       s.destroy();
       rethrow;

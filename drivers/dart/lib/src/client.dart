@@ -131,23 +131,22 @@ class ConnectOptions {
     String? tlsKey,
     String? token,
     String? webSocket,
-  }) =>
-      ConnectOptions(
-        host: host ?? this.host,
-        port: port ?? this.port,
-        user: user ?? this.user,
-        password: password ?? this.password,
-        database: database ?? this.database,
-        clientName: clientName,
-        timeout: timeout,
-        tls: tls ?? this.tls,
-        tlsCa: tlsCa ?? this.tlsCa,
-        tlsVerify: tlsVerify ?? this.tlsVerify,
-        tlsCert: tlsCert ?? this.tlsCert,
-        tlsKey: tlsKey ?? this.tlsKey,
-        token: token ?? this.token,
-        webSocket: webSocket ?? this.webSocket,
-      );
+  }) => ConnectOptions(
+    host: host ?? this.host,
+    port: port ?? this.port,
+    user: user ?? this.user,
+    password: password ?? this.password,
+    database: database ?? this.database,
+    clientName: clientName,
+    timeout: timeout,
+    tls: tls ?? this.tls,
+    tlsCa: tlsCa ?? this.tlsCa,
+    tlsVerify: tlsVerify ?? this.tlsVerify,
+    tlsCert: tlsCert ?? this.tlsCert,
+    tlsKey: tlsKey ?? this.tlsKey,
+    token: token ?? this.token,
+    webSocket: webSocket ?? this.webSocket,
+  );
 }
 
 /// The transaction status after the last request.
@@ -324,7 +323,11 @@ class Client {
           if (scram == null) {
             if (!offered.contains('SCRAM-SHA-256')) throw NucleusError('unsupported authentication $msg');
             final cert = _t.encrypted ? _t.peerCertificate : null;
-            scram = _Scram(options.password, cert == null ? null : serverEndPoint(cert), offered.contains('SCRAM-SHA-256-PLUS'));
+            scram = _Scram(
+              options.password,
+              cert == null ? null : serverEndPoint(cert),
+              offered.contains('SCRAM-SHA-256-PLUS'),
+            );
             reply = scram.first();
           } else if (msg.startsWith('v=')) {
             scram.verify(msg);
@@ -373,9 +376,12 @@ class Client {
         ..raw(secret)
         ..i64(n);
       c._send('q', w.bytes());
-      final m = await c._read().timeout(const Duration(seconds: 10), onTimeout: () {
-        throw NucleusError('the cancellation was not answered', '08006');
-      });
+      final m = await c._read().timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          throw NucleusError('the cancellation was not answered', '08006');
+        },
+      );
       final r = Reader(m.body);
       if (m.kind == 'E') throw r.serverError();
       r.str();
@@ -459,7 +465,8 @@ class Client {
 
   /// Runs [sql]; the result of each statement.  A failing statement throws
   /// its error.  [cancel] cancels it: see [CancelToken].
-  Future<List<Result>> queryAll(String sql, [List<Object?> params = const [], CancelToken? cancel]) => _serial(() async {
+  Future<List<Result>> queryAll(String sql, [List<Object?> params = const [], CancelToken? cancel]) =>
+      _serial(() async {
         // Cancelled while it waited its turn: not sent.
         if (cancel != null && cancel._asked) throw _cancelled();
         _sendQuery(sql, params, 0, 0);
@@ -478,37 +485,37 @@ class Client {
   /// rendering): the results of those that ran and the error that stopped
   /// them.
   Future<(List<Result>, NucleusError?)> queryText(String sql) => _serial(() async {
-        _sendQuery(sql, const [], 1, 0);
-        return _replies();
-      });
+    _sendQuery(sql, const [], 1, 0);
+    return _replies();
+  });
 
   /// Runs each of [statements], sent without waiting for the replies before
   /// (pipelined): in each one's place its Result or its NucleusError (not
   /// thrown).  Each runs as if sent alone.
   Future<List<Object>> pipeline(List<Statement> statements) => _serial(() async {
-        final out = <Object>[];
-        var at = 0;
-        while (at < statements.length) {
-          var size = 0;
-          var end = at;
-          final window = BytesBuilder(copy: false);
-          while (end < statements.length) {
-            final s = statements[end];
-            final m = frame('Q', _queryBody(s.sql, s.params, 0, 0));
-            if (end > at && size + m.length > pipelineWindow) break;
-            window.add(m);
-            size += m.length;
-            end++;
-          }
-          _requests += end - at;
-          _t.add(window.takeBytes());
-          for (; at < end; at++) {
-            final (results, error) = await _replies();
-            out.add(error ?? (results.isEmpty ? Result.empty : results.last));
-          }
-        }
-        return out;
-      });
+    final out = <Object>[];
+    var at = 0;
+    while (at < statements.length) {
+      var size = 0;
+      var end = at;
+      final window = BytesBuilder(copy: false);
+      while (end < statements.length) {
+        final s = statements[end];
+        final m = frame('Q', _queryBody(s.sql, s.params, 0, 0));
+        if (end > at && size + m.length > pipelineWindow) break;
+        window.add(m);
+        size += m.length;
+        end++;
+      }
+      _requests += end - at;
+      _t.add(window.takeBytes());
+      for (; at < end; at++) {
+        final (results, error) = await _replies();
+        out.add(error ?? (results.isEmpty ? Result.empty : results.last));
+      }
+    }
+    return out;
+  });
 
   /// Runs [sql] once for each of [rows] (its parameters), pipelined, all or
   /// none: outside a transaction block in one of its own.  The rows
@@ -599,86 +606,86 @@ class Client {
   /// Stream of byte chunks — in the text or CSV format the statement
   /// names; the rows stored.  One statement: a bad row stores nothing.
   Future<int> copy(String sql, Object data) => _serial(() async {
-        if (version < 7) throw NucleusError('COPY FROM STDIN needs protocol version 7');
-        Object? failure;
-        if (_t.eager) {
-          // Gathered first, sent with the COPY in one write.
-          _requests++;
-          final all = BytesBuilder(copy: false)..add(frame('Q', _queryBody(sql, const [], 0, 0)));
-          if (data is String) {
-            all.add(frame('d', utf8.encode(data)));
-          } else if (data is List<int>) {
-            all.add(frame('d', data));
-          } else if (data is Stream<List<int>>) {
-            await for (final chunk in data) {
-              if (chunk.isNotEmpty) all.add(frame('d', chunk));
+    if (version < 7) throw NucleusError('COPY FROM STDIN needs protocol version 7');
+    Object? failure;
+    if (_t.eager) {
+      // Gathered first, sent with the COPY in one write.
+      _requests++;
+      final all = BytesBuilder(copy: false)..add(frame('Q', _queryBody(sql, const [], 0, 0)));
+      if (data is String) {
+        all.add(frame('d', utf8.encode(data)));
+      } else if (data is List<int>) {
+        all.add(frame('d', data));
+      } else if (data is Stream<List<int>>) {
+        await for (final chunk in data) {
+          if (chunk.isNotEmpty) all.add(frame('d', chunk));
+        }
+      } else {
+        throw NucleusError('COPY data is a String, bytes or a Stream of bytes');
+      }
+      all.add(frame('e', const []));
+      _t.add(all.takeBytes());
+    } else {
+      _sendQuery(sql, const [], 0, 0);
+    }
+    _Message? first = await _read();
+    if (_t.eager && first.kind == 'I') {
+      first = null;
+    } else if (first.kind == 'I') {
+      first = null;
+      try {
+        if (data is String) {
+          _send('d', utf8.encode(data));
+        } else if (data is List<int>) {
+          _send('d', data);
+        } else if (data is Stream<List<int>>) {
+          await for (final chunk in data) {
+            if (chunk.isNotEmpty) {
+              _send('d', chunk);
+              await _t.flush();
             }
-          } else {
-            throw NucleusError('COPY data is a String, bytes or a Stream of bytes');
           }
-          all.add(frame('e', const []));
-          _t.add(all.takeBytes());
         } else {
-          _sendQuery(sql, const [], 0, 0);
+          throw NucleusError('COPY data is a String, bytes or a Stream of bytes');
         }
-        _Message? first = await _read();
-        if (_t.eager && first.kind == 'I') {
-          first = null;
-        } else if (first.kind == 'I') {
-          first = null;
-          try {
-            if (data is String) {
-              _send('d', utf8.encode(data));
-            } else if (data is List<int>) {
-              _send('d', data);
-            } else if (data is Stream<List<int>>) {
-              await for (final chunk in data) {
-                if (chunk.isNotEmpty) {
-                  _send('d', chunk);
-                  await _t.flush();
-                }
-              }
-            } else {
-              throw NucleusError('COPY data is a String, bytes or a Stream of bytes');
-            }
-            _send('e', const []);
-          } catch (e) {
-            failure = e;
-            _send('f', (Writer()..str('the client could not send its data: $e')).bytes());
-          }
-        }
-        var count = 0;
-        NucleusError? error;
-        for (;;) {
-          final m = first ?? await _read();
-          first = null;
-          final r = Reader(m.body);
-          switch (m.kind) {
-            case 'K':
-              r.str();
-              count = r.u64();
-            case 'E':
-              error = r.serverError();
-            case 'R':
-              _setStatus(m.body);
-              if (failure != null) throw failure;
-              if (error != null) throw error;
-              return count;
-            case 'C' || 'D':
-              break;
-            default:
-              throw NucleusError('unexpected message ${m.kind}');
-          }
-        }
-      });
+        _send('e', const []);
+      } catch (e) {
+        failure = e;
+        _send('f', (Writer()..str('the client could not send its data: $e')).bytes());
+      }
+    }
+    var count = 0;
+    NucleusError? error;
+    for (;;) {
+      final m = first ?? await _read();
+      first = null;
+      final r = Reader(m.body);
+      switch (m.kind) {
+        case 'K':
+          r.str();
+          count = r.u64();
+        case 'E':
+          error = r.serverError();
+        case 'R':
+          _setStatus(m.body);
+          if (failure != null) throw failure;
+          if (error != null) throw error;
+          return count;
+        case 'C' || 'D':
+          break;
+        default:
+          throw NucleusError('unexpected message ${m.kind}');
+      }
+    }
+  });
 
   /// A request of its own and its replies (an error thrown).
   Future<Result> _request(String kind, List<int> body) => _serial(() async {
-        _send(kind, body);
-        final (results, error) = await _replies();
-        if (error != null) throw error;
-        return results.isEmpty ? Result.empty : results.last;
-      });
+    _send(kind, body);
+    final (results, error) = await _replies();
+    if (error != null) throw error;
+    return results.isEmpty ? Result.empty : results.last;
+  });
 
   void _need(int v, String what) {
     if (version < v) {
@@ -698,11 +705,14 @@ class Client {
   Future<void> _subjectKey(int action, String subject, List<int> secret) async {
     if (secret.length != 32) throw NucleusError("a subject's secret is 32 bytes");
     _need(8, 'subject keys');
-    await _request('k', (Writer()
-          ..u8(action)
-          ..str(subject)
-          ..blob(secret))
-        .bytes());
+    await _request(
+      'k',
+      (Writer()
+            ..u8(action)
+            ..str(subject)
+            ..blob(secret))
+          .bytes(),
+    );
   }
 
   /// Waits until stream [stream] has an entry after [after], or [timeoutMs]
@@ -710,28 +720,43 @@ class Client {
   /// stream's newest `seq`.
   Future<int> waitStream(String stream, int after, int timeoutMs) async {
     _need(10, 'waiting on a stream');
-    final r = await _request('w', (Writer()
-          ..str(stream)
-          ..i64(after)
-          ..u32(timeoutMs))
-        .bytes());
+    final r = await _request(
+      'w',
+      (Writer()
+            ..str(stream)
+            ..i64(after)
+            ..u32(timeoutMs))
+          .bytes(),
+    );
     return _int(r.rows[0][0]);
   }
 
   /// A document request (`O`, protocol 9) and its result.
-  Future<Result> _document(int op, String name,
-      {Object? filter, Object? body, Object? sort, int skip = 0, int limit = 0, bool many = false, bool upsert = false}) async {
+  Future<Result> _document(
+    int op,
+    String name, {
+    Object? filter,
+    Object? body,
+    Object? sort,
+    int skip = 0,
+    int limit = 0,
+    bool many = false,
+    bool upsert = false,
+  }) async {
     _need(9, 'document requests');
-    return _request('O', (Writer()
-          ..u8(op)
-          ..u8((many ? 1 : 0) | (upsert ? 2 : 0))
-          ..str(name)
-          ..str(_documentText(filter))
-          ..str(_documentText(body))
-          ..str(_documentText(sort))
-          ..i64(skip)
-          ..i64(limit))
-        .bytes());
+    return _request(
+      'O',
+      (Writer()
+            ..u8(op)
+            ..u8((many ? 1 : 0) | (upsert ? 2 : 0))
+            ..str(name)
+            ..str(_documentText(filter))
+            ..str(_documentText(body))
+            ..str(_documentText(sort))
+            ..i64(skip)
+            ..i64(limit))
+          .bytes(),
+    );
   }
 
   /// A collection's documents (`CREATE COLLECTION`): MongoDB's requests,
@@ -774,22 +799,29 @@ class Client {
   }
 
   /// This device's writes not yet answered by the server.
-  Future<int> syncPending() async =>
-      _int((await query('SELECT count(*)::int FROM nc_catalog.sync_outbox')).rows[0][0]);
+  Future<int> syncPending() async => _int((await query('SELECT count(*)::int FROM nc_catalog.sync_outbox')).rows[0][0]);
 
   Future<String> _textValue(String sql, [List<Object?> params = const []]) => _serial(() async {
-        _sendQuery(sql, params, 1, 0);
-        final (results, error) = await _replies();
-        if (error != null) throw error;
-        final v = results.isEmpty || results.last.rows.isEmpty ? null : results.last.rows[0][0];
-        if (v is! String) throw NucleusError('$sql: no text');
-        return v;
-      });
+    _sendQuery(sql, params, 1, 0);
+    final (results, error) = await _replies();
+    if (error != null) throw error;
+    final v = results.isEmpty || results.last.rows.isEmpty ? null : results.last.rows[0][0];
+    if (v is! String) throw NucleusError('$sql: no text');
+    return v;
+  });
 
   /// Keeps a memory in a memory store for [subject] (`REMEMBER`): its id
   /// and what was done — `inserted`, `merged` or `replaced`.
-  Future<({String id, String action})> remember(String store, String subject, String content,
-      {String? kind, double? confidence, Object? expires, String? source, String? replaces}) async {
+  Future<({String id, String action})> remember(
+    String store,
+    String subject,
+    String content, {
+    String? kind,
+    double? confidence,
+    Object? expires,
+    String? source,
+    String? replaces,
+  }) async {
     final params = <Object?>[content, subject];
     String param(Object? v, [String? cast]) {
       params.add(v);
@@ -812,7 +844,11 @@ class Client {
 
   /// The subject's current memories most relevant to [text], best first.
   Future<List<Map<String, Object?>>> recall(String store, String subject, String text, {int k = 10}) async =>
-      (await query("SELECT * FROM recall('${store.replaceAll("'", "''")}', \$1, \$2, \$3)", [subject, text, k])).records();
+      (await query("SELECT * FROM recall('${store.replaceAll("'", "''")}', \$1, \$2, \$3)", [
+        subject,
+        text,
+        k,
+      ])).records();
 
   /// Deletes the memory [id]; whether there was one.
   Future<bool> forget(String store, String id) async =>
@@ -864,7 +900,11 @@ class Client {
   }
 }
 
-int _int(Object? v) => v is int ? v : v is BigInt ? v.toInt() : int.parse('$v');
+int _int(Object? v) => v is int
+    ? v
+    : v is BigInt
+    ? v.toInt()
+    : int.parse('$v');
 
 /// A name as SQL takes it: as it is when plain, else quoted.
 String ident(String name, {bool dotted = false}) {
@@ -877,10 +917,10 @@ String ident(String name, {bool dotted = false}) {
 String _documentText(Object? part) => part == null
     ? ''
     : part is String
-        ? part
-        : part is Json
-            ? part.text
-            : Json(part).text;
+    ? part
+    : part is Json
+    ? part.text
+    : Json(part).text;
 
 /// One statement's rows as they arrive ([Client.cursor]).
 class Cursor {
@@ -938,8 +978,10 @@ class Cursor {
   /// its connection, it throws: not an end that looks like its last row.
   Future<ResultRow?> next() async {
     if (_stopped) {
-      throw NucleusError('this cursor was stopped: another statement ran on its connection '
-          '(read a cursor to its end before running another)');
+      throw NucleusError(
+        'this cursor was stopped: another statement ran on its connection '
+        '(read a cursor to its end before running another)',
+      );
     }
     while (!_ended) {
       final m = await _c._read();
@@ -1067,8 +1109,8 @@ class Subscription {
 
   /// [rows] as maps by column name.
   List<Map<String, Object?>> records() => [
-        for (final r in rows) {for (var i = 0; i < columns.length; i++) columns[i].name: r[i]}
-      ];
+    for (final r in rows) {for (var i = 0; i < columns.length; i++) columns[i].name: r[i]},
+  ];
 
   /// Ends it (`UNSUBSCRIBE`).
   Future<void> close() => client.query('UNSUBSCRIBE $name');
@@ -1128,8 +1170,12 @@ class StreamOf {
   /// entries (waiting up to [timeoutMs] for one) given to [work], then the
   /// commit.  A conflict runs it again; an error of [work] rolls all back
   /// and is rethrown.  How many entries were processed.
-  Future<int> process(String group, Future<void> Function(List<ResultRow> entries) work,
-      {int limit = 100, int timeoutMs = 0}) async {
+  Future<int> process(
+    String group,
+    Future<void> Function(List<ResultRow> entries) work, {
+    int limit = 100,
+    int timeoutMs = 0,
+  }) async {
     var waited = false;
     for (;;) {
       await client.query('BEGIN');
@@ -1168,7 +1214,7 @@ class QueueOf {
     final sql = names.isEmpty
         ? 'INSERT INTO ${ident(name)} DEFAULT VALUES RETURNING id'
         : 'INSERT INTO ${ident(name)} (${names.map(ident).join(', ')}) '
-            'VALUES (${[for (var i = 1; i <= names.length; i++) '\$$i'].join(', ')}) RETURNING id';
+              'VALUES (${[for (var i = 1; i <= names.length; i++) '\$$i'].join(', ')}) RETURNING id';
     return _int((await client.query(sql, [for (final n in names) values[n]])).rows[0][0]);
   }
 
@@ -1243,7 +1289,10 @@ class UpdateResult {
 
   @override
   bool operator ==(Object other) =>
-      other is UpdateResult && other.matched == matched && other.modified == modified && _same(other.upsertedId, upsertedId);
+      other is UpdateResult &&
+      other.matched == matched &&
+      other.modified == modified &&
+      _same(other.upsertedId, upsertedId);
 
   @override
   int get hashCode => Object.hash(matched, modified);
@@ -1261,8 +1310,18 @@ class Collection {
   Collection._(this.client, this.name);
 
   /// The documents [filter] matches (none given: all).
-  Future<List<Object?>> find([Object? filter, Object? projection, Object? sort, int skip = 0, int limit = 0]) async =>
-      [for (final r in (await client._document(1, name, filter: filter, body: projection, sort: sort, skip: skip, limit: limit)).rows) r[0]];
+  Future<List<Object?>> find([Object? filter, Object? projection, Object? sort, int skip = 0, int limit = 0]) async => [
+    for (final r in (await client._document(
+      1,
+      name,
+      filter: filter,
+      body: projection,
+      sort: sort,
+      skip: skip,
+      limit: limit,
+    )).rows)
+      r[0],
+  ];
 
   /// The first document [filter] matches, or null.
   Future<Object?> findOne([Object? filter, Object? projection]) async {
@@ -1377,15 +1436,18 @@ class _Scram {
     _gs2 = binding == null
         ? 'n,,'
         : offered
-            ? 'p=tls-server-end-point,,'
-            : 'y,,';
+        ? 'p=tls-server-end-point,,'
+        : 'y,,';
     _binding = binding != null && offered ? binding : Uint8List(0);
   }
 
   String first() => '$_gs2$_bare';
 
   String respond(String serverFirst) {
-    final attrs = {for (final p in serverFirst.split(',')) if (p.length >= 2) p[0]: p.substring(2)};
+    final attrs = {
+      for (final p in serverFirst.split(','))
+        if (p.length >= 2) p[0]: p.substring(2),
+    };
     final nonce = attrs['r'] ?? '';
     final own = _bare.substring(5);
     // More iterations than a second's work: a server holding the client in

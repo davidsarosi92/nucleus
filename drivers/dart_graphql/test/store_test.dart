@@ -19,19 +19,20 @@ void check(bool ok, String what) {
 final query = gql(r'query Shop { shop { __typename id name items { __typename id price } } }');
 
 Map<String, dynamic> shop(int items) => {
-      '__typename': 'Query',
-      'shop': {
-        '__typename': 'Shop',
-        'id': '1',
-        'name': 'corner',
-        'items': [
-          for (var i = 0; i < items; i++) {'__typename': 'Item', 'id': '$i', 'price': i * 10}
-        ],
-      },
-    };
+  '__typename': 'Query',
+  'shop': {
+    '__typename': 'Shop',
+    'id': '1',
+    'name': 'corner',
+    'items': [
+      for (var i = 0; i < items; i++) {'__typename': 'Item', 'id': '$i', 'price': i * 10},
+    ],
+  },
+};
 
 Future<void> main() async {
-  final url = Platform.environment['NUCLEUS_URL'] ?? 'file:${Directory.systemTemp.createTempSync('nucleus_graphql').path}/db';
+  final url =
+      Platform.environment['NUCLEUS_URL'] ?? 'file:${Directory.systemTemp.createTempSync('nucleus_graphql').path}/db';
   BoxStore? boxes = BoxStore(await connectTo(url), () => connectTo(url));
   await boxes.deleteBox(NucleusStore.defaultName);
   var store = await NucleusStore.open(boxes);
@@ -39,12 +40,12 @@ Future<void> main() async {
   // Under the client: asked of the network once, then the cache's.
   var asked = 0;
   GraphQLClient client(NucleusStore s) => GraphQLClient(
-        cache: GraphQLCache(store: s),
-        link: Link.function((request, [forward]) {
-          asked++;
-          return Stream.value(Response(data: shop(5), response: const {}));
-        }),
-      );
+    cache: GraphQLCache(store: s),
+    link: Link.function((request, [forward]) {
+      asked++;
+      return Stream.value(Response(data: shop(5), response: const {}));
+    }),
+  );
   final options = QueryOptions(document: query, fetchPolicy: FetchPolicy.cacheFirst);
   final first = await client(store).query(options);
   check(!first.hasException && asked == 1, 'from the network: ${first.exception}');

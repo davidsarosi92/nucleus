@@ -176,7 +176,8 @@ Uint8List _addressBytes(String text) {
   final v4 = RegExp(r'(\d+\.\d+\.\d+\.\d+)$').firstMatch(t);
   if (v4 != null) {
     final b = _addressBytes(v4[1]!);
-    t = t.substring(0, t.length - v4[1]!.length) +
+    t =
+        t.substring(0, t.length - v4[1]!.length) +
         '${(b[0] << 8 | b[1]).toRadixString(16)}:${(b[2] << 8 | b[3]).toRadixString(16)}';
   }
   List<int> groups(String s) => s.isEmpty
@@ -300,9 +301,7 @@ class Json {
 
   const Json(this.value) : _text = null;
 
-  const Json.text(String text)
-      : value = null,
-        _text = text;
+  const Json.text(String text) : value = null, _text = text;
 
   String get text => _text ?? jsonEncode(value, toEncodable: _encodable);
 }
@@ -322,8 +321,8 @@ class SparseVector {
   final Float32List values;
 
   SparseVector(this.dims, List<int> indices, List<double> values)
-      : indices = Uint32List.fromList(indices),
-        values = Float32List.fromList(values) {
+    : indices = Uint32List.fromList(indices),
+      values = Float32List.fromList(values) {
     if (indices.length != values.length) {
       throw NucleusError("a sparse vector's indices and values differ in number");
     }
@@ -350,7 +349,10 @@ class SparseVector {
 
   @override
   bool operator ==(Object other) =>
-      other is SparseVector && other.dims == dims && _sameBytes(other.indices, indices) && _sameDoubles(other.values, values);
+      other is SparseVector &&
+      other.dims == dims &&
+      _sameBytes(other.indices, indices) &&
+      _sameDoubles(other.values, values);
 
   @override
   int get hashCode => Object.hash(dims, Object.hashAll(indices));
