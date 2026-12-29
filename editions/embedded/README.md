@@ -46,3 +46,9 @@ From Rust, `nucleus_embedded::Database::open(path, options)?` and
 DOCS.md §11 (*In the process*, *In the browser*) has the details;
 `tests/embedded.rs` runs the slt suite through a session's pipe and
 through a stepped session.
+
+## Licence
+
+AGPL-3.0-only with a permission to embed it ([COPYRIGHT](../../COPYRIGHT)): a
+closed program may carry the engine unmodified, given its notices and where its
+source is; a modified engine, or a module compiled into it, is under the AGPL alone.

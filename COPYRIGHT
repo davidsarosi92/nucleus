@@ -24,6 +24,32 @@ attribution "Original author: Dávid Sárosi" — in this file and in the
 Appropriate Legal Notices the program displays (`nucleus --version`).
 
 
+Additional permission (GNU AGPL version 3, section 7): embedding
+----------------------------------------------------------------
+
+"The Engine" is nucleus's embedded edition with what is compiled into it,
+as published by the copyright holder or built from the published source
+without changing it.  Choosing its options and features, and compiling,
+linking, stripping, compressing, signing or packaging it, do not change
+it.
+
+You may combine the Engine with a program that uses it only through SQL,
+the nucleus protocol, its documented C or Rust interface, or a nucleus
+driver.  You may run that program, offer it over a network and convey it,
+app stores included, under terms of your choice, and the GNU AGPL does
+not extend to it, provided that you include the Engine's copyright,
+licence and third-party notices and say where its source is available
+(https://github.com/davidsarosi92/nucleus).  The Engine itself stays
+under the GNU AGPL.
+
+This permission covers neither a modified Engine nor code compiled into
+it, such as a module: for those the GNU AGPL version 3 holds alone,
+unless the copyright holder has agreed otherwise in writing.
+
+It applies to every published version of nucleus, those published before
+this text among them.
+
+
 What is under which licence
 ---------------------------
 
@@ -50,7 +76,8 @@ the npm package, its Node addon, NucleusEmbedded.xcframework for Swift,
 the Android library's native libraries — stays under AGPL-3.0-only (such a
 package is "MIT AND AGPL-3.0-only").  A program that talks to a nucleus
 server through a driver is not a work based on the database; a program
-that opens a database in its own process with the embedded edition is.
+that opens a database in its own process with the embedded edition is,
+and may still be closed: the additional permission above.
 
 Network use (AGPL section 13): whoever runs a modified database for users
 who reach it over a network must offer those users its source — the

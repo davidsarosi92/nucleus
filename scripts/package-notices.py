@@ -15,7 +15,7 @@ macOS .pkg (pkgutil --expand-full), or
 (the .deb puts all three in one `copyright`):
 
 - database (the AGPL-3.0-only code inside): the AGPL's text, COPYRIGHT
-  (its section 7(b) term must travel with every copy), THIRD_PARTY.md and
+  (its section 7(b) term and its permission to embed), THIRD_PARTY.md and
   THIRD_PARTY_CRATES.md (the licences of the crates compiled in);
 - driver (MIT code alone): the MIT licence's text;
 - both: all of these (a driver with the database inside: the wheel, the
@@ -36,6 +36,7 @@ import zipfile
 MARKS = {
     "the AGPL's text (LICENSE)": b"GNU AFFERO GENERAL PUBLIC LICENSE",
     "COPYRIGHT (its section 7(b) term)": b"Additional term (GNU AGPL version 3, section 7(b))",
+    "COPYRIGHT (its permission to embed)": b"Additional permission (GNU AGPL version 3, section 7): embedding",
     "THIRD_PARTY.md": b"# Third-party material",
     "THIRD_PARTY_CRATES.md (scripts/sbom.py)": b"# Third-party crates in nucleus's programs and libraries",
     # (In two pieces: this file is not a copy of the licence.)

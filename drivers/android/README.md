@@ -4,6 +4,9 @@ A database inside the app (nucleus PLAN.md §M14.23): a Kotlin library
 (an AAR, Android 8+) with the engine in `libnucleus_android.so` and the
 Java driver's API — `NucleusClient` — over a session in the process.
 
+**Free to use in closed programs too:** the driver is MIT, and the embedded
+engine (AGPL-3.0) may be built unmodified into any program ([Licence](#licence)).
+
 ```kotlin
 import org.nucleusdb.android.Database
 
@@ -70,7 +73,8 @@ Notes example twice.
 
 ## Licence
 
-The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](../../COPYRIGHT)): a program that
-opens a database in its own process with it is a work based on the
-database; one that only reaches a nucleus server is not.
+The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries are the database,
+AGPL-3.0-only with a permission to embed it (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/main/COPYRIGHT)):
+a closed program may carry it unmodified, given its notices and where its
+source is; a modified engine is under the AGPL alone.  A program that only
+reaches a nucleus server needs neither.

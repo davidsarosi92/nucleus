@@ -32,3 +32,9 @@ final client = GraphQLClient(link: link, cache: GraphQLCache(store: store));
 
 Any other interface that reads at once can be put over a `MemoryBox` the
 same way: this package is one short file.
+
+## Licence
+
+MIT. The database engine `nucleus_db` brings is AGPL-3.0-only with a
+permission to embed it: a closed app may carry it unmodified
+([COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/main/COPYRIGHT)).

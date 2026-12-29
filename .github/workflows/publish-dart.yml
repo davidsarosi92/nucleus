@@ -63,6 +63,10 @@ jobs:
             "database: AGPL-3.0-only, its terms in COPYING and COPYRIGHT, the third-party notices in" \
             "THIRD_PARTY.md and in the release's THIRD_PARTY_CRATES.md.  The driver itself is MIT (../LICENSE)." \
             > drivers/dart/engine/README.md
+          # The crates' notices come from the crates themselves.
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          python3 scripts/dart-licence.py > "$RUNNER_TEMP/LICENSE"
+          mv "$RUNNER_TEMP/LICENSE" drivers/dart/LICENSE
       - name: Publish
         if: ${{ inputs.package == 'nucleus_db' }}
         working-directory: drivers/dart

@@ -2053,7 +2053,8 @@ release has been tagged yet.
 
 **Licence notices in every package (§M28).**  What carries the database
 carries its licence's text (`LICENSE`, AGPL-3.0-only), `COPYRIGHT` (with
-its section 7(b) term, which must travel with every copy),
+its section 7(b) term, which must travel with every copy, and its
+permission to embed),
 `THIRD_PARTY.md` and `THIRD_PARTY_CRATES.md` — the licences' texts and
 notices (Apache-2.0's `NOTICE` files among them) of the 51 third-party
 crates compiled into the programs and libraries on any platform, made
@@ -17238,6 +17239,8 @@ one reads —,
 `Client::over_dialed(dial, config)`, `dial` making such a connection each
 time it is called: its `cancel_token()` then works as a server's.
 `Connection::cancel(request)` is `nce_cancel`.
+
+> **New in 0.5.4.** A closed program may carry the engine unmodified, app stores included, given its notices and where its source is: an additional permission beside the AGPL-3.0, in `COPYRIGHT`. It holds for the versions published before as well.
 
 > **New in 0.5.2.** The option `checkpoint`.
 

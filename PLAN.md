@@ -228,7 +228,7 @@ are marked ✅.
 | D4 | SQL dialect | ✅ **PostgreSQL-like** subset (clients: D14) | familiar to most developers; with the optional PostgreSQL protocol it also gives existing clients (psql, drivers) |
 | D5 | Isolation | ✅ **Snapshot Isolation** first, **Serializable (SSI)** later | — |
 | D6 | File layout | ✅ **One data file + one WAL directory** per database | single file (SQLite-style) |
-| D7 | License | ✅ **AGPL-3.0-only** for the database, **MIT** for the drivers, the Rust client (with `crates/wire`, `crates/crypto`) and the examples (2026-11-15; was MIT, as the GitHub repo came). The AGPL because nucleus is a server: under the GPL a hosted, modified nucleus need not share its changes (the gap that moved MongoDB, Elastic and Redis off their licences); it can be loosened later — one copyright holder (COPYRIGHT, AUTHORS) can give any later version, or a commercial licence, other terms, or pass the whole on, and contributions under CONTRIBUTING.md's terms (a licence to relicense, `Signed-off-by`) keep it so; "Original author" kept by the AGPL's section 7(b) term (and `nucleus --version`). The drivers stay permissive so any program, open or closed, can use nucleus (as PostgreSQL's, MySQL's and MongoDB's drivers); the engine inside a driver package (wheel, npm wasm, XCFramework, Android) is AGPL | GPL-3.0 (no network clause); AGPL-3.0-or-later (the FSF would set later terms); everything AGPL (drivers would bind every app); MIT kept (no copyleft; what was published under MIT stays MIT) |
+| D7 | License | ✅ **AGPL-3.0-only** for the database (with a permission to embed it unmodified in closed programs, 2026-12-29), **MIT** for the drivers, the Rust client (with `crates/wire`, `crates/crypto`) and the examples (2026-11-15; was MIT, as the GitHub repo came). The AGPL because nucleus is a server: under the GPL a hosted, modified nucleus need not share its changes (the gap that moved MongoDB, Elastic and Redis off their licences); it can be loosened later — one copyright holder (COPYRIGHT, AUTHORS) can give any later version, or a commercial licence, other terms, or pass the whole on, and contributions under CONTRIBUTING.md's terms (a licence to relicense, `Signed-off-by`) keep it so; "Original author" kept by the AGPL's section 7(b) term (and `nucleus --version`). The drivers stay permissive so any program, open or closed, can use nucleus (as PostgreSQL's, MySQL's and MongoDB's drivers); the engine inside a driver package (wheel, npm wasm, XCFramework, Android) is AGPL | GPL-3.0 (no network clause); AGPL-3.0-or-later (the FSF would set later terms); everything AGPL (drivers would bind every app); MIT kept (no copyleft; what was published under MIT stays MIT) |
 | D8 | Document client protocol (needed by M16) | ✅ **`ncp` with document messages** (2026-10-17), through nucleus's drivers — one protocol and toolset for every service (principle 11); a MongoDB wire subset as an optional compatibility module (as `--pg-compat` is for SQL), so existing tools work too | the MongoDB wire protocol as the main interface (existing tools at once, but a borrowed identity); HTTP/JSON |
 | D9 | Where release builds are published | **GitHub Releases** attached to tags, built by CI | a separate artifact store; not in this repo either way |
 | D10 | Storage engine shape | ✅ **Copy-on-write B+tree + logical WAL** (2026-10-17): checkpoints are atomic pager commits of a COW tree; the WAL holds batches of key writes; recovery = replay after the checkpoint; no undo | ARIES-style physiological logging with in-place updates — more write-efficient, far more complex; revisit only if checkpoint write amplification hurts |
@@ -26129,3 +26129,15 @@ has the feature), DOCS, changelog.
   too.  The simulation got late answers, shapes begun again, parts of three
   rows and a device of the old form; of nine faults put in, seven were
   caught, one does nothing but repeat work, and one has a test of its own.
+- **2026-12-29** — Closed programs may carry the embedded engine, at the
+  owner's wish: the packages on pub.dev, PyPI, npm and for Swift and
+  Android bring it into the app's own process, where the AGPL would have
+  reached the app.  An additional permission (AGPL section 7) in
+  `COPYRIGHT`: the unmodified engine, used through SQL, the protocol, its
+  documented C or Rust interface or a driver; running, network use and
+  conveying alike; compiling, stripping and signing are no modification;
+  neither a modified engine nor a module compiled in is covered.  The CLA
+  (section 2) allows it for contributions.  Flutter's licence page shows
+  the notices by itself: `scripts/dart-licence.py` makes the published
+  package's `LICENSE` of the driver's licence and the engine's (tried in a
+  built bundle; pub.dev's score stays 160).

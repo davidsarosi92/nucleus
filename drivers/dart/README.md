@@ -6,6 +6,9 @@ engine, no server), on the Dart VM, Android, iOS, macOS, Windows, Linux
 and the web. The protocol is plain Dart with no dependencies; the
 engine comes with the package (its build hook).
 
+**Free to use in closed programs too:** the driver is MIT, and the embedded
+engine (AGPL-3.0) may be built unmodified into any program ([Licence](#licence)).
+
 ```dart
 import 'package:nucleus_db/nucleus_db.dart';
 
@@ -344,5 +347,12 @@ socket, a WebSocket, a directory and a token issuer; nucleus's
 `examples/flutter` runs them in an app on a phone, a simulator or the
 desktop (`flutter test integration_test`).
 
-The driver is MIT licensed (`LICENSE`). The engine it bundles or
-downloads is nucleus's database, AGPL-3.0 (its licence comes with it).
+## Licence
+
+The driver is MIT. The engine it bundles or downloads is nucleus's
+database, AGPL-3.0-only with a permission to embed it (the repository's
+[COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/main/COPYRIGHT)):
+a closed app may carry it unmodified, app stores included, given its
+notices and where its source is; a modified engine is under the AGPL
+alone. The package's `LICENSE` holds both licences and the notices, so
+Flutter's licence page (`showLicensePage`) shows them by itself.
