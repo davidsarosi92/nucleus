@@ -9,11 +9,11 @@ Which versions of nucleus's parts work together, in this tree (PLAN.md
 drivers of each release tested against the oldest and the newest server
 they claim (CI).
 
-## The server — 0.5.3
+## The server — 0.5.4
 
 |  | version |
 |---|---|
-| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.5.3 |
+| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.5.4 |
 | The client protocol (ncp; `crates/wire`) | speaks 1–18 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
@@ -150,18 +150,18 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.5.3 | 18 | protocol 18 | — |
-| Python | 0.3.7 | 17 | protocol 17 | this release's (store 1–4) |
-| Django backend | 0.2.7 | 17 | protocol 17 | — |
-| JavaScript / TypeScript | 0.1.9 | 17 | protocol 17 | this release's (store 1–4) |
+| Rust (`nucleus-client`) | 0.5.4 | 18 | protocol 18 | — |
+| Python | 0.3.8 | 17 | protocol 17 | this release's (store 1–4) |
+| Django backend | 0.2.8 | 17 | protocol 17 | — |
+| JavaScript / TypeScript | 0.1.10 | 17 | protocol 17 | this release's (store 1–4) |
 | Java | 0.2.5 | 17 | protocol 17 | — |
 | Hibernate dialect | 0.1.5 | 17 | protocol 17 | — |
-| Android | 0.2.6 | 17 | protocol 17 | this release's (store 1–4) |
+| Android | 0.2.7 | 17 | protocol 17 | this release's (store 1–4) |
 | C | 0.2.0 | 17 | protocol 17 | — |
 | C++ | 0.1.3 | 17 | protocol 17 | — |
-| Swift | 0.2.3 | 17 | protocol 17 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.7 | 17 | protocol 17 | — |
-| Dart: the `graphql` package's cache | 0.1.1 | 17 | protocol 17 | — |
+| Swift | 0.2.4 | 17 | protocol 17 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.8 | 17 | protocol 17 | — |
+| Dart: the `graphql` package's cache | 0.1.2 | 17 | protocol 17 | — |
 | .NET | 0.1.1 | 17 | protocol 17 | — |
 | Go | 0.1.0 | 17 | protocol 17 | — |
 

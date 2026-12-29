@@ -10,6 +10,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.4 — 2026-12-29 (preview)
+
+- The embedded edition may be built into closed programs, app stores
+  included, as long as the engine is unmodified: an additional permission
+  beside the AGPL-3.0 (its section 7), in `COPYRIGHT`.  It holds for every
+  version published so far.  A modified engine, and a module compiled into
+  it, stay under the AGPL alone.
+- The Dart package's `LICENSE` holds the engine's licence and notices too:
+  Flutter's licence page shows them.
+
 ## 0.5.3 — 2026-12-29 (preview)
 
 - A release publishes the Dart package `nucleus_graphql` as well, when its

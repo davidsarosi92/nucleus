@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.8 — 2026-12-29 (preview)
+
+- Released with the Python driver 0.3.8 (nucleus 0.5.4).
+
 ## 0.2.7 — 2026-12-29 (preview)
 
 - Released with the Python driver 0.3.7 (nucleus 0.5.3).

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8 — 2026-12-29 (preview)
+
+- The embedded engine may be built unmodified into closed programs: a
+  permission beside its AGPL-3.0, in `COPYRIGHT`, for every version
+  published so far.
+- The package's `LICENSE` holds the engine's licence and notices as well,
+  so Flutter's licence page shows them.
+
 ## 0.1.7 — 2026-12-29 (preview)
 
 - The database in the process is nucleus 0.5.3: a changed row syncs as its

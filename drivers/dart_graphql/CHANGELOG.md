@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 — 2026-12-29 (preview)
+
+- The README says what the engine's licence allows a closed app.
+
 ## 0.1.1 — 2026-12-29 (preview)
 
 - An example, `example/main.dart`; the sources formatted.

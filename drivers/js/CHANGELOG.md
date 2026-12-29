@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.10 — 2026-12-29 (preview)
+
+- The embedded engine may be built unmodified into closed programs: a
+  permission beside its AGPL-3.0, in `COPYRIGHT`, for every version
+  published so far.
+
 ## 0.1.9 — 2026-12-29 (preview)
 
 - The database in the process is nucleus 0.5.3: a changed row syncs as its
