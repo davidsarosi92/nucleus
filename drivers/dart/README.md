@@ -145,6 +145,25 @@ await cache.flush();             // everything so far is: when the app goes to t
 - It writes on a session of its own, so never within a transaction of
   `store.client`'s.
 
+> **New in 0.5.4.** `frozen`, in the package's 0.1.8.
+
+Each put encodes its value, for the box writes it as it was then. If a value
+put (or read) is never changed afterwards, say so:
+
+```dart
+final cache = await store.memoryBox<Object?>('cache', frozen: true, onError: (e, _) => log('$e'));
+```
+
+- A value is then encoded when it is written: put a hundred times while a
+  commit runs, once. For large values rewritten often this is most of a
+  put's time (100 puts of 570 kB: 180 ms before, 0.3 ms now).
+- A put that changes nothing writes nothing (unless `maxAge`,
+  `Evict.oldest` or `follow` want it written).
+- What only the encoding tells comes with the put's `Future` instead of at
+  once: a value json does not hold (`22023`), or one larger than `maxBytes`
+  (`53400`). Such an entry leaves the box; the others are written.
+- With `maxBytes` the box may be over its limit until the commit.
+
 `nucleus_graphql` puts the `graphql` package's `Store` over it.
 
 ### Limits

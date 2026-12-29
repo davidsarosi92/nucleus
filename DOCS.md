@@ -17169,7 +17169,13 @@ joined, a key once.  A failed write is kept (`unsaved`) and goes with the
 next or with `flush()`; `onError` is told.  `follow: true` takes over
 others' writes by the live query, but for keys of its own still to be
 written; `copy: true` copies values in and out.  Measured (800 entries,
-macOS arm64): `get` 0.09 µs against 254 µs.  Both kinds take
+macOS arm64): `get` 0.09 µs against 254 µs.  `frozen: true` (gh #85) is
+the caller's promise not to change a value put: it is encoded as its
+commit is made, a key once, and a put of the same json writes nothing;
+sizes are known then, so what is over the limits leaves in that commit,
+and a value that cannot be written leaves the box and fails its `Future`.
+A root growing to 1.9 MB, put 1,500 times: 14 s in puts → 0.01 s, the
+process's CPU 26 → 10.5 s.  Both kinds take
 `limits: BoxLimits(maxBytes, maxEntries, maxAge, evict, keep, target)`
 (`box_limits.dart`, gh #83): documents then hold when they were written
 (`at`), counted in memory; over a limit entries leave in the commit that
@@ -17180,6 +17186,8 @@ by `flush()` and `close()` in the collection `nucleus_box_order`.
 `Store` over a `memoryBox`.  `Database.checkpoint()` runs `CHECKPOINT`.
 
 > **New in 0.5.2.** `memoryBox`, `BoxLimits`, `Database.checkpoint()` (the package's 0.1.6) and the package `nucleus_graphql`.
+
+> **New in 0.5.4.** `memoryBox`'s `frozen` (the package's 0.1.8); `nucleus_graphql` (0.1.2) uses it unless told `frozen: false`.
 
 *Sync (DF7).*  A `Database` in the app is a device (§8.48): `sync`,
 `syncSettle`, `syncPending`, tested against a server

@@ -26141,3 +26141,17 @@ has the feature), DOCS, changelog.
   the notices by itself: `scripts/dart-licence.py` makes the published
   package's `LICENSE` of the driver's licence and the engine's (tried in a
   built bundle; pub.dev's score stays 160).
+- **2026-12-29** — **0.5.4, gh #85: a box in memory encoded each put.**
+  In a Flutter app with two large root entries a third of the time, on the
+  UI thread.  `frozen`, the caller's promise (as Dart's and Flutter's
+  immutable values): encoded once a commit, `identical` first in the
+  comparison that skips a put of the same json.  Not the default: a box
+  promises to write the value as it was put.  The `graphql` cache's code was
+  read (MIT) to see that it never changes an entry it has put.  *Measured*
+  (compiled, macOS arm64): 100 puts of 570 kB 180 → 0.3 ms, 5 ms till
+  durable; a root growing to 1.9 MB, 1,500 times, 14 s → 0.01 s in puts,
+  CPU 26 → 10.5 s.  *Not taken — encoding on another isolate*: to send
+  1.9 MB there takes 28 ms, to encode it 19.  Of twelve faults put in,
+  eleven were caught, the last after the test was sharpened.  *Found on the
+  way*: `Native.addressOf` fails in a program of `dart build cli` (Dart
+  3.14, also without nucleus); the declared functions are called there.

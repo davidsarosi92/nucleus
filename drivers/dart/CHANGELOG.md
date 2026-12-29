@@ -2,6 +2,13 @@
 
 ## 0.1.8 — 2026-12-29 (preview)
 
+- `memoryBox(frozen: true)`: the caller promises not to change a value it
+  has put. It is encoded when it is written, not at each put, and a put
+  that changes nothing writes nothing (gh #85).
+- Counting a value's bytes makes no copy of it, and is left out for a box
+  without limits.
+- `Database.open` finds the bundled engine in a program compiled by
+  `dart build cli` too; it needed `NUCLEUS_EMBEDDED_LIB` there.
 - The embedded engine may be built unmodified into closed programs: a
   permission beside its AGPL-3.0, in `COPYRIGHT`, for every version
   published so far.

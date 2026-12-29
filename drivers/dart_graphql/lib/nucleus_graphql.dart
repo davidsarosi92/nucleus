@@ -38,7 +38,11 @@ class NucleusStore extends Store {
   /// root ones ([isRoot]) never for room; an entry gone is asked of the
   /// server again.  [onError] is told what keeps a write from the
   /// database: the cache's writes are not waited for.  [copy]: entries are
-  /// copied on their way in and out.
+  /// copied on their way in and out.  [frozen]: an entry is encoded when it
+  /// is written, not at each put, and one put as it was is not written
+  /// ([BoxStore.memoryBox]): the cache never changes an entry it has put.  A
+  /// `TypePolicy` whose `merge` changes `existing` in place, where it should
+  /// return a new value, needs `false`.
   static Future<NucleusStore> open(
     BoxStore boxes, {
     String name = defaultName,
@@ -46,6 +50,7 @@ class NucleusStore extends Store {
     int? maxEntries,
     Duration? maxAge,
     bool copy = false,
+    bool frozen = true,
     void Function(Object error, StackTrace stack)? onError,
   }) async {
     final limited = maxBytes != null || maxEntries != null || maxAge != null;
@@ -54,6 +59,7 @@ class NucleusStore extends Store {
         name,
         limits: limited ? BoxLimits(maxBytes: maxBytes, maxEntries: maxEntries, maxAge: maxAge, keep: isRoot) : null,
         copy: copy,
+        frozen: frozen,
         onError: onError ?? (_, _) {},
       ),
     );

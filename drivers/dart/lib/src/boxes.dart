@@ -82,6 +82,12 @@ class BoxStore {
   /// - [onError]: called with what keeps a write from the database.
   /// - [follow]: what other sessions write to the box is taken over (a
   ///   live query, on a session of its own); else it is the only writer.
+  /// - [frozen]: the caller's promise that a value put, or read, is never
+  ///   changed afterwards.  It is then encoded when it is written, not at
+  ///   each put, and a put that changes nothing writes nothing.  What only
+  ///   the encoding tells comes later: a value json does not hold (`22023`)
+  ///   or one larger than [BoxLimits.maxBytes] (`53400`) fails the put's
+  ///   [Future], and its entry leaves the box.
   /// - [copy]: values are copied on their way in and out, so changing one
   ///   in the hand does not change the box's; else they are shared, as in
   ///   a [Map].
@@ -93,11 +99,13 @@ class BoxStore {
     void Function(Object error, StackTrace stack)? onError,
     bool follow = false,
     bool copy = false,
+    bool frozen = false,
   }) async {
     final open = _memory[name] ??= () async {
-      final box = MemoryBox<V>._(await _make<V>(name, null), limits == null ? null : Keeper(limits), copy, onError);
+      final keeper = limits == null ? null : Keeper(limits);
+      final box = MemoryBox<V>._(await _make<V>(name, null), keeper, copy, frozen, follow, onError);
       try {
-        await box._open(follow);
+        await box._open();
       } catch (_) {
         await box._end();
         rethrow;
@@ -157,24 +165,62 @@ class BoxStore {
   }
 }
 
-/// An entry to be written: its document, as json.
+/// An entry to be written: its document, as json — made at once, or
+/// ([_Put.later]) when it is asked for, of the value as it is then.
 class _Put {
-  final String doc;
-  final int bytes;
-  final int at;
-  _Put(this.doc, this.bytes, this.at);
+  final Object key;
+  final int at = Keeper.now();
+  Object? _value;
+  String? _doc;
 
-  static _Put of(Object key, Object? value) {
+  /// What [BoxLimits.maxBytes] counts, where [counted]: a guess until the
+  /// document is made.
+  int bytes;
+  final bool counted;
+
+  _Put(this.key, Object? value, {required this.counted}) : _value = value, bytes = 0 {
     _checked(key);
-    final at = Keeper.now();
+    encode();
+  }
+
+  _Put.later(this.key, this._value, this.bytes, {required this.counted});
+
+  bool get isEncoded => _doc != null;
+  String get doc => _doc!;
+
+  void encode() {
+    if (_doc != null) return;
     final String k = jsonEncode(key), v;
     try {
-      v = Json(value).text;
+      v = Json(_value).text;
     } catch (e) {
-      throw NucleusError('the value at $key is not what json holds: $e', '22023');
+      throw _notJson(key, e);
     }
-    return _Put('{"_id":$k,"v":$v,"at":$at}', utf8.encode(v).length + utf8.encode(k).length, at);
+    if (counted) bytes = _utf8Length(v) + _utf8Length(k);
+    _doc = '{"_id":$k,"v":$v,"at":$at}';
+    _value = null;
   }
+}
+
+NucleusError _notJson(Object key, Object e) => NucleusError('the value at $key is not what json holds: $e', '22023');
+
+/// How many bytes [s] is in UTF-8, without making them (a lone half of a
+/// surrogate pair is written as U+FFFD).
+int _utf8Length(String s) {
+  var n = s.length;
+  for (var i = 0; i < s.length; i++) {
+    final c = s.codeUnitAt(i);
+    if (c < 0x80) continue;
+    if (c < 0x800) {
+      n += 1;
+    } else if (c & 0xFC00 == 0xD800 && i + 1 < s.length && s.codeUnitAt(i + 1) & 0xFC00 == 0xDC00) {
+      n += 2;
+      i++;
+    } else {
+      n += 2;
+    }
+  }
+  return n;
 }
 
 /// An entry read.
@@ -304,7 +350,7 @@ class Box<V> {
   /// Puts and deletes with the limits kept, in one commit.
   Future<void> _change(Map<Object, V> put, Iterable<Object> delete) async {
     final keeper = _keeper!;
-    final puts = {for (final e in put.entries) e.key: _Put.of(e.key, e.value)};
+    final puts = {for (final e in put.entries) e.key: _Put(e.key, e.value, counted: true)};
     keeper.admit({for (final e in puts.entries) e.key: e.value.bytes});
     final w = _Writes();
     for (final e in puts.entries) {

@@ -30,6 +30,13 @@ final client = GraphQLClient(link: link, cache: GraphQLCache(store: store));
 - Without `onError`, a failed write is silent; it is tried again with the
   next one, and `flush()` throws it.
 
+> **New in 0.5.4.** `frozen`, in the package's 0.1.2.
+
+- An entry is encoded when it is written, not at each put, and one put as it
+  was is not written: the cache never changes an entry it has put. If a
+  `TypePolicy` of yours has a `merge` that changes `existing` in place (it
+  should return a new value), open the store with `frozen: false`.
+
 Any other interface that reads at once can be put over a `MemoryBox` the
 same way: this package is one short file.
 

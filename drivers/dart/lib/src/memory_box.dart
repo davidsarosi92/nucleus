@@ -26,7 +26,8 @@ class _Writes {
 /// A write changes memory at once and returns a [Future] that completes
 /// when it is durable.  Writes made while one is on its way are joined:
 /// a key put ten times meanwhile is written once.  What is written is the
-/// value as it was when it was put.
+/// value as it was when it was put, so each put encodes it; for a box
+/// opened `frozen` it is encoded when it is written.
 ///
 /// **A write that fails** leaves memory as it is and is kept
 /// ([unsaved]): it goes again with the next write, or with [flush].  Its
@@ -41,6 +42,8 @@ class MemoryBox<V> {
   final Box<V> box;
   final Keeper? _keeper;
   final bool _copy;
+  final bool _frozen;
+  final bool _follow;
   final void Function(Object error, StackTrace stack)? _onError;
 
   final Map<Object, V> _values = {};
@@ -59,13 +62,13 @@ class MemoryBox<V> {
   final Set<Object> _touched = {};
   bool _touchedAll = false;
 
-  MemoryBox._(this.box, this._keeper, this._copy, this._onError);
+  MemoryBox._(this.box, this._keeper, this._copy, this._frozen, this._follow, this._onError);
 
   String get name => box.name;
 
-  Future<void> _open(bool follow) async {
+  Future<void> _open() async {
     final db = await _client();
-    if (follow) {
+    if (_follow) {
       // (Set up before the entries are read, so none is missed.)
       _following = (await box.watching()).listen(
         (e) => _seen(e.key),
@@ -122,7 +125,8 @@ class MemoryBox<V> {
     return _values;
   }
 
-  /// What it holds, and what left it for its limits.
+  /// What it holds, and what left it for its limits.  (`frozen`, a new
+  /// value's bytes are counted once it is written.)
   BoxStats get stats => BoxStats(length, _keeper?.bytes ?? 0, _keeper?.evictions ?? 0, _keeper?.expired ?? 0);
 
   void _open_() {
@@ -137,18 +141,61 @@ class MemoryBox<V> {
   /// Puts every entry of [entries], in one commit.
   Future<void> putAll(Map<Object, V> entries) {
     _open_();
-    final puts = {for (final e in entries.entries) e.key: _Put.of(e.key, e.value)};
-    _keeper?.admit({for (final e in puts.entries) e.key: e.value.bytes});
-    final w = _writes();
-    for (final e in puts.entries) {
-      final v = entries[e.key] as V;
-      _values[e.key] = _copy ? _copyOf(v) as V : v;
-      _keeper?.put(e.key, e.value.bytes, e.value.at);
-      w.entries[e.key] = e.value;
-      _touch(e.key);
+    final keeper = _keeper;
+    // (Where nothing leaves to make room, a put past a limit is refused at
+    // once: its size is wanted now.)
+    final later = _frozen && keeper?.limits.evict != Evict.none;
+    final puts = <Object, _Put>{};
+    final held = <Object, V>{};
+    for (final MapEntry(:key, :value) in entries.entries) {
+      _checked(key);
+      if (_isHeld(key, value)) {
+        held[key] = value;
+      } else if (later) {
+        final v = held[key] = _copy ? _copied(key, value) : value;
+        puts[key] = _Put.later(key, v, keeper?.sizeOf(key) ?? 0, counted: keeper != null);
+      } else {
+        puts[key] = _Put(key, value, counted: keeper != null);
+        held[key] = _copy ? _copyOf(value) as V : value;
+      }
     }
+    if (!later) keeper?.admit({for (final e in puts.entries) e.key: e.value.bytes});
+    final w = puts.isEmpty ? null : _writes();
+    for (final MapEntry(:key, :value) in held.entries) {
+      final put = puts[key];
+      if (put == null) {
+        keeper?.read(key);
+        if (!_copy) _values[key] = value;
+        continue;
+      }
+      _values[key] = value;
+      keeper?.put(key, put.bytes, put.at);
+      w!.entries[key] = put;
+      _touch(key);
+    }
+    if (w == null) return _durable();
     _makeRoom();
     return w.done.future;
+  }
+
+  /// Whether putting [value] at [key] changes nothing.  Only of a `frozen`
+  /// box can that be told, and only where the time of the write does not
+  /// count, nor others write.
+  bool _isHeld(Object key, V value) {
+    if (!_frozen || _follow || !_values.containsKey(key)) return false;
+    final limits = _keeper?.limits;
+    if (limits != null && (limits.maxAge != null || limits.evict == Evict.oldest)) return false;
+    // (To be written still, not encoded yet: the new one goes instead.)
+    if (_waiting?.entries.containsKey(key) ?? false) return false;
+    return _isSame(_values[key], value);
+  }
+
+  V _copied(Object key, V value) {
+    try {
+      return _copyOf(value) as V;
+    } catch (e) {
+      throw _notJson(key, e); // (One that holds itself, or keys no text.)
+    }
   }
 
   /// Deletes the value at [key].
@@ -188,15 +235,17 @@ class MemoryBox<V> {
   Future<void> flush() async {
     if (!_closed || _closing != null) {
       final keeper = _keeper;
-      if (_unsaved != null || _waiting != null) {
-        await _writes().done.future;
-      } else {
-        await _writing?.done.future;
-      }
+      await _durable();
       if (keeper != null && keeper.moved && keeper.limits.evict == Evict.lru) {
         await box._saveOrder(await _client(), keeper);
       }
     }
+  }
+
+  /// Completes once every write made so far is durable.
+  Future<void> _durable() {
+    if (_unsaved != null || _waiting != null) return _writes().done.future;
+    return _writing?.done.future ?? Future.value();
   }
 
   /// [flush], then the box is closed.  A write that fails leaves it open.
@@ -258,10 +307,16 @@ class MemoryBox<V> {
     while (_waiting != null) {
       final w = _writing = _waiting!;
       _waiting = null;
+      final refused = _encode(w);
       try {
         await box._write(await _client(), w);
         _writing = null;
-        w.done.complete();
+        if (refused == null) {
+          w.done.complete();
+        } else {
+          if (_onError != null) w.done.future.ignore();
+          w.done.completeError(refused, StackTrace.current);
+        }
       } catch (e, s) {
         _writing = null;
         final next = _waiting;
@@ -276,6 +331,33 @@ class MemoryBox<V> {
       }
     }
     _running = null;
+  }
+
+  /// Encodes the values of [w] put to be encoded later, whose sizes are
+  /// known then: what is over the limits leaves in the same commit.  A
+  /// value that cannot be written leaves the box, that the rest be; the
+  /// first one's error is returned.
+  Object? _encode(_Writes w) {
+    // (Called as [w] is taken: it has the last value of each of its keys.)
+    if (!_frozen) return null;
+    final keeper = _keeper;
+    Object? refused;
+    for (final put in List.of(w.entries.values)) {
+      if (put == null || put.isEncoded) continue;
+      try {
+        put.encode();
+        keeper?.admit({put.key: put.bytes});
+        keeper?.resize(put.key, put.bytes);
+      } catch (e, s) {
+        refused ??= e;
+        _drop(w, put.key);
+        _failed(e, s);
+      }
+    }
+    for (final key in keeper?.evict() ?? const <Object>[]) {
+      _drop(w, key);
+    }
+    return refused;
   }
 
   void _failed(Object e, StackTrace s) => _onError?.call(e, s);
@@ -333,6 +415,31 @@ class MemoryBox<V> {
       _reading = false;
     }
   }
+}
+
+/// Whether [a] and [b] are the same json, for sure: of other objects than
+/// json's only the same one is.
+bool _isSame(Object? a, Object? b, [int depth = 0]) {
+  // (Of numbers `identical` compares the value, and 1 is not 1.0.)
+  if (identical(a, b)) return true;
+  if (depth > 500) return false;
+  if (a is String) return a == b;
+  if (a is Map) {
+    if (b is! Map || a.length != b.length) return false;
+    for (final MapEntry(:key, :value) in a.entries) {
+      final other = b[key];
+      if (other == null && !b.containsKey(key) || !_isSame(value, other, depth + 1)) return false;
+    }
+    return true;
+  }
+  if (a is List) {
+    if (b is! List || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_isSame(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 /// [v], json's, its maps and lists made anew.

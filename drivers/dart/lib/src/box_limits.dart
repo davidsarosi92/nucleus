@@ -130,6 +130,17 @@ class Keeper {
     moved = true;
   }
 
+  /// The bytes of the entry at [key], as far as known (0 without one).
+  int sizeOf(Object key) => _entries[key]?.bytes ?? 0;
+
+  /// The entry at [key] takes [bytes]: known only now.
+  void resize(Object key, int bytes) {
+    final e = _entries[key];
+    if (e == null) return;
+    _bytes += bytes - e.bytes;
+    e.bytes = bytes;
+  }
+
   void remove(Object key) => _bytes -= _entries.remove(key)?.bytes ?? 0;
 
   void clear() {

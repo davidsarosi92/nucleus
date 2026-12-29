@@ -16,4 +16,4 @@ environment:
 dependencies:
   graphql: ^5.2.0
   meta: ^1.7.0
-  nucleus_db: ^0.1.6
+  nucleus_db: ^0.1.8

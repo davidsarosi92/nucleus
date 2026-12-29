@@ -241,6 +241,10 @@ for lang in "${langs[@]}"; do
         "$root/drivers/dart" "$lib" >"$app/pubspec.yaml"
       printf "import '%s' as t;\nFuture<void> main() => t.main();\n" "$root/drivers/dart/test/nucleus_test.dart" >"$app/bin/main.dart"
       (cd "$app" && dart pub get >/dev/null && NUCLEUS_URL="file:$work/dart-embedded" dart run bin/main.dart)
+      # And compiled ahead of time, the library beside the program.
+      printf "import 'package:nucleus_db/nucleus_db.dart';\nFuture<void> main() async {\n  final db = await Database.open(':memory:');\n  final c = await db.connect();\n  print('compiled: \${(await c.query('SELECT 6 * 7')).rows[0][0]}');\n  await db.close();\n}\n" >"$app/bin/compiled.dart"
+      (cd "$app" && dart build cli -t bin/compiled.dart -o "$work/dart-compiled" >/dev/null \
+        && "$work/dart-compiled/bundle/bin/compiled" | tee /dev/stderr | grep -qx 'compiled: 42')
       # The package's example, as its page on pub.dev shows it.
       printf "import '%s' as e;\nFuture<void> main() => e.main();\n" "$root/drivers/dart/example/main.dart" >"$app/bin/example.dart"
       (cd "$app" && dart run bin/example.dart) ;;

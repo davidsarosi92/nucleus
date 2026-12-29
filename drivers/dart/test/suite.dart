@@ -927,6 +927,154 @@ void common() {
     await s2.close();
   });
 
+  test('a box in memory, its values frozen', () async {
+    final base = await open();
+    final store = BoxStore(base, open);
+    final name = table();
+    final errors = <String?>[];
+    final box = await store.memoryBox<Object?>(
+      name,
+      frozen: true,
+      onError: (e, _) => errors.add(e is NucleusError ? e.code : '$e'),
+    );
+    final plain = await store.box<Object?>(name);
+    // Encoded as it is written, once however often it was put.
+    final one = _Counted();
+    for (var i = 0; i < 100; i++) {
+      box.put('a', {'i': i, 'one': one});
+    }
+    eq((box.get('a') as Map)['i'], 99);
+    await box.flush();
+    eq(one.encoded, 1);
+    eq(await plain.get('a'), {'i': 99, 'one': 'one'});
+    // Also while a commit is on its way: the last one is what stays.
+    final many = _Counted();
+    for (var i = 0; i < 50; i++) {
+      box.put('a', {'i': i, 'many': many});
+      if (i % 10 == 0) await Future<void>.delayed(Duration.zero);
+    }
+    await box.flush();
+    check(many.encoded <= 6, 'encoded ${many.encoded} times');
+    eq(await plain.get('a'), {'i': 49, 'many': 'one'});
+    // Put as it is: nothing is written.
+    Map<String, Object?> value(Object? last) => {
+      'n': 1,
+      's': 'x',
+      'l': [1, 2.5, null, true],
+      'm': {'k': last},
+    };
+    await box.put('v', value(1));
+    await base.query('DELETE FROM ${ident(name)}');
+    await box.put('v', value(1));
+    await box.flush();
+    eq(await plain.keys(), []);
+    // Any difference is: another value, an absent key for a null, a length.
+    for (final v in [
+      value(2),
+      value(null),
+      {
+        ...value(null),
+        'm': {'other': null},
+      },
+      {
+        ...value(1),
+        'l': [1, 2.5, null],
+      },
+      null,
+      'x',
+    ]) {
+      await box.put('v', v);
+      eq(await plain.get('v'), v);
+      eq(box.get('v'), v);
+    }
+    // What json does not hold is told as it is written; the rest is.
+    final loop = <Object?>[];
+    loop.add(loop);
+    box.put('good', 1).ignore();
+    await fails('22023', () => box.put('v', loop));
+    eq(errors, ['22023']);
+    eq([box.containsKey('v'), box.unsaved], [false, 0]);
+    eq(await plain.toMap(), {'good': 1});
+    // One that failed to be written goes again, also where it is put again
+    // as it was.
+    await base.query('ALTER TABLE ${ident(name)} RENAME TO ${ident('${name}_away')}');
+    await fails(null, () => box.put('later', value(1)));
+    await base.query('ALTER TABLE ${ident('${name}_away')} RENAME TO ${ident(name)}');
+    await box.put('later', value(1));
+    eq(box.unsaved, 0);
+    eq(await plain.get('later'), value(1));
+    // Emptied, then put as it was before.
+    box.clear();
+    await box.put('good', 1);
+    eq(await plain.toMap(), {'good': 1});
+    await store.deleteBox(name);
+
+    // With limits: the size is known at the commit, which keeps them.
+    final sized = table();
+    Future<int> stored() async =>
+        (await base.query(
+              "SELECT coalesce(sum(octet_length((doc -> 'v')::text) + octet_length(_id::text)), 0)::int FROM ${ident(sized)}",
+            )).rows[0][0]
+            as int;
+    var b = await store.memoryBox<Object?>(
+      sized,
+      frozen: true,
+      limits: BoxLimits(maxBytes: 1000, keep: (k) => k == 'root'),
+      onError: (_, _) {},
+    );
+    b.put('root', 'é€😀' * 10);
+    for (var i = 0; i < 30; i++) {
+      b.put(i, 'x' * 98);
+    }
+    await b.flush();
+    eq(await stored(), b.stats.bytes);
+    check(b.stats.bytes <= 1000 && b.length >= 8 && b.containsKey('root') && b.containsKey(29), '${b.stats}');
+    // One grown past them by puts of its own: others leave for it.
+    b.put(29, 'x' * 10);
+    b.put(29, 'x' * 600);
+    await b.flush();
+    eq(await stored(), b.stats.bytes);
+    check(b.stats.bytes <= 1000 && b.containsKey(29), '${b.stats}');
+    // Larger than the limit alone: it leaves, what came with it is kept.
+    b.put('small', 1).ignore();
+    await fails('53400', () => b.put(29, 'x' * 1000));
+    eq([b.containsKey(29), b.get('small')], [false, 1]);
+    eq((await (await store.box<Object?>(sized)).keys()).toSet(), b.keys.toSet());
+    await store.deleteBox(sized);
+
+    // Where nothing leaves for room, refused at once.
+    b = await store.memoryBox<Object?>(sized, frozen: true, limits: const BoxLimits(maxBytes: 100, evict: Evict.none));
+    await b.put('a', 'x' * 50);
+    await fails('53400', () async => b.put('b', 'x' * 50));
+    eq(b.keys, ['a']);
+    await fails('53400', () async => b.put('a', 'x' * 200));
+    eq(b.get('a'), 'x' * 50);
+    await store.deleteBox(sized);
+    // With an age, a put renews it, though the value is the same.
+    b = await store.memoryBox<Object?>(
+      sized,
+      frozen: true,
+      limits: const BoxLimits(maxAge: Duration(milliseconds: 1500)),
+    );
+    await b.put('a', 1);
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    await b.put('a', 1);
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    eq(b.get('a'), 1);
+    await store.deleteBox(sized);
+    // Copied too: a value in the hand may change.
+    b = await store.memoryBox<Object?>(sized, frozen: true, copy: true);
+    final list = <Object?>[1];
+    b.put('l', list);
+    list.add(2);
+    await b.flush();
+    eq(await (await store.box<Object?>(sized)).get('l'), [1]);
+    await b.put('l', list);
+    eq(await (await store.box<Object?>(sized)).get('l'), [1, 2]);
+    await store.deleteBox(sized);
+    await store.close();
+  });
+
   test('a box in memory follows what others write', () async {
     final store = BoxStore(await open(), open);
     final name = table();
@@ -1054,4 +1202,15 @@ void common() {
     }
     await store.close();
   });
+}
+
+/// Counts how often it was encoded.
+class _Counted {
+  int encoded = 0;
+
+  @override
+  String toString() {
+    encoded++;
+    return 'one';
+  }
 }

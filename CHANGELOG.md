@@ -12,6 +12,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## 0.5.4 — 2026-12-29 (preview)
 
+- The Dart package's box in memory encodes a value when it is written, not
+  at each put, where the caller promises not to change it (`frozen`);
+  `nucleus_graphql` does (gh #85).
 - The embedded edition may be built into closed programs, app stores
   included, as long as the engine is unmodified: an additional permission
   beside the AGPL-3.0 (its section 7), in `COPYRIGHT`.  It holds for every

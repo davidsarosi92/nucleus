@@ -78,7 +78,7 @@ const _symbols = [
 ];
 
 /// The engine's functions, by their addresses (which any isolate of the
-/// process may use).
+/// process may use); with none given, as the bundled library declares them.
 final class _Api {
   final List<int> addresses;
   final _Version version;
@@ -93,7 +93,9 @@ final class _Api {
   final _AllocD alloc;
   final _DeallocD dealloc;
 
-  _Api(this.addresses)
+  factory _Api(List<int> addresses) => addresses.isEmpty ? _Api._bundled() : _Api._at(addresses);
+
+  _Api._at(this.addresses)
     : version = Pointer<NativeFunction<_Version>>.fromAddress(addresses[0]).asFunction(),
       open = Pointer<NativeFunction<_OpenN>>.fromAddress(addresses[1]).asFunction(),
       connect = Pointer<NativeFunction<_ConnectN>>.fromAddress(addresses[2]).asFunction(),
@@ -105,6 +107,21 @@ final class _Api {
       freeError = Pointer<NativeFunction<_FreeErrorN>>.fromAddress(addresses[8]).asFunction(),
       alloc = Pointer<NativeFunction<_AllocN>>.fromAddress(addresses[9]).asFunction(),
       dealloc = Pointer<NativeFunction<_DeallocN>>.fromAddress(addresses[10]).asFunction();
+
+  /// The bundled library's functions, called by their declarations.
+  _Api._bundled()
+    : addresses = const [],
+      version = _nceVersion,
+      open = _nceOpen,
+      connect = _nceConnect,
+      send = _nceSend,
+      recv = _nceRecv,
+      end = _nceEnd,
+      disconnect = _nceDisconnect,
+      close = _nceClose,
+      freeError = _nceFreeError,
+      alloc = _nceAlloc,
+      dealloc = _nceDealloc;
 
   /// [s] as a NUL-terminated C string of the engine's memory; [use] it, then
   /// freed.
@@ -151,6 +168,30 @@ String cString(Pointer<Uint8> p) {
 _Api? _api;
 String? _apiFrom;
 
+/// Where the bundled library's functions are: none where
+/// `Native.addressOf` fails, as it does in a program compiled by
+/// `dart build cli` (Dart 3.14); a call finds the library there.
+List<int> _bundledAddresses() {
+  try {
+    return [
+      Native.addressOf<NativeFunction<_Version>>(_nceVersion).address,
+      Native.addressOf<NativeFunction<_OpenN>>(_nceOpen).address,
+      Native.addressOf<NativeFunction<_ConnectN>>(_nceConnect).address,
+      Native.addressOf<NativeFunction<_SendN>>(_nceSend).address,
+      Native.addressOf<NativeFunction<_RecvN>>(_nceRecv).address,
+      Native.addressOf<NativeFunction<_EndN>>(_nceEnd).address,
+      Native.addressOf<NativeFunction<_EndN>>(_nceDisconnect).address,
+      Native.addressOf<NativeFunction<_CloseN>>(_nceClose).address,
+      Native.addressOf<NativeFunction<_FreeErrorN>>(_nceFreeError).address,
+      Native.addressOf<NativeFunction<_AllocN>>(_nceAlloc).address,
+      Native.addressOf<NativeFunction<_DeallocN>>(_nceDealloc).address,
+    ];
+  } on ArgumentError {
+    _nceVersion(); // (Fails where there is no library.)
+    return const [];
+  }
+}
+
 /// The engine: the library at [path] (or NUCLEUS_EMBEDDED_LIB's), else the
 /// one the build hook bundled.
 _Api _load(String? path) {
@@ -167,19 +208,7 @@ _Api _load(String? path) {
       final lib = DynamicLibrary.open(path);
       addresses = [for (final s in _symbols) lib.lookup<Void>(s).address];
     } else {
-      addresses = [
-        Native.addressOf<NativeFunction<_Version>>(_nceVersion).address,
-        Native.addressOf<NativeFunction<_OpenN>>(_nceOpen).address,
-        Native.addressOf<NativeFunction<_ConnectN>>(_nceConnect).address,
-        Native.addressOf<NativeFunction<_SendN>>(_nceSend).address,
-        Native.addressOf<NativeFunction<_RecvN>>(_nceRecv).address,
-        Native.addressOf<NativeFunction<_EndN>>(_nceEnd).address,
-        Native.addressOf<NativeFunction<_EndN>>(_nceDisconnect).address,
-        Native.addressOf<NativeFunction<_CloseN>>(_nceClose).address,
-        Native.addressOf<NativeFunction<_FreeErrorN>>(_nceFreeError).address,
-        Native.addressOf<NativeFunction<_AllocN>>(_nceAlloc).address,
-        Native.addressOf<NativeFunction<_DeallocN>>(_nceDealloc).address,
-      ];
+      addresses = _bundledAddresses();
     }
   } catch (e) {
     throw NucleusError(
