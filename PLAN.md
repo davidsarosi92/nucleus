@@ -22130,6 +22130,13 @@ module and driver versions work with which server.
     release's `dart-engines.json` in as `hook/engines.json` (DF3's
     "Open: the engine's licence files" — they go in as `engine/`).
     pub.dev wants the first version published by hand.
+    *2026-12-29:* `nucleus_graphql` goes out the same way, from a tag of
+    its own (`dart-graphql-v<version>`: the two packages' versions are
+    counted apart, and would meet under one name), after the release's
+    `nucleus_db` is there and tested against that one.  `compat.py`
+    counts it among the drivers, so a change without a new version stops
+    a release; a change of `nucleus_db` alone asks for none, for it
+    takes a range of its versions.
   - *Docker Hub (D4)*: the one buildx run tags both registries, with
     `--sbom=true --provenance=mode=max`; the page from
     `packaging/DOCKERHUB.md` through Docker Hub's API (the repository's

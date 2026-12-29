@@ -865,13 +865,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pub ')
-          if python3 scripts/registries.py published pub "$name" "$version"; then
-            echo "$name $version: on pub.dev already"
-          else
-            tag="dart-v$version"
+          # Each package from a tag of its own (its tag pattern on pub.dev):
+          # their versions are counted apart.
+          for package in nucleus_db:dart-v nucleus_graphql:dart-graphql-v; do
+            name=${package%%:*}
+            read -r _ _ version < <(python3 scripts/registries.py versions | grep "^pub $name ")
+            if python3 scripts/registries.py published pub "$name" "$version"; then
+              echo "$name $version: on pub.dev already"
+              continue
+            fi
+            tag="${package#*:}$version"
             if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
               gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$(git rev-parse HEAD)"
             fi
-            gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" -f release="$GITHUB_REF_NAME"
-          fi
+            gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" \
+              -f release="$GITHUB_REF_NAME" -f package="$name"
+          done

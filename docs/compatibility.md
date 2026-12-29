@@ -161,6 +161,7 @@ a server they agree on the lower of theirs.
 | C++ | 0.1.3 | 17 | protocol 17 | — |
 | Swift | 0.2.2 | 17 | protocol 17 | this release's (store 1–4) |
 | Dart / Flutter | 0.1.6 | 17 | protocol 17 | — |
+| Dart: the `graphql` package's cache | 0.1.0 | 17 | protocol 17 | — |
 | .NET | 0.1.1 | 17 | protocol 17 | — |
 | Go | 0.1.0 | 17 | protocol 17 | — |
 
@@ -182,8 +183,9 @@ checks each before a release tag is built, against the release before it:
   breaking when it moves to another extension API (it no longer builds
   with an older server).
 - **A driver** — its own version, raised when it (or the driver it is
-  built on) changed; a minor at least when it speaks a new protocol
-  version.  A driver reads every protocol version from 1 on, so it works
-  with every server release that still speaks one it does.
+  built on, unless it takes a range of that one's versions) changed; a
+  minor at least when it speaks a new protocol version.  A driver reads
+  every protocol version from 1 on, so it works with every server release
+  that still speaks one it does.
 - **Each changelog** names the version: the entries under `## Unreleased`
   move under `## <version>` before the tag.

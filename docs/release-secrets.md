@@ -24,7 +24,7 @@ gh variable list --env release
 
 | Environment | Who may use it | Holds |
 |---|---|---|
-| `release` | the release workflow's jobs (a tag push `v*`), `publish-dart.yml` | the signing key, the registries' tokens, the mirror's and the website's tokens |
+| `release` | the release workflow's jobs (a tag push `v*`, or by hand from `dotnet-v*`), `publish-dart.yml` (from `dart-v*`, `dart-graphql-v*`) | the signing key, the registries' tokens, the mirror's and the website's tokens |
 | `mirror` | `mirror.yml` on `main` only | `DRIVERS_MIRROR_TOKEN` |
 
 A registry's job is switched on by a **repository** variable
@@ -73,7 +73,7 @@ environment's.  Off, the job is skipped and nothing else changes.
 | keyserver.ubuntu.com | the release key's public half | Central checks the bundles' signatures against a public keyserver |
 | Docker Hub | the organization `nucleusdb`, its repository `nucleus` | the image's public name |
 | DigitalOcean | the Space `nucleus-storage` (fra1), its CDN on `download.nucleusdb.org` with a Let's Encrypt certificate | the download mirror |
-| pub.dev | `nucleus_db`'s first version published by hand; then "automated publishing" from `publish-dart.yml` (workflow_dispatch enabled, environment `release`) | pub.dev publishes only from the workflow it names |
+| pub.dev | the first version of `nucleus_db` and of `nucleus_graphql` published by hand; then, for each, "automated publishing" from this repository (workflow_dispatch enabled, environment `release`), the tag patterns `dart-v{{version}}` and `dart-graphql-v{{version}}` | pub.dev publishes only from the workflow it names |
 
 ## Renewing and revoking
 

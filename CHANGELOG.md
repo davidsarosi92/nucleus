@@ -10,6 +10,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- A release publishes the Dart package `nucleus_graphql` as well, when its
+  version is new; `docs/compatibility.md` lists it.
+
 ## 0.5.2 — 2026-12-28 (preview)
 
 - Faster: an `INSERT`, `UPDATE` or `DELETE` that comes again by the same

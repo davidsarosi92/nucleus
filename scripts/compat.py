@@ -40,7 +40,8 @@ DRIVER_OLDEST_PROTOCOL = 1
 # The drivers: where each keeps its version and the protocol version it
 # speaks.  `uses` — a driver built on another speaks that one's protocol
 # (and changes when it does); `engine` — it carries the embedded engine
-# too, of the release it is built with.
+# too, of the release it is built with.  `follows` False — built on another
+# by a range of its versions, so it need not change when that one does.
 DRIVERS = [
     {"name": "rust", "label": "Rust (`nucleus-client`)", "dir": "crates/client",
      "version": ("Cargo.toml", "workspace"),
@@ -71,6 +72,9 @@ DRIVERS = [
     {"name": "dart", "label": "Dart / Flutter", "dir": "drivers/dart",
      "version": ("drivers/dart/pubspec.yaml", r"(?m)^version: (\S+)"),
      "protocol": ("drivers/dart/lib/src/client.dart", r"(?m)^const protocolVersion = (\d+);")},
+    {"name": "dart_graphql", "label": "Dart: the `graphql` package's cache", "dir": "drivers/dart_graphql",
+     "uses": "dart", "follows": False,
+     "version": ("drivers/dart_graphql/pubspec.yaml", r"(?m)^version: (\S+)")},
     {"name": "dotnet", "label": ".NET", "dir": "drivers/dotnet",
      "version": ("drivers/dotnet/src/Nucleus.Data/Nucleus.Data.csproj", r"<Version>([^<]+)</Version>"),
      "protocol": ("drivers/dotnet/src/Nucleus.Data/Session.cs", r"ProtocolVersion = (\d+);")},
@@ -424,9 +428,10 @@ checks each before a release tag is built, against the release before it:
   breaking when it moves to another extension API (it no longer builds
   with an older server).
 - **A driver** — its own version, raised when it (or the driver it is
-  built on) changed; a minor at least when it speaks a new protocol
-  version.  A driver reads every protocol version from 1 on, so it works
-  with every server release that still speaks one it does.
+  built on, unless it takes a range of that one's versions) changed; a
+  minor at least when it speaks a new protocol version.  A driver reads
+  every protocol version from 1 on, so it works with every server release
+  that still speaks one it does.
 - **Each changelog** names the version: the entries under `## Unreleased`
   move under `## <version>` before the tag.
 """
@@ -732,7 +737,7 @@ def cmd_release(tag):
                 must.append(f"driver {n}")
                 continue
             dirs = [d["dir"]] + ([next(e["dir"] for e in DRIVERS if e["name"] == d["uses"])]
-                                 if d.get("uses") else [])
+                                 if d.get("uses") and d.get("follows", True) else [])
             if changed(prev, dirs) or o["version"] != x["version"]:
                 r = "minor" if o["protocol"] != x["protocol"] else "patch"
                 need(errors, f"driver {n}", o["version"], x["version"], r)

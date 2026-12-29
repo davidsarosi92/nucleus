@@ -121,6 +121,7 @@ def versions():
         ("maven", f"{GROUP}:nucleus-hibernate", driver_version("hibernate")),
         ("maven", f"{GROUP}:nucleus-android", driver_version("android")),
         ("pub", "nucleus_db", driver_version("dart")),
+        ("pub", "nucleus_graphql", driver_version("dart_graphql")),
         ("swift", "nucleus-swift", driver_version("swift")),
         ("go", "nucleus-go", driver_version("go")),
         ("nuget", "NucleusDB.Data", driver_version("dotnet")),

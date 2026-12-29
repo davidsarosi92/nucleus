@@ -11,6 +11,11 @@
 # downloads is AGPL-3.0-only), then published by pub.dev's trust in
 # this workflow (its admin page: this repository, "publishing from
 # workflow_dispatch events" enabled; no token).
+#
+# And nucleus_graphql (drivers/dart_graphql), from its tag
+# `dart-graphql-v<its version>`: once the nucleus_db of the release is on
+# pub.dev, tested against that one, as its users will have it, not
+# against the driver beside it.
 name: publish-dart
 
 on:
@@ -19,6 +24,11 @@ on:
       release:
         description: "The release whose engines the package names (v0.3.0, …)"
         required: true
+      package:
+        description: "The package to publish"
+        type: choice
+        options: [nucleus_db, nucleus_graphql]
+        default: nucleus_db
 
 defaults:
   run:
@@ -27,6 +37,7 @@ defaults:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     environment: release
     permissions:
       contents: read
@@ -37,6 +48,7 @@ jobs:
           ref: ${{ inputs.release }}
       - uses: dart-lang/setup-dart@v1
       - name: The release's engines and notices
+        if: ${{ inputs.package == 'nucleus_db' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
@@ -52,7 +64,30 @@ jobs:
             "THIRD_PARTY.md and in the release's THIRD_PARTY_CRATES.md.  The driver itself is MIT (../LICENSE)." \
             > drivers/dart/engine/README.md
       - name: Publish
+        if: ${{ inputs.package == 'nucleus_db' }}
         working-directory: drivers/dart
         run: |
           dart pub get
+          dart pub publish --force
+      - name: The driver it is built on, on pub.dev
+        if: ${{ inputs.package == 'nucleus_graphql' }}
+        run: |
+          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pub nucleus_db ')
+          for _ in $(seq 1 60); do
+            if python3 scripts/registries.py published pub "$name" "$version"; then
+              echo "$name $version: there"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::$name $version is not on pub.dev after 20 minutes"
+          exit 1
+      - name: Test and publish nucleus_graphql
+        if: ${{ inputs.package == 'nucleus_graphql' }}
+        working-directory: drivers/dart_graphql
+        run: |
+          git rm -q pubspec_overrides.yaml
+          dart pub get
+          dart analyze --fatal-infos .
+          timeout 300 dart run test/store_test.dart
           dart pub publish --force

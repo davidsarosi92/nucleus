@@ -2541,6 +2541,7 @@ each is kept and why, without values: `docs/release-secrets.md`.
 | Go (`PUBLISH_GO`) | `github.com/davidsarosi92/nucleus-go` (the mirror) tagged `v<version>` with the Go driver's version | Go's checksum database | `DRIVERS_MIRROR_TOKEN` in `release`, with access to `nucleus-go` |
 | NuGet (`PUBLISH_NUGET`) | `NucleusDB.Data` and its symbols; alone, between releases: `release.yml` started by hand from a tag `dotnet-v<version>` (the environment `release` admits `dotnet-v*`) | trusted publishing (OIDC) | an account on nuget.org, its trusted-publishing policy (this repository, `release.yml`, `release`), its name in the variable `NUGET_USER` |
 | pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled and the tag pattern `dart-v{{version}}` (the release makes that tag; the environment `release` admits `dart-v*`) |
+| pub.dev (`PUBLISH_PUB`) | `nucleus_graphql`, by `publish-dart.yml` too: after the release's `nucleus_db` is there, tested against that one | the same | the same, with the tag pattern `dart-graphql-v{{version}}` (`release` admits `dart-graphql-v*`): one repository's tags, two packages' versions |
 
 `registries.py`'s other commands make the packages: `wheels` (from the
 `dart-engines` job's libraries; `build_wheel.py` reads the platform from
