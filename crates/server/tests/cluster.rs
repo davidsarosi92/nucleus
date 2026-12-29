@@ -213,10 +213,16 @@ struct Cluster {
 
 impl Cluster {
     fn new(name: &str, roles: &[Role], sync: usize) -> Self {
+        Self::leased(name, roles, sync, Duration::from_millis(400))
+    }
+
+    /// With leases of `lease`: a machine that stands still for longer has
+    /// another elected, rightly.  So a long one where the test says who is
+    /// the primary.
+    fn leased(name: &str, roles: &[Role], sync: usize, lease: Duration) -> Self {
         assert!(roles[0] == Role::Primary);
         let n = roles.len();
         let d = dir(name);
-        let lease = Duration::from_millis(400);
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
         let listeners: Vec<TcpListener> = (0..n)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -1315,10 +1321,11 @@ fn a_client_follows_the_primary_through_a_failover() {
 /// (found by CI: a login's audit record, committed on the old primary).
 #[test]
 fn a_replica_takes_no_commit_of_a_replaced_primary() {
-    let c = Cluster::new(
+    let c = Cluster::leased(
         "replaced",
         &[Role::Primary, Role::Replica, Role::Replica],
         0,
+        Duration::from_secs(3),
     );
     c.cut(&[(0, 1)], true);
     c.r(1).promote().unwrap();
@@ -1356,7 +1363,12 @@ fn a_replica_takes_no_commit_of_a_replaced_primary() {
 /// primary for ever.)
 #[test]
 fn a_primary_without_its_lease_lets_its_replicas_go() {
-    let c = Cluster::new("by-hand", &[Role::Primary, Role::Replica, Role::Replica], 0);
+    let c = Cluster::leased(
+        "by-hand",
+        &[Role::Primary, Role::Replica, Role::Replica],
+        0,
+        Duration::from_secs(3),
+    );
     c.cut(&[(0, 1)], true);
     c.r(1).promote().unwrap();
     wait("the old primary's lease lost", || !writes(c.db(0)));
