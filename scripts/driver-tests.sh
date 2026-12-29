@@ -132,6 +132,19 @@ unittest() {
   fi
 }
 
+# The Dart package here as the formatter pub.dev scores by has it: a newer
+# one's; the oldest Dart supported (CI's) lays some lines out otherwise.
+dart_formatted() {
+  local v
+  v=$(dart --version 2>&1 | sed -n 's/.*version: 3\.\([0-9]*\)\..*/\1/p')
+  if [ "${v:-0}" -lt 14 ]; then
+    echo "dart 3.${v:-?}: the format is not checked (from 3.14)"
+  elif ! dart format -o none --set-exit-if-changed .; then
+    echo "not formatted: run \`dart format .\`"
+    return 1
+  fi
+}
+
 for lang in "${langs[@]}"; do
   echo "== $lang"
   case $lang in
@@ -207,12 +220,12 @@ for lang in "${langs[@]}"; do
       # its build hook's packages fetched when not in the cache.
       (cd "$root/drivers/dart" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
         && dart analyze --fatal-infos . >/dev/null \
-        && dart format -o none --set-exit-if-changed . >/dev/null \
+        && dart_formatted \
         && dart run test/nucleus_test.dart)
       # The graphql package's store over it (its one dependency besides).
       (cd "$root/drivers/dart_graphql" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
         && dart analyze --fatal-infos . >/dev/null \
-        && dart format -o none --set-exit-if-changed . >/dev/null \
+        && dart_formatted \
         && NUCLEUS_URL="nucleus://$NUCLEUS_HOST:$NUCLEUS_PORT/nucleus" dart run test/store_test.dart) ;;
     dart-embedded)
       # The Dart suite on a database in the process (PLAN.md §M14.36 DF2,
