@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.1.8 — 2026-12-29 (preview)
+## 0.1.9 — 2026-12-30 (preview)
+
+(0.1.8 was not published.)
 
 - `memoryBox(frozen: true)`: the caller promises not to change a value it
   has put. It is encoded when it is written, not at each put, and a put

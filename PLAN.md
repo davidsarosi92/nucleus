@@ -26155,3 +26155,8 @@ has the feature), DOCS, changelog.
   eleven were caught, the last after the test was sharpened.  *Found on the
   way*: `Native.addressOf` fails in a program of `dart build cli` (Dart
   3.14, also without nucleus); the declared functions are called there.
+- **2026-12-30** — nucleus_db 0.1.8 was refused by pub.dev: its `LICENSE`,
+  with the engine's notices, was 306 kB, and 256 KiB are taken (`pana` and
+  `pub publish --dry-run` do not say so).  The Apache License's terms are
+  printed once now; the script knows the limit and CI runs it.  0.1.9 and
+  nucleus_graphql 0.1.3 in their place, from tags of their own.

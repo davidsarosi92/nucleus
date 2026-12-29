@@ -45,6 +45,7 @@ jobs:
           python3 scripts/sbom.py check
           python3 scripts/sbom.py cyclonedx "$RUNNER_TEMP/sbom.cdx.json"
           python3 scripts/sbom.py notices "$RUNNER_TEMP/THIRD_PARTY_CRATES.md"
+          python3 scripts/dart-licence.py > "$RUNNER_TEMP/LICENSE"
       # The versions of the server, the modules and the drivers agreeing,
       # each format's version accounted for, docs/compatibility.md current
       # (PLAN.md §M28 D1).

@@ -145,7 +145,7 @@ await cache.flush();             // everything so far is: when the app goes to t
 - It writes on a session of its own, so never within a transaction of
   `store.client`'s.
 
-> **New in 0.5.4.** `frozen`, in the package's 0.1.8.
+> **New in 0.5.4.** `frozen`, in the package's 0.1.9.
 
 Each put encodes its value, for the box writes it as it was then. If a value
 put (or read) is never changed afterwards, say so:

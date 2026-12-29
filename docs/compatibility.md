@@ -160,8 +160,8 @@ a server they agree on the lower of theirs.
 | C | 0.2.0 | 17 | protocol 17 | — |
 | C++ | 0.1.3 | 17 | protocol 17 | — |
 | Swift | 0.2.4 | 17 | protocol 17 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.8 | 17 | protocol 17 | — |
-| Dart: the `graphql` package's cache | 0.1.2 | 17 | protocol 17 | — |
+| Dart / Flutter | 0.1.9 | 17 | protocol 17 | — |
+| Dart: the `graphql` package's cache | 0.1.3 | 17 | protocol 17 | — |
 | .NET | 0.1.1 | 17 | protocol 17 | — |
 | Go | 0.1.0 | 17 | protocol 17 | — |
 

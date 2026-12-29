@@ -17187,7 +17187,7 @@ by `flush()` and `close()` in the collection `nucleus_box_order`.
 
 > **New in 0.5.2.** `memoryBox`, `BoxLimits`, `Database.checkpoint()` (the package's 0.1.6) and the package `nucleus_graphql`.
 
-> **New in 0.5.4.** `memoryBox`'s `frozen` (the package's 0.1.8); `nucleus_graphql` (0.1.2) uses it unless told `frozen: false`.
+> **New in 0.5.4.** `memoryBox`'s `frozen` (the package's 0.1.9); `nucleus_graphql` (0.1.3) uses it unless told `frozen: false`.
 
 *Sync (DF7).*  A `Database` in the app is a device (§8.48): `sync`,
 `syncSettle`, `syncPending`, tested against a server

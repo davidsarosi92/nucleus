@@ -4,7 +4,7 @@ name: nucleus_graphql
 description: >-
   A store for the graphql package's cache in a nucleus database: read from
   memory, written behind, with limits on its size and age.
-version: 0.1.2
+version: 0.1.3
 homepage: https://github.com/davidsarosi92/nucleus
 repository: https://github.com/davidsarosi92/nucleus/tree/main/drivers/dart_graphql
 issue_tracker: https://github.com/davidsarosi92/nucleus/issues
@@ -16,4 +16,4 @@ environment:
 dependencies:
   graphql: ^5.2.0
   meta: ^1.7.0
-  nucleus_db: ^0.1.8
+  nucleus_db: ^0.1.9
