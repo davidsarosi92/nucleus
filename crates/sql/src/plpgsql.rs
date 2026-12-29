@@ -8,11 +8,14 @@
 //! text, which the SQL parser reads as any other.  An `INTO` is taken out
 //! of a statement, blanks left in its place, so positions hold.
 
+mod calls;
 mod compiled;
 mod run;
 
 use crate::error::{Error, Result};
 use crate::lexer::{Token, tokenize_spans};
+pub use calls::Spot;
+pub(crate) use calls::{UnderWay, sql_line, statement};
 pub(crate) use run::{check, fired, run};
 
 /// A piece of SQL: its text and the line of the body it begins on.
@@ -227,8 +230,55 @@ pub struct Argument {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
-    pub line: usize,
+    /// Its line, and what it is called where an error came about.
+    pub spot: Spot,
     pub what: What,
+}
+
+/// What a statement is called ([`Statement::spot`]).
+fn kind_of(w: &What) -> &'static str {
+    match w {
+        What::Block(_) => "statement block",
+        What::Assign(..) => "assignment",
+        What::If(..) => "IF",
+        What::Case { .. } => "CASE",
+        What::Loop {
+            condition: None, ..
+        } => "LOOP",
+        What::Loop { .. } => "WHILE",
+        What::Range { .. } => "FOR with integer loop variable",
+        What::ForRows { rows, .. } => match rows {
+            Rows::Query(_) => "FOR over SELECT rows",
+            Rows::Dynamic(_) => "FOR over EXECUTE statement",
+            Rows::Cursor(..) => "FOR over cursor",
+        },
+        What::ForEach { .. } => "FOREACH over array",
+        What::Leave { again: false, .. } => "EXIT",
+        What::Leave { .. } => "CONTINUE",
+        What::Return(_) => "RETURN",
+        What::ReturnNext(_) => "RETURN NEXT",
+        What::ReturnQuery(_) => "RETURN QUERY",
+        What::Raise(_) => "RAISE",
+        What::Assert(..) => "ASSERT",
+        What::Execute(..) => "EXECUTE",
+        What::Perform(_) => "PERFORM",
+        What::Sql(s, _)
+            if s.text
+                .get(..4)
+                .is_some_and(|w| w.eq_ignore_ascii_case("call")) =>
+        {
+            "CALL"
+        }
+        What::Sql(..) => "SQL statement",
+        What::Open { .. } => "OPEN",
+        What::Fetch { into: None, .. } => "MOVE",
+        What::Fetch { .. } => "FETCH",
+        What::Close(_) => "CLOSE",
+        What::Diagnostics { .. } => "GET DIAGNOSTICS",
+        What::End { commit: true, .. } => "COMMIT",
+        What::End { .. } => "ROLLBACK",
+        What::Null => "NULL",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1059,7 +1109,8 @@ impl Parser<'_> {
                 }
                 let line = p.line();
                 let what = p.statement()?;
-                out.push(Statement { line, what });
+                let spot = Spot::new(line, kind_of(&what));
+                out.push(Statement { spot, what });
             }
             Ok(out)
         })

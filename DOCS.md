@@ -13884,6 +13884,21 @@ As it is made, its text and types are checked; what its SQL names is
 looked up when it runs, so a table may come later.  An error says where it
 came about (`CONTEXT`: the function, the line and the statement).
 
+`GET DIAGNOSTICS s = PG_CONTEXT` tells the routines under way, a line each,
+the innermost first, with the SQL that called the next between them:
+
+```
+PL/pgSQL function inner_one(integer) line 2 at GET DIAGNOSTICS
+SQL statement "SELECT inner_one(x)"
+PL/pgSQL function outer_one(integer) line 2 at PERFORM
+```
+
+A function in SQL is `SQL function "f" statement n`, there and in an
+error's context.  (PostgreSQL leaves out one it could put in its caller's
+place; here each that is called is told.)
+
+> **Changed in 0.5.3.** `PG_CONTEXT` was the innermost line alone, and an error's context said nothing of a function in SQL.
+
 Differences from PostgreSQL: `FOR r IN SELECT r.id FROM t r` with a record
 `r` not yet assigned reads the table (an error there); an array begins at 1;
 no temporary tables, no `WHERE CURRENT OF`, and a `refcursor` is not

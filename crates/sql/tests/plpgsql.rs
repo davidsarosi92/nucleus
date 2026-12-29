@@ -130,6 +130,37 @@ fn where_an_error_came_about() {
             "PL/pgSQL function outer_p() line 5 at SQL statement",
         ]
     );
+    // Through a function in SQL, and as variables are made.
+    run(
+        &mut s,
+        "CREATE FUNCTION middle_f() RETURNS integer LANGUAGE sql AS $$ SELECT 1; SELECT inner_f(0) $$;
+         CREATE FUNCTION outer_f() RETURNS integer LANGUAGE plpgsql AS $$
+         DECLARE x integer := middle_f();
+         BEGIN
+           RETURN x;
+         END $$",
+    );
+    let e = error(&mut s, "SELECT outer_f()");
+    assert_eq!(
+        e.context().unwrap().lines().collect::<Vec<_>>(),
+        [
+            "PL/pgSQL expression \"1 / d\"",
+            "PL/pgSQL function inner_f(integer) line 3 at RETURN",
+            "SQL function \"middle_f\" statement 2",
+            "PL/pgSQL expression \"middle_f()\"",
+            "PL/pgSQL function outer_f() line 2 during statement block local variable initialization",
+        ]
+    );
+    // (The stack is empty again after an error.)
+    assert_eq!(
+        rows(
+            &mut s,
+            "CREATE FUNCTION here() RETURNS text LANGUAGE plpgsql AS $$
+             DECLARE s text; BEGIN GET DIAGNOSTICS s = PG_CONTEXT; RETURN s; END $$;
+             SELECT here()"
+        ),
+        ["PL/pgSQL function here() line 2 at GET DIAGNOSTICS"]
+    );
     run(
         &mut s,
         "CREATE TABLE p (id integer PRIMARY KEY, n integer CONSTRAINT small CHECK (n < 5) NOT NULL)",

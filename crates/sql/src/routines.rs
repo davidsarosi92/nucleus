@@ -31,6 +31,7 @@ use crate::ext::{
     Arg, ArgInfo, CallContext, Registry, Returns, ScalarFunction, Signature, TableFunction,
     TableSignature, Volatility,
 };
+use crate::plpgsql::UnderWay;
 use crate::privileges::{Checker, Kind};
 use crate::schemas::shown;
 use crate::session::{Collect, Output};
@@ -1498,6 +1499,11 @@ impl Frame {
         })
     }
 
+    /// The routine's name, without its schema.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Runs `f` as the body of the routine it is of.
     pub(crate) fn enter<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
         struct Back(Option<Arc<Frame>>);
@@ -1819,7 +1825,9 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
                 room(b.height)?;
                 crate::renewal::forbidden(|| {
                     let mut rows = Vec::new();
+                    let _called = UnderWay::sql(frame);
                     for (i, s) in b.statements.iter().enumerate() {
+                        crate::plpgsql::statement(i + 1);
                         if r.volatility != Volatility::Volatile && !crate::session::read_only(s) {
                             return Err(Error::feature(format!(
                                 "a statement that writes in a non-volatile function ({})",
@@ -1831,6 +1839,9 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
                         let key = numbered(&b.key, i);
                         let out = crate::catalog_cache::with_text(s, Some(&key), || {
                             crate::session::execute(txn, reg, s, args, &mut sink)
+                        })
+                        .map_err(|e| {
+                            e.with_context(&crate::plpgsql::sql_line(frame.name(), i + 1))
                         })?;
                         rows = match out {
                             Output::Rows { rows, .. } => rows,

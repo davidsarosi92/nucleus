@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 
+use super::calls::{self, DECLARING, Runs, Spot, UnderWay};
 use super::compiled::{Code, Over};
 use super::{
     Argument, Block, Body, Condition, Direction, Dynamic, Gives, Handler, Kind, Level, Of, Raise,
@@ -44,9 +45,22 @@ pub(crate) struct Program {
     plain: Vec<bool>,
     /// What its pieces are kept by.
     key: String,
+    /// Its routine's, as errors tell it.
+    name: String,
     /// The pieces its last run ended with, for the next to begin with: as
     /// good as the program, let go of with it at a change of the catalog.
     spare: std::sync::Mutex<Pieces>,
+}
+
+impl Program {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The `n`th piece of its SQL.
+    pub(super) fn sql(&self, n: usize) -> &Sql {
+        &self.body.pieces[n]
+    }
 }
 
 /// A run's pieces, by their numbers.
@@ -224,6 +238,10 @@ pub(crate) fn made(
         body,
         holds,
         key,
+        name: match r.name.is_empty() {
+            true => "inline_code_block".into(),
+            false => r.signature().replace(", ", ","),
+        },
         spare: Default::default(),
     }))
 }
@@ -829,6 +847,8 @@ struct Run<'r> {
     handled: Vec<Error>,
     /// The error on its way says where it came about.
     placed: bool,
+    /// The statement that runs.
+    at: Spot,
 }
 
 /// Runs `r`, its arguments' values `args`: the rows it returns, their
@@ -850,6 +870,7 @@ pub(crate) fn run(
         }
     }
     let _running = Running::new();
+    let _called = UnderWay::body(&run.program);
     run.all(txn)
 }
 
@@ -883,6 +904,7 @@ pub(crate) fn fired(
         slot += 1;
     }
     let _running = Running::new();
+    let _called = UnderWay::body(&run.program);
     let rows = run.all(txn)?;
     Ok(rows.into_iter().next().and_then(|mut r| r.pop()))
 }
@@ -920,6 +942,7 @@ impl<'r> Run<'r> {
             count: 0,
             handled: Vec::new(),
             placed: false,
+            at: Spot::new(1, "statement block"),
             program,
         }
     }
@@ -929,11 +952,8 @@ impl<'r> Run<'r> {
         let gives = gives(self.routine);
         self.width = self.routine.width(&*txn)?;
         let flow = self.block(txn, &program.body.block).map_err(|e| {
-            self.place(
-                e,
-                program.body.block.body.first().map_or(1, |s| s.line),
-                "statement block",
-            )
+            let line = program.body.block.body.first().map_or(1, |s| s.spot.line());
+            self.place(e, Spot::new(line, "statement block"))
         })?;
         match (gives, flow) {
             (Gives::Value, Flow::Return)
@@ -967,20 +987,16 @@ impl<'r> Run<'r> {
             .collect()
     }
 
-    fn name(&self) -> String {
-        match self.routine.name.is_empty() {
-            true => "inline_code_block".into(),
-            false => self.routine.signature().replace(", ", ","),
-        }
+    fn name(&self) -> &str {
+        &self.program.name
     }
 
     /// `e` with where it came about, once.
-    fn place(&mut self, e: Error, line: usize, what: &str) -> Error {
+    fn place(&mut self, e: Error, at: Spot) -> Error {
         if std::mem::replace(&mut self.placed, true) {
             return e;
         }
-        let name = self.name();
-        e.with_context(&format!("PL/pgSQL function {name} line {line} at {what}"))
+        e.with_context(&calls::line(self.name(), at))
     }
 
     // ------------------------------------------------------------ its SQL
@@ -1167,6 +1183,14 @@ impl<'r> Run<'r> {
                 fields: None,
             });
         }
+        self.eval_bound(txn, s)
+    }
+
+    /// The value of an expression that is not compiled.  (Kept out of
+    /// [`eval`](Self::eval): put into it, it cost a loop of compiled ones a
+    /// third of its speed.)
+    #[inline(never)]
+    fn eval_bound(&mut self, txn: &mut dyn KvTxn, s: &Sql) -> Result<Given> {
         let r = self.eval_plain(txn, s);
         r.map_err(|e| match self.placed {
             true => e,
@@ -1205,6 +1229,7 @@ impl<'r> Run<'r> {
     fn eval_plain(&mut self, txn: &mut dyn KvTxn, s: &Sql) -> Result<Given> {
         let p = self.piece(&*txn, s)?;
         let Some((x, ty)) = &p.expr else {
+            calls::at(self.at, Runs::Piece(s.id));
             return self.eval_query(txn, &p);
         };
         if p.writes {
@@ -1225,7 +1250,10 @@ impl<'r> Run<'r> {
                 };
                 let value = match p.alone {
                     true => value(txn),
-                    false => crate::routines::statement(txn, reg, value),
+                    false => {
+                        calls::at(self.at, Runs::Expression);
+                        crate::routines::statement(txn, reg, value)
+                    }
                 };
                 params.clear();
                 self.given = params;
@@ -1345,6 +1373,7 @@ impl<'r> Run<'r> {
             params.push(g.value);
         }
         let frame = Frame::of_values(types);
+        calls::at(self.at, Runs::Text(text.as_str().into()));
         let r = self.dynamic_text(txn, &text, &frame, &params);
         r.map_err(|e| match self.placed {
             true => e,
@@ -1403,6 +1432,7 @@ impl<'r> Run<'r> {
         match r {
             Rows::Query(s) => {
                 let p = self.piece(&*txn, s)?;
+                calls::at(self.at, Runs::Piece(s.id));
                 self.query_of(txn, &p).map_err(|e| self.in_statement(e, s))
             }
             Rows::Dynamic(d) => {
@@ -1416,7 +1446,7 @@ impl<'r> Run<'r> {
     fn in_statement(&self, e: Error, s: &Sql) -> Error {
         match self.placed {
             true => e,
-            false => e.with_context(&format!("SQL statement \"{}\"", s.text.trim_end())),
+            false => e.with_context(&format!("SQL statement \"{}\"", s.statement().trim_end())),
         }
     }
 
@@ -1575,8 +1605,10 @@ impl<'r> Run<'r> {
     fn block(&mut self, txn: &mut dyn KvTxn, b: &Block) -> Result<Flow> {
         crate::routines::room(0)?;
         for d in &b.declarations {
+            let was = std::mem::replace(&mut self.at, Spot::new(d.line, DECLARING));
             self.declare(txn, d.slot, d.default.as_ref())
-                .map_err(|e| self.place(e, d.line, "statement block, as its variables are made"))?;
+                .map_err(|e| self.place(e, Spot::new(d.line, DECLARING)))?;
+            self.at = was;
         }
         let flow = match &b.handlers {
             None => self.statements(txn, &b.body)?,
@@ -1647,14 +1679,21 @@ impl<'r> Run<'r> {
     }
 
     fn statements(&mut self, txn: &mut dyn KvTxn, all: &[Statement]) -> Result<Flow> {
+        // (Back at the statement these lie in when they are through.)
+        let was = self.at;
         for s in all {
             crate::budget::step()?;
+            self.at = s.spot;
             match self.statement(txn, s) {
                 Ok(Flow::Next) => {}
-                Ok(f) => return Ok(f),
-                Err(e) => return Err(self.place(e, s.line, kind_of(&s.what))),
+                Ok(f) => {
+                    self.at = was;
+                    return Ok(f);
+                }
+                Err(e) => return Err(self.place(e, s.spot)),
             }
         }
+        self.at = was;
         Ok(Flow::Next)
     }
 
@@ -1915,6 +1954,7 @@ impl<'r> Run<'r> {
             }
             What::Perform(s) => {
                 let p = self.piece(&*txn, s)?;
+                calls::at(self.at, Runs::Piece(s.id));
                 let kept = self
                     .query_of(txn, &p)
                     .map_err(|e| self.in_statement(e, s))?;
@@ -1951,7 +1991,7 @@ impl<'r> Run<'r> {
                 }
             }
             What::Diagnostics { stacked, items } => {
-                self.diagnostics(txn, *stacked, items, s.line)?;
+                self.diagnostics(txn, *stacked, items)?;
             }
             // (`AND CHAIN` says no more: the next begins as this did.)
             What::End { commit, .. } => crate::renewal::end(txn, self.reg, *commit)?,
@@ -1990,6 +2030,7 @@ impl<'r> Run<'r> {
         let p = self.piece(&*txn, s)?;
         let params = self.params(&p.used);
         let mut sink = Keep::default();
+        calls::at(self.at, Runs::Piece(s.id));
         let out = self.execute(txn, &p, &params, &mut sink)?;
         self.count = count_of(&out, &sink);
         // (Every statement of data says whether it found any.)
@@ -2280,7 +2321,6 @@ impl<'r> Run<'r> {
         txn: &mut dyn KvTxn,
         stacked: bool,
         items: &[(Target, String)],
-        line: usize,
     ) -> Result<()> {
         let e = self.handled.last().cloned();
         if stacked && e.is_none() {
@@ -2294,10 +2334,7 @@ impl<'r> Run<'r> {
             let more = e.as_ref().and_then(|e| e.more.as_deref());
             let value = match (item.as_str(), &e) {
                 ("row_count", _) => Value::Int(self.count as i64),
-                ("pg_context", _) => Value::Text(format!(
-                    "PL/pgSQL function {} line {line} at GET DIAGNOSTICS",
-                    self.name()
-                )),
+                ("pg_context", _) => Value::Text(calls::context(self.at)),
                 ("returned_sqlstate", Some(e)) => text(Some(e.code)),
                 ("message_text", Some(e)) => text(Some(&e.message)),
                 ("pg_exception_hint", Some(e)) => text(e.hint.as_deref()),
@@ -2414,52 +2451,6 @@ impl<'r> Run<'r> {
             e,
         );
         Ok(())
-    }
-}
-
-/// How a statement is called where it failed, as PostgreSQL calls it.
-fn kind_of(w: &What) -> &'static str {
-    match w {
-        What::Block(_) => "statement block",
-        What::Assign(..) => "assignment",
-        What::If(..) => "IF",
-        What::Case { .. } => "CASE",
-        What::Loop {
-            condition: None, ..
-        } => "LOOP",
-        What::Loop { .. } => "WHILE",
-        What::Range { .. } => "FOR with integer loop variable",
-        What::ForRows { rows, .. } => match rows {
-            Rows::Query(_) => "FOR over SELECT rows",
-            Rows::Dynamic(_) => "FOR over EXECUTE statement",
-            Rows::Cursor(..) => "FOR over cursor",
-        },
-        What::ForEach { .. } => "FOREACH over array",
-        What::Leave { again: false, .. } => "EXIT",
-        What::Leave { .. } => "CONTINUE",
-        What::Return(_) => "RETURN",
-        What::ReturnNext(_) => "RETURN NEXT",
-        What::ReturnQuery(_) => "RETURN QUERY",
-        What::Raise(_) => "RAISE",
-        What::Assert(..) => "ASSERT",
-        What::Execute(..) => "EXECUTE",
-        What::Perform(_) => "PERFORM",
-        What::Sql(s, _)
-            if s.text
-                .get(..4)
-                .is_some_and(|w| w.eq_ignore_ascii_case("call")) =>
-        {
-            "CALL"
-        }
-        What::Sql(..) => "SQL statement",
-        What::Open { .. } => "OPEN",
-        What::Fetch { into: None, .. } => "MOVE",
-        What::Fetch { .. } => "FETCH",
-        What::Close(_) => "CLOSE",
-        What::Diagnostics { .. } => "GET DIAGNOSTICS",
-        What::End { commit: true, .. } => "COMMIT",
-        What::End { .. } => "ROLLBACK",
-        What::Null => "NULL",
     }
 }
 

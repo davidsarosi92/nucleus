@@ -26098,3 +26098,15 @@ has the feature), DOCS, changelog.
   it was asked; a node that knows none says so of itself only; with none
   known the others are asked in turn at once.  Kills alone on a Mac, eight
   runs at a time: 5 stuck of about 460 before, none of 484 after.
+- **2026-12-29** — **0.5.3: `PG_CONTEXT`, the whole stack (gh #84).**  The
+  bodies under way are kept in a stack of the thread's, each with the place
+  it is at; the text is made only when asked for.  27 forms of a call
+  recorded from PostgreSQL 18 and answered alike; the one difference, a
+  function in SQL that PostgreSQL puts in its caller's place, is kept: it
+  was called.  Measured against the commit before, alternating, the best of
+  five: 1,000,000 calls 557 → 574 ms, functions in SQL and `SELECT INTO`
+  within 3 %.  *Lesson:* a loop of compiled expressions, which the change
+  does not touch, had become a third slower: the compiler had put the rare
+  half of `eval` into the frequent one.  A sample of both programs showed
+  it at once; packing the place into one number, the guess before it, had
+  changed nothing.

@@ -464,3 +464,177 @@ SELECT format('%s %s', 'a')
 
 statement error 22004
 SELECT format('%I', NULL)
+
+# PG_CONTEXT: the routines under way, the innermost first (gh #84).
+
+statement ok
+CREATE TABLE seen (n serial PRIMARY KEY, what text, ctx text)
+
+statement ok
+CREATE FUNCTION here(what text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE s text; BEGIN GET DIAGNOSTICS s = PG_CONTEXT; INSERT INTO seen (what, ctx) VALUES (what, s); RETURN 1; END $$
+
+statement ok
+CREATE FUNCTION f_perform() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM here('perform');
+  RETURN 1;
+END $$
+
+statement ok
+CREATE FUNCTION f_assign() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE x int := here('declare');
+BEGIN
+  x := here('assign');
+  x := 1 + here('assign expr');
+  IF here('if') = 1 THEN
+    x := 2;
+  END IF;
+  WHILE x < 3 AND here('while') = 1 LOOP x := x + 1; END LOOP;
+  FOR i IN 1..here('for bound') LOOP NULL; END LOOP;
+  CASE here('case') WHEN 1 THEN NULL; ELSE NULL; END CASE;
+  RETURN here('return');
+END $$
+
+statement ok
+CREATE FUNCTION f_sql() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE x int; r record; c refcursor;
+BEGIN
+  SELECT here('select into') INTO x;
+  EXECUTE 'SELECT here(''execute'')' INTO x;
+  EXECUTE 'SELECT here($1)' USING 'execute using';
+  FOR r IN SELECT here('for rows') LOOP
+    NULL;
+  END LOOP;
+  FOR r IN EXECUTE 'SELECT here(''for execute'')' LOOP NULL; END LOOP;
+  INSERT INTO seen (what) VALUES ('from insert ' || here('insert'));
+  BEGIN
+    PERFORM here('in block');
+    PERFORM 1/(x-1);
+  EXCEPTION WHEN division_by_zero THEN
+    PERFORM here('handler');
+  END;
+  RETURN 1;
+END $$
+
+statement ok
+CREATE FUNCTION f_set() RETURNS SETOF int LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN QUERY SELECT here('return query');
+  RETURN NEXT here('return next');
+END $$
+
+statement ok
+CREATE FUNCTION s_one() RETURNS int LANGUAGE sql AS $$ SELECT here('sql function') $$
+
+statement ok
+CREATE FUNCTION s_two() RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT 1; SELECT here('sql two') $$
+
+statement ok
+CREATE FUNCTION f_over_sql() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE x int;
+BEGIN
+  x := s_one();
+  x := s_two();
+  RETURN x;
+END $$
+
+statement ok
+CREATE PROCEDURE p_in(a int) LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM here('procedure');
+END $$
+
+statement ok
+CREATE PROCEDURE p_out() LANGUAGE plpgsql AS $$
+BEGIN
+  CALL p_in(1);
+END $$
+
+statement ok
+CREATE TABLE t (a int)
+
+statement ok
+CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM here('trigger');
+  RETURN NEW;
+END $$
+
+statement ok
+CREATE TRIGGER tt BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tr()
+
+statement ok
+CREATE FUNCTION f_trigger() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO t VALUES (1);
+  RETURN 1;
+END $$
+
+statement ok
+SELECT here('direct')
+
+statement ok
+SELECT f_perform()
+
+statement ok
+SELECT f_assign()
+
+statement ok
+SELECT f_sql()
+
+statement ok
+SELECT * FROM f_set()
+
+statement ok
+SELECT s_one()
+
+statement ok
+SELECT s_two()
+
+statement ok
+SELECT f_over_sql()
+
+statement ok
+CALL p_out()
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+SELECT f_trigger()
+
+statement ok
+DO $$ BEGIN
+  PERFORM here('do');
+END $$
+
+# (PostgreSQL puts `s_one` in its caller's place, and so tells nothing of it.)
+query T rowsort
+SELECT what || ' <- ' || replace(ctx, E'\n', ' <- ') FROM seen WHERE ctx IS NOT NULL AND what <> 'sql function'
+----
+assign <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 4 at assignment
+assign expr <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 5 at assignment
+case <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 11 at CASE
+declare <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 2 during statement block local variable initialization
+direct <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS
+do <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('do')" <- PL/pgSQL function inline_code_block line 2 at PERFORM
+execute <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('execute')" <- PL/pgSQL function f_sql() line 5 at EXECUTE
+execute using <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here($1)" <- PL/pgSQL function f_sql() line 6 at EXECUTE
+for bound <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 10 at FOR with integer loop variable
+for execute <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_sql() line 10 at FOR over EXECUTE statement
+for rows <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_sql() line 7 at FOR over SELECT rows
+handler <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('handler')" <- PL/pgSQL function f_sql() line 16 at PERFORM
+if <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 6 at IF
+insert <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "INSERT INTO seen (what) VALUES ('from insert ' || here('insert'))" <- PL/pgSQL function f_sql() line 11 at SQL statement
+perform <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('perform')" <- PL/pgSQL function f_perform() line 3 at PERFORM
+procedure <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('procedure')" <- PL/pgSQL function p_in(integer) line 3 at PERFORM <- SQL statement "CALL p_in(1)" <- PL/pgSQL function p_out() line 3 at CALL
+return <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 12 at RETURN
+return next <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_set() line 4 at RETURN NEXT
+return query <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('return query')" <- PL/pgSQL function f_set() line 3 at RETURN QUERY
+select into <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('select into')" <- PL/pgSQL function f_sql() line 4 at SQL statement
+sql two <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL function "s_two" statement 2
+sql two <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL function "s_two" statement 2 <- PL/pgSQL function f_over_sql() line 5 at assignment
+trigger <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('trigger')" <- PL/pgSQL function tr() line 3 at PERFORM
+trigger <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- SQL statement "SELECT here('trigger')" <- PL/pgSQL function tr() line 3 at PERFORM <- SQL statement "INSERT INTO t VALUES (1)" <- PL/pgSQL function f_trigger() line 3 at SQL statement
+while <- PL/pgSQL function here(text) line 2 at GET DIAGNOSTICS <- PL/pgSQL function f_assign() line 9 at WHILE

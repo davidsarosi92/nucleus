@@ -12,6 +12,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 - A release publishes the Dart package `nucleus_graphql` as well, when its
   version is new; `docs/compatibility.md` lists it.
+- `GET DIAGNOSTICS … = PG_CONTEXT` tells the whole stack of calls, as
+  PostgreSQL does: each routine under way, and the SQL that called it (gh
+  #84).  An error's context names functions in SQL too (`SQL function "f"
+  statement 2`), and `PERFORM`'s statement as a `SELECT`.
 
 ## 0.5.2 — 2026-12-28 (preview)
 
