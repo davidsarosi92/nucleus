@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.3 — 2026-12-29 (preview)
+
+- The database in the process is nucleus 0.5.3: a changed row syncs as its
+  changed columns, and a shape may have more than 100,000 rows.
+- `sync(with:)` goes on until a large shape's first copy, which comes in parts, is
+  whole (gh #79).
+
 ## 0.2.2 — 2026-12-28 (preview)
 
 - The database in the process is nucleus 0.5.2: the option `checkpoint`

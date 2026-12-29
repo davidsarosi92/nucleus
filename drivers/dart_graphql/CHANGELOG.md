@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — unreleased (preview)
+## 0.1.1 — 2026-12-29 (preview)
 
 - An example, `example/main.dart`; the sources formatted.
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-29 (preview)
+
+- With the Java driver 0.2.5.
+
 ## 0.1.4 — 2026-12-27 (preview)
 
 - With the Java driver 0.2.4, which refuses a server that never proved it

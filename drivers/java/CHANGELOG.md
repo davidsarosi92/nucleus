@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.5 — 2026-12-29 (preview)
+
+- `sync` goes on until a large shape's first copy, which comes in parts, is
+  whole (gh #79).
+
 ## 0.2.4 — 2026-12-27 (preview)
 
 - Fixed (security): a server that asked for the password and never proved

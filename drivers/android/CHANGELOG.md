@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.6 — 2026-12-29 (preview)
+
+- The database in the process is nucleus 0.5.3: a changed row syncs as its
+  changed columns, and a shape may have more than 100,000 rows.
+
 ## 0.2.5 — 2026-12-28 (preview)
 
 - The database in the process is nucleus 0.5.2.

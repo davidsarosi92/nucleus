@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.3 — 2026-12-29 (preview)
+
+- The engine is nucleus 0.5.3: a changed row syncs as its changed columns,
+  and a shape may have more than 100,000 rows.
+
 ## 0.5.2 — 2026-12-28 (preview)
 
 - The option `checkpoint=<size>` (1 MB at least): how much log is kept
