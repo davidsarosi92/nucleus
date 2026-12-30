@@ -144,10 +144,19 @@ Future<Transport> _open(ConnectOptions o) async {
 /// one), `nucleus://user:password@host:port/database` a server over TCP,
 /// `ws://…/ncp` or `wss://…/ncp` one over a WebSocket.  [options] gives
 /// what the string does not.
-Future<Client> connectTo(String target, {ConnectOptions options = const ConnectOptions(), String? libraryPath}) async {
+/// [encryptionKey] is a database's here, as [Database.openEncrypted] takes
+/// it, never in the string.
+Future<Client> connectTo(
+  String target, {
+  ConnectOptions options = const ConnectOptions(),
+  String? libraryPath,
+  Uint8List? encryptionKey,
+}) async {
   final t = parseTarget(target, options);
   if (t is FileTarget) {
-    final db = await Database.open(t.path, t.options, libraryPath);
+    final db = encryptionKey == null
+        ? await Database.open(t.path, t.options, libraryPath)
+        : await Database.openEncrypted(t.path, encryptionKey, options: t.options, libraryPath: libraryPath);
     try {
       final c = await db.connect(user: options.user, database: options.database, clientName: options.clientName);
       c.onClose = db.close;
@@ -157,5 +166,6 @@ Future<Client> connectTo(String target, {ConnectOptions options = const ConnectO
       rethrow;
     }
   }
+  if (encryptionKey != null) throw NucleusError('encryptionKey is for a database in this process', '22023');
   return connect(t as ConnectOptions);
 }

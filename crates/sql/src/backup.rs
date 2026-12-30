@@ -618,6 +618,20 @@ fn writing_key(kv: &Arc<dyn Kv>) -> Result<Option<BackupKey>> {
     }
 }
 
+/// An encrypted database's backup is not made in the clear unknowingly
+/// (gh #87): with no key set, and no key hierarchy whose owner decided
+/// (`--encrypt-backups`), it is refused.
+fn refuse_in_the_clear(kv: &Arc<dyn Kv>) -> Result<()> {
+    if !kv.encrypted() || backup_key().is_some() || crate::keys::custody_of(kv.instance()).is_some()
+    {
+        return Ok(());
+    }
+    Err(
+        Error::prerequisite("the database is encrypted, and its backup would not be")
+            .with_hint("Give a key for backups first (nucleus_sql::backup::set_backup_key)."),
+    )
+}
+
 /// The data keys a manifest carries, wrapped by the root, so the root
 /// alone restores it: `key <purpose> <root id> <wrapped, hex>` lines — the
 /// backup's own key (when it is the hierarchy's), the secrets' (a
@@ -1508,6 +1522,7 @@ pub fn last_backup(kv: &Arc<dyn Kv>, to: &str) -> Result<Option<Last>> {
 }
 
 fn backup_once(kv: &Arc<dyn Kv>, to: &str, full: bool) -> Result<Backup> {
+    refuse_in_the_clear(kv)?;
     let target = open_target(kv, to)?;
     let target = &*target;
     let listed = listing(target)?;

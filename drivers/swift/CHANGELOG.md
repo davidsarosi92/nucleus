@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A database in the process kept encrypted under a key the application
+  gives: `Database.open(…, encryptionKey:)` and `Database.setBackupKey`.  An error's code tells a key
+  that is missing, wrong or not needed (gh #87).
+
 ## 0.2.4 — 2026-12-29 (preview)
 
 - The embedded engine may be built unmodified into closed programs: a

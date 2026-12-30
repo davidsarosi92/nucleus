@@ -1592,10 +1592,10 @@ impl Store {
         let fs = platform.fs();
         let data = dir.join("data");
         if crate::pager::file_cipher(fs, &data)? != Some(crate::cipher::CIPHER_NONE) {
-            return Err(Error::Key(format!(
-                "{}: no database in the clear to encrypt",
-                dir.display()
-            )));
+            return Err(Error::Key(
+                crate::KeyProblem::Other,
+                format!("{}: no database in the clear to encrypt", dir.display()),
+            ));
         }
         let clear = StoreOptions {
             page_key: None,

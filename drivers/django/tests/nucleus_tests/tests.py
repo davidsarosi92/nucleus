@@ -5,18 +5,24 @@
 .worker) — on the database the settings name."""
 
 import datetime
+import os
+import tempfile
 import threading
 import time
+import unittest
 
 from django.core.cache import caches
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.db import DatabaseError, connection, connections, transaction
+from django.db.utils import ConnectionHandler, OperationalError
 from django.tasks import task_backends
 from django.tasks.base import TaskResultStatus
 from django.tasks.exceptions import TaskResultDoesNotExist
 from django.test import TransactionTestCase
 from django.utils import timezone
 
+from django_nucleus.embedded import close_embedded_database
 from django_nucleus.tasks import LeaseExpired
 from django_nucleus.worker import Worker
 
@@ -383,3 +389,42 @@ class PoolTests(TransactionTestCase):
                 pooled.pool
         finally:
             pooled.settings_dict["CONN_MAX_AGE"] = 0
+
+
+def _has_embedded():
+    import nucleus
+
+    try:
+        nucleus.open(":memory:").close()
+        return True
+    except nucleus.Error:
+        return False
+
+
+@unittest.skipUnless(_has_embedded(), "no embedded library")
+class EncryptionTests(unittest.TestCase):
+    def test_a_database_in_the_process_under_a_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "file:" + os.path.join(tmp, "app.db")
+
+            def on(key, sql):
+                options = {} if key is None else {"encryption_key": key}
+                there = ConnectionHandler({"default": {"ENGINE": "django_nucleus", "NAME": name, "OPTIONS": options}})
+                try:
+                    with there["default"].cursor() as c:
+                        c.execute(sql)
+                        return c.fetchall() if c.description else None
+                finally:
+                    there["default"].close()
+
+            on(b"k" * 32, "CREATE TABLE t AS SELECT 7 AS n")
+            # Open: another key is refused, or none.
+            for key in (b"o" * 32, None):
+                with self.assertRaises(ImproperlyConfigured):
+                    on(key, "SELECT 1")
+            close_embedded_database(name)
+            for key in (b"o" * 32, None):
+                with self.assertRaises(OperationalError):
+                    on(key, "SELECT 1")
+            self.assertEqual(on(b"k" * 32, "SELECT n FROM t"), [(7,)])
+            close_embedded_database(name)

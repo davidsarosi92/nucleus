@@ -15,12 +15,12 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
 
-use crate::{Connection, Database};
+use crate::{Connection, Database, OpenError, PageCipher, read_options};
 
 /// A database (`nce_database *`).
 pub struct NcDatabase(Database);
@@ -93,6 +93,108 @@ pub unsafe extern "C" fn nce_open(
             ptr::null_mut()
         }
     }
+}
+
+/// [`nce_open_key`]'s `problem`: something else than the key.
+pub const NCE_OTHER: c_int = 0;
+/// The database is encrypted, and no key was given.
+pub const NCE_KEY_NEEDED: c_int = 1;
+/// It is encrypted under another key.
+pub const NCE_WRONG_KEY: c_int = 2;
+/// A key was given, and it is not encrypted.
+pub const NCE_NOT_ENCRYPTED: c_int = 3;
+
+/// [`nce_open`] of a database encrypted under the `key_len` (32) bytes at
+/// `key` — made so if it is new —, or with `key` null, `key_len` 0, of one
+/// in the clear.  On failure `*problem` (when not null) says whether it is
+/// the key's: [`NCE_KEY_NEEDED`], [`NCE_WRONG_KEY`], [`NCE_NOT_ENCRYPTED`],
+/// else [`NCE_OTHER`].  The key is copied; the caller clears its own.
+///
+/// # Safety
+/// As [`nce_open`]; `key` holds `key_len` readable bytes or is null;
+/// `problem` is null or points to a writable `int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nce_open_key(
+    path: *const c_char,
+    options: *const c_char,
+    key: *const u8,
+    key_len: usize,
+    problem: *mut c_int,
+    error: *mut *mut c_char,
+) -> *mut NcDatabase {
+    let r = guarded(|| {
+        // SAFETY: as the caller promises.
+        let path = unsafe { text(path) }.map_err(|e| format!("the path: {e}"))?;
+        // SAFETY: as the caller promises.
+        let options = unsafe { text(options) }.map_err(|e| format!("the options: {e}"))?;
+        let (mut o, schedules) = read_options(options, path == crate::MEMORY)?;
+        // SAFETY: as the caller promises.
+        o.encryption_key = unsafe { key_of(key, key_len) }?.map(PageCipher::new);
+        // (The key's trouble is an answer, not a failure of the call.)
+        Ok(Database::open_as(path, o, schedules))
+    });
+    let e = match r {
+        Ok(Ok(db)) => return Box::into_raw(Box::new(NcDatabase(db))),
+        Ok(Err(e)) => e,
+        Err(e) => OpenError::Other(e),
+    };
+    if !problem.is_null() {
+        let p = match &e {
+            OpenError::KeyNeeded(_) => NCE_KEY_NEEDED,
+            OpenError::WrongKey(_) => NCE_WRONG_KEY,
+            OpenError::NotEncrypted(_) => NCE_NOT_ENCRYPTED,
+            OpenError::Other(_) => NCE_OTHER,
+        };
+        // SAFETY: as the caller promises.
+        unsafe { *problem = p };
+    }
+    // SAFETY: as the caller promises.
+    unsafe { set_error(error, &e.to_string()) };
+    ptr::null_mut()
+}
+
+/// Sets the key `BACKUP` seals what it writes under, the process's: the
+/// `key_len` (32) bytes at `key`, copied; `key` null and `key_len` 0: none
+/// any more.  0, or -1 with `*error` set.
+///
+/// # Safety
+/// `key` holds `key_len` readable bytes or is null; `error` as for
+/// [`nce_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nce_set_backup_key(
+    key: *const u8,
+    key_len: usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    match guarded(|| unsafe { key_of(key, key_len) }) {
+        Ok(key) => {
+            crate::set_backup_key(key.map(crate::BackupKey::new));
+            0
+        }
+        Err(e) => {
+            // SAFETY: as the caller promises.
+            unsafe { set_error(error, &e) };
+            -1
+        }
+    }
+}
+
+/// The key of `len` bytes at `key`; none for null and 0.
+unsafe fn key_of(key: *const u8, len: usize) -> Result<Option<[u8; 32]>, String> {
+    if key.is_null() {
+        return if len == 0 {
+            Ok(None)
+        } else {
+            Err("the key is null, its length is not 0".into())
+        };
+    }
+    // SAFETY: the caller passes `len` readable bytes.
+    let given = unsafe { std::slice::from_raw_parts(key, len) };
+    given
+        .try_into()
+        .map(Some)
+        .map_err(|_| format!("the key has {len} bytes: give 32"))
 }
 
 /// A new session on `db`.  Null on failure (`*error` set as by

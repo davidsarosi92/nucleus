@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A database under a key: `Database::open_with(path, options)` with
+  `encryption_key`, `OpenError`, and `nce_open_key` in C (gh #87).  A
+  directory open already is shared only with who gives its key.  `BACKUP` of
+  an encrypted database asks for a key for backups (`set_backup_key`, in C
+  `nce_set_backup_key`).
 - A `SYNC` that waits can be cancelled (gh #86).
 
 ## 0.5.4 — 2026-12-29 (preview)

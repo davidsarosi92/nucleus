@@ -966,6 +966,7 @@ fn scan(
         && record(file, start, 0, len, Form { cipher: None })?.is_some()
     {
         return Err(Error::Key(
+            crate::KeyProblem::Other,
             "the log is in the clear, the database encrypted".into(),
         ));
     }

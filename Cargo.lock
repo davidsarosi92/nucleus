@@ -1043,6 +1043,7 @@ dependencies = [
  "nucleus-platform",
  "nucleus-server",
  "nucleus-sql",
+ "nucleus-storage",
  "nucleus-testkit",
 ]
 

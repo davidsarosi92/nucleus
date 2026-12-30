@@ -11,7 +11,10 @@ internal object Native {
 
     @JvmStatic external fun version(): String
 
-    @JvmStatic external fun open(path: String, options: String?): Long
+    /** [problem]`[0]`: whether a failure is the key's (1 needed, 2 wrong, 3 the database is not encrypted). */
+    @JvmStatic external fun open(path: String, options: String?, key: ByteArray?, problem: IntArray): Long
+
+    @JvmStatic external fun setBackupKey(key: ByteArray?)
 
     @JvmStatic external fun close(db: Long)
 

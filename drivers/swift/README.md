@@ -45,6 +45,19 @@ query, it throws when read again — 0.4.6, it ended before), `copy(sql, text:)`
 `copy(sql, data:)`, `status`, `serverVersion`, `close()`.  Errors are
 `NucleusError` with `code` (SQLSTATE), `message` and `hint`.
 
+**Under a key.** With `encryptionKey` everything the database writes to its
+directory is encrypted: a new one is made under the key (32 bytes), an
+existing one opens with its own alone.  The error's `code` says what is wrong with a
+key: `28000` one is needed, `28P01` another is, `55000` the database is not
+encrypted.  Keep the key safe and apart: without it the data is lost.
+`BACKUP` of it asks for a key of its own, `Database.setBackupKey(key)`.
+
+```swift
+let database = try Database.open(named: "notes", encryptionKey: key)   // Data, 32 bytes: from the Keychain
+```
+
+> **New in 0.5.5.** `encryptionKey` and `Database.setBackupKey`, in the package's 0.2.5.
+
 ## Installing
 
 In Xcode: *File › Add Package Dependencies…*, with

@@ -17252,6 +17252,36 @@ one reads —,
 time it is called: its `cancel_token()` then works as a server's.
 `Connection::cancel(request)` is `nce_cancel`.
 
+*Under a key* (gh #87).  An embedded database is kept encrypted (§9,
+*Encrypted data files*) under 32 bytes the application gives:
+`Database::open_with(path, options)` takes the engine's own `Options`, the
+key in `encryption_key` (`options(text, false)` reads the others from a text
+and has this platform's defaults); in C it is `nce_open_key(path, options,
+key, 32, &problem, &error)`.  A new database is made under the key, an
+existing one opens only with its own.  What is wrong with a key is told
+apart by more than the message, `OpenError::KeyNeeded`, `WrongKey` and
+`NotEncrypted` (`NCE_KEY_NEEDED`, `NCE_WRONG_KEY`, `NCE_NOT_ENCRYPTED`), and
+no message holds one.  A directory open already is shared with who gives the
+key it is under now, and refused to others with the same errors.  The data
+files, the log, the scratch files and the copy made before an upgrade are
+all sealed; `BACKUP` is refused (`55000`) until the application sets a key
+for backups (`set_backup_key`, in C `nce_set_backup_key`; the process's), for
+it would write in the clear.  What a statement is told to write elsewhere (`COPY … TO` a
+file, a foreign table) is written as it says.  A database in the clear does
+not become encrypted by opening it: `nucleus_kv::encrypt(dir, options, key)`
+encrypts one that is not open.  `db.kv()`'s `rekey` gives an open one a new
+key; until `rekey_state` is `Idle` it needs both to open
+(`previous_encryption_key`).  The key is the application's to keep: without
+it the data is lost, and the `nucleus` program, which knows its own keyring's
+keys, does not open the directory.  The drivers' packages take the key where
+they open a database — Python `encryption_key`, JavaScript, Swift and Kotlin
+`encryptionKey`, Dart `Database.openEncrypted`, in the browser too — never in
+the connection string, and refuse it for a server; their error's code is
+`28000` (a key is needed), `28P01` (another is) or `55000` (the database is
+not encrypted).
+
+> **New in 0.5.5.** `Database::open_with`, `OpenError`, `nce_open_key` and `nce_set_backup_key`, and the key in the drivers' packages: an embedded database under a key. `BACKUP` of an encrypted database no key hierarchy is installed for is refused without a key for backups; before, it was made in the clear.
+
 > **New in 0.5.4.** A closed program may carry the engine unmodified, app stores included, given its notices and where its source is: an additional permission beside the AGPL-3.0, in `COPYRIGHT`. It holds for the versions published before as well.
 
 > **New in 0.5.2.** The option `checkpoint`.

@@ -49,6 +49,30 @@ const char *nce_version(void);
  */
 nce_database *nce_open(const char *path, const char *options, char **error);
 
+/* What nce_open_key says in `*problem` when it fails. */
+#define NCE_OTHER 0         /* not the key: see the message */
+#define NCE_KEY_NEEDED 1    /* it is encrypted, and no key was given */
+#define NCE_WRONG_KEY 2     /* it is encrypted under another key */
+#define NCE_NOT_ENCRYPTED 3 /* a key was given, and it is not encrypted */
+
+/*
+ * nce_open of a database encrypted under the 32 bytes at `key` (`key_len`
+ * is 32): a new one is made so, an existing one opens only with its key.
+ * `key` NULL and `key_len` 0: one in the clear.  A directory this process
+ * has open is shared with who gives its key, and refused to others.
+ * `problem` and `error` may be NULL.  The key is copied: clear yours.
+ * BACKUP of an encrypted database is refused (55000) until a key for
+ * backups is set: nce_set_backup_key.
+ */
+nce_database *nce_open_key(const char *path, const char *options, const uint8_t *key,
+                           size_t key_len, int *problem, char **error);
+
+/*
+ * The key BACKUP seals what it writes under, this process's: the 32 bytes at
+ * `key`, copied; NULL and 0: none any more.  0, or -1 with `*error` set.
+ */
+int nce_set_backup_key(const uint8_t *key, size_t key_len, char **error);
+
 /* A new session on `db`. */
 nce_connection *nce_connect(nce_database *db, char **error);
 

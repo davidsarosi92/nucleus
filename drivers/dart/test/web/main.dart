@@ -13,6 +13,7 @@
 
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:typed_data';
 
 import 'package:nucleus_db/nucleus_db.dart';
 
@@ -44,6 +45,33 @@ Future<int> _run() async {
       return failed + 1;
     }
     log('ok    connectTo(":memory:")');
+    // One under a key, in the page's storage: closed, opened again.
+    final (key, other) = (Uint8List(32)..[0] = 1, Uint8List(32));
+    Future<String?> code(Future<Database> Function() open) async {
+      try {
+        await (await open()).close();
+        return null;
+      } on NucleusError catch (e) {
+        return e.code;
+      }
+    }
+
+    final sealed = '$name-sealed';
+    final under = await Database.openEncrypted(sealed, key, libraryPath: _worker);
+    final k = await under.connect();
+    await k.query('CREATE TABLE kept AS SELECT 7 AS n');
+    await k.close();
+    await under.close();
+    final got = [
+      await code(() => Database.open(sealed, '', _worker)),
+      await code(() => Database.openEncrypted(sealed, other, libraryPath: _worker)),
+      await code(() => Database.openEncrypted(sealed, key, libraryPath: _worker)),
+    ];
+    if ('$got' != '[28000, 28P01, null]') {
+      log('FAIL  openEncrypted: $got');
+      return failed + 1;
+    }
+    log('ok    openEncrypted');
     // A server over the page's WebSocket, when the page is given one
     // (index.html?ws=ws://127.0.0.1:20039/ncp): the same tests there.
     final ws = Uri.base.queryParameters['ws'];

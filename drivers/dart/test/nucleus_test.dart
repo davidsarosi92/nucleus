@@ -340,6 +340,44 @@ void vm() {
         : null,
   );
 
+  test('a database under a key', () async {
+    final key = Uint8List.fromList([for (var i = 0; i < 32; i++) i]);
+    final other = Uint8List(32);
+    final dir = Directory.systemTemp.createTempSync('nucleus-key-');
+    try {
+      final at = '${dir.path}/sealed';
+      final db = await Database.openEncrypted(at, key, options: 'cache=16MB');
+      final c = await db.connect();
+      await c.query("CREATE TABLE kept AS SELECT 'SECRETWORD' AS v");
+      await fails('28000', () => Database.open(at));
+      await fails('28P01', () => Database.openEncrypted(at, other));
+      final backup = "BACKUP TO '${dir.path}/backup'";
+      await fails('55000', () => c.query(backup));
+      await fails('22023', () async => Database.setBackupKey(Uint8List(5)));
+      Database.setBackupKey(other);
+      await c.query(backup);
+      Database.setBackupKey(null);
+      await c.close();
+      await db.close();
+      for (final f in dir.listSync(recursive: true).whereType<File>()) {
+        if (latin1.decode(f.readAsBytesSync()).contains('SECRETWORD')) throw 'in the clear: ${f.path}';
+      }
+      await fails('28000', () => Database.open(at));
+      await fails('28P01', () => connectTo('file:$at', encryptionKey: other));
+      await fails('58000', () => Database.openEncrypted(at, Uint8List(0)));
+      final pool = await Pool.open('file:$at', encryptionKey: key);
+      final again = await pool.acquire();
+      eq((await again.query('SELECT v FROM kept')).rows[0][0], 'SECRETWORD');
+      pool.release(again);
+      await pool.close();
+      await (await Database.open('${dir.path}/plain')).close();
+      await fails('55000', () => Database.openEncrypted('${dir.path}/plain', key));
+      await fails('22023', () => connectTo('nucleus://127.0.0.1:1', encryptionKey: key));
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  }, skip: embedded ? null : 'the engine only on a database in the process');
+
   test('a database in memory, and one on files', () async {
     final a = await connectTo(':memory:');
     final b = await connectTo(':memory:');

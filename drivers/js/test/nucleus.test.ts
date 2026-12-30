@@ -15,7 +15,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ColumnKey, Cidr, connect as connectNode, ROLE_PRIMARY, ROLE_REPLICA, parseTarget, Decimal, Inet, Interval, Json, NucleusError, SparseVector, Time } from "../src/index.ts";
 import type { ConnectOptions, Value } from "../src/index.ts";
 
@@ -937,6 +939,54 @@ test("a script as text", async () => {
   // The connection goes on.
   assert.deepEqual((await db.query("SELECT 3")).rows, [[3]]);
   await db.close();
+});
+
+test("a database under a key", { skip: !embedded && "of a database in the process" }, async () => {
+  const [key, other] = [new Uint8Array(32).fill(1), randomBytes(32)];
+  const dir = wasm ? "sealed" : mkdtempSync(join(tmpdir(), "nucleus-key-"));
+  // (In WebAssembly a directory needs the pool of files; else in memory.)
+  const files = !wasm || url!.startsWith("file:");
+  const at = files ? `file:${dir}/${randomBytes(4).toString("hex")}` : ":memory:";
+  const refused = (code: string | null, k?: Uint8Array) =>
+    assert.rejects(connectTo(at, { encryptionKey: k }), (e: NucleusError) => e.code === code || assert.fail(e));
+  await refused(null, new Uint8Array(31));
+  await refused(null, new Uint8Array(0));
+  await assert.rejects(connectTo(at, { encryptionKey: "k".repeat(32) as unknown as Uint8Array }));
+  const db = await connectTo(at, { encryptionKey: key });
+  await db.query("CREATE TABLE t (v text)");
+  await db.query("INSERT INTO t VALUES ('SECRETWORD')");
+  if (files) {
+    await refused("28000");
+    await refused("28P01", other);
+  }
+  if (!wasm) {
+    const backup = `BACKUP TO '${dir}/backup'`;
+    await assert.rejects(db.query(backup), (e: NucleusError) => e.code === "55000");
+    const { Database } = await import("../src/index.ts");
+    assert.throws(() => Database.setBackupKey(new Uint8Array(5)));
+    Database.setBackupKey(other);
+    await db.query(backup);
+    Database.setBackupKey(null);
+  }
+  await db.close();
+  if (files) {
+    await refused("28000");
+    await refused("28P01", other);
+    const again = await connectTo(at, { encryptionKey: key });
+    assert.deepEqual((await again.query("SELECT v FROM t")).rows, [["SECRETWORD"]]);
+    await again.close();
+    const plain = `file:${dir}/${randomBytes(4).toString("hex")}`;
+    await (await connectTo(plain)).close();
+    await assert.rejects(connectTo(plain, { encryptionKey: key }), (e: NucleusError) => e.code === "55000");
+  }
+  if (!wasm) {
+    for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+      const path = join(dir, name);
+      if (statSync(path).isFile()) assert.ok(!readFileSync(path).includes("SECRETWORD"), name);
+    }
+    rmSync(dir, { recursive: true });
+  }
+  await assert.rejects(connectTo("ws://127.0.0.1:1/ncp", { encryptionKey: key }), /in th(is|e) (process|page)/);
 });
 
 test("sync: a device in the process and a server", { skip: !embedded && "the device is a database in the process" }, async () => {

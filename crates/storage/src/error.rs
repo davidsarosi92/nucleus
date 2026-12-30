@@ -48,11 +48,26 @@ pub enum Error {
     /// that meets another, a range not empty, an encrypted database.
     Engine(String),
     /// An encrypted file opened without its key or with another, or a
-    /// key given for a file in the clear (PLAN.md §M14.30 K2b).
-    Key(String),
+    /// key given for a file in the clear (PLAN.md §M14.30 K2b): which of
+    /// them, and what to say.
+    Key(KeyProblem, String),
     /// The database is at a level this build does not know: a newer
     /// release raised it (PLAN.md §M29, [`crate::compat`]).
     Newer(String),
+}
+
+/// What is wrong with the key a database is opened with ([`Error::Key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyProblem {
+    /// The database is encrypted, and no key was given.
+    Needed,
+    /// It is sealed under another key.
+    Wrong,
+    /// A key was given, and the database is in the clear.
+    NotEncrypted,
+    /// Anything else: a change of the key not ended, an unknown cipher.
+    Other,
 }
 
 impl Error {
@@ -87,7 +102,7 @@ impl fmt::Display for Error {
             ),
             Error::Branch(why) => f.write_str(why),
             Error::Engine(why) => f.write_str(why),
-            Error::Key(why) => f.write_str(why),
+            Error::Key(_, why) => f.write_str(why),
             Error::Newer(why) => f.write_str(why),
         }
     }

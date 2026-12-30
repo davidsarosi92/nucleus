@@ -34,6 +34,7 @@ mod sealed_scratch;
 
 pub use nucleus_platform::SyncPolicy;
 /// The key an encrypted database is sealed under ([`Options::encryption_key`]).
+pub use nucleus_storage::KeyProblem;
 pub use nucleus_storage::PageCipher;
 pub use nucleus_storage::Rekey;
 /// LZ4-block compression (a backup's parts are compressed with it).
@@ -75,6 +76,19 @@ pub enum Error {
 }
 
 impl Error {
+    /// What is wrong with the key the database was opened with, if that is
+    /// why it did not open ([`Options::encryption_key`]).
+    pub fn key_problem(&self) -> Option<KeyProblem> {
+        let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(e) = next {
+            if let Some(nucleus_storage::Error::Key(problem, _)) = e.downcast_ref() {
+                return Some(*problem);
+            }
+            next = e.source();
+        }
+        None
+    }
+
     /// Whether running the transaction again may succeed.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Error::Conflict { .. })
@@ -638,6 +652,12 @@ pub trait Kv: Send + Sync {
     fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
         let _ = go_on;
         Ok(0)
+    }
+
+    /// Whether the database's files are sealed under a key
+    /// ([`Options::encryption_key`]).  The default: no.
+    fn encrypted(&self) -> bool {
+        false
     }
 
     /// Makes `key` the key the database's files are sealed under (PLAN.md
@@ -1942,6 +1962,13 @@ impl Database {
         raise_level(self.engine.store(), level)
     }
 
+    /// Whether `key` is the one the database's files are sealed under now
+    /// — the newest it was given ([`Kv::rekey`]) —, `None` that they are in
+    /// the clear.
+    pub fn is_key(&self, key: Option<&PageCipher>) -> bool {
+        self.engine.store().pool().pager().is_key(key)
+    }
+
     /// The page cache: its pages in memory, and those asked for and read
     /// from the file since it was opened.
     pub fn cache_use(&self) -> nucleus_storage::buffer::Use {
@@ -2306,6 +2333,10 @@ impl Kv for Database {
 
     fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
         Ok(self.engine.vacuum_garbage(go_on)?)
+    }
+
+    fn encrypted(&self) -> bool {
+        !self.is_key(None)
     }
 
     fn rekey(&self, key: PageCipher) -> Result<()> {

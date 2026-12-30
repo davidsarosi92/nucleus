@@ -85,6 +85,7 @@ interface Exports {
   nce_alloc(len: number): number;
   nce_dealloc(p: number, len: number): void;
   nce_open(path: number, options: number, error: number): number;
+  nce_open_key?(path: number, options: number, key: number, keyLen: number, problem: number, error: number): number;
   nce_close(db: number, error: number): number;
   nce_exchange(db: number, error: number): number;
   nce_feed(x: number, buf: number, len: number, replyLen: number): number;
@@ -263,7 +264,12 @@ export class Engine {
   }
 
   /** Calls `f` with a `char **` for an error; throws what it holds. */
-  private withError<T>(what: string, f: (error: number) => T, failed: (v: T) => boolean): T {
+  private withError<T>(
+    what: string,
+    f: (error: number) => T,
+    failed: (v: T) => boolean,
+    code: () => string | null = () => null,
+  ): T {
     const slot = this.x.nce_alloc(4);
     new DataView(this.x.memory.buffer).setUint32(slot, 0, true);
     try {
@@ -272,7 +278,7 @@ export class Engine {
         const e = new DataView(this.x.memory.buffer).getUint32(slot, true);
         const message = e === 0 ? "failed" : this.readC(e);
         if (e !== 0) this.x.nce_free_error(e);
-        throw new NucleusError(`${what}: ${message}`);
+        throw new NucleusError(`${what}: ${message}`, code());
       }
       return v;
     } finally {
@@ -291,6 +297,38 @@ export class Engine {
     try {
       return this.withError(`cannot open ${path}`, (e) => this.x.nce_open(p, o, e), (db) => db === 0);
     } finally {
+      this.x.nce_dealloc(p, pl);
+      this.x.nce_dealloc(o, ol);
+    }
+  }
+
+  /** `open` of one encrypted under `key` (null: in the clear); an error of
+   *  the key's has a code (`28000`, `28P01`, `55000`). */
+  openKey(path: string, options: string, key: Uint8Array | null): number {
+    const open = this.x.nce_open_key;
+    if (open === undefined) {
+      if (key === null) return this.open(path, options);
+      throw new NucleusError(`the engine ${this.version()} takes no key: 0.5.5 is needed`);
+    }
+    const [p, pl] = this.cString(path);
+    const [o, ol] = this.cString(options);
+    // (Never empty: null is no key, not one of no bytes.)
+    const room = Math.max(key?.length ?? 0, 1);
+    const k = this.x.nce_alloc(room);
+    const problem = this.x.nce_alloc(4);
+    try {
+      if (key !== null) this.mem().set(key, k);
+      new DataView(this.x.memory.buffer).setInt32(problem, 0, true);
+      return this.withError(
+        `cannot open ${path}`,
+        (e) => open(p, o, key === null ? 0 : k, key?.length ?? 0, problem, e),
+        (db) => db === 0,
+        () => [null, "28000", "28P01", "55000"][new DataView(this.x.memory.buffer).getInt32(problem, true)] ?? null,
+      );
+    } finally {
+      this.mem().fill(0, k, k + room);
+      this.x.nce_dealloc(k, room);
+      this.x.nce_dealloc(problem, 4);
       this.x.nce_dealloc(p, pl);
       this.x.nce_dealloc(o, ol);
     }

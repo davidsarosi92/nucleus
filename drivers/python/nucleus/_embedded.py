@@ -80,11 +80,64 @@ def _message(l, e):
 def open_database(path, options):
     """A database handle (an int), or OSError with the engine's message."""
     l = lib()
+    if hasattr(l, "nce_open_key"):
+        return open_with_key(path, options, None)
     e = _ct.c_void_p()
     db = l.nce_open(path.encode(), options.encode(), _ct.byref(e))
     if not db:
         raise OSError(_message(l, e))
     return db
+
+
+class KeyTrouble(OSError):
+    """A database that did not open for its key; ``code`` says why."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+# nce_open_key's `problem` as an SQLSTATE: the key needed, wrong, not needed.
+_PROBLEMS = {1: "28000", 2: "28P01", 3: "55000"}
+
+
+def _with_keys(l):
+    """The library, its functions that take a key declared."""
+    if not hasattr(l, "nce_open_key"):
+        raise OSError(f"the embedded engine {version()} takes no key: 0.5.5 is needed")
+    err = _ct.POINTER(_ct.c_void_p)
+    l.nce_open_key.restype = _ct.c_void_p
+    l.nce_open_key.argtypes = [_ct.c_char_p, _ct.c_char_p, _ct.c_char_p, _ct.c_size_t,
+                               _ct.POINTER(_ct.c_int), err]
+    l.nce_set_backup_key.restype = _ct.c_int
+    l.nce_set_backup_key.argtypes = [_ct.c_char_p, _ct.c_size_t, err]
+    return l
+
+
+def _bytes(key):
+    # (Not bytes(key): of a number that would be as many zeros.)
+    return memoryview(key).tobytes()
+
+
+def open_with_key(path, options, key):
+    """``open_database`` of one encrypted under ``key`` (None: in the clear,
+    but told by its code if it is not)."""
+    key = None if key is None else _bytes(key)
+    l = _with_keys(lib())
+    e, problem = _ct.c_void_p(), _ct.c_int()
+    db = l.nce_open_key(path.encode(), options.encode(), key, len(key or b""),
+                        _ct.byref(problem), _ct.byref(e))
+    if not db:
+        raise KeyTrouble(_message(l, e), _PROBLEMS.get(problem.value))
+    return db
+
+
+def set_backup_key(key):
+    key = None if key is None else _bytes(key)
+    l = _with_keys(lib())
+    e = _ct.c_void_p()
+    if l.nce_set_backup_key(key, len(key or b""), _ct.byref(e)) != 0:
+        raise OSError(_message(l, e))
 
 
 def close_database(db):

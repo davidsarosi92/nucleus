@@ -802,7 +802,7 @@ fn a_planted_value_is_in_no_file_of_an_encrypted_store() {
             let key = Some(PageCipher::new([7; 32]));
             let p2: Arc<dyn Platform> = Arc::clone(&p) as Arc<dyn Platform>;
             match Wal::open_with(p2, Path::new("/db/wal"), 2048, 0, key) {
-                Err(Error::Key(_)) => {}
+                Err(Error::Key(..)) => {}
                 Err(e) => panic!("{e}"),
                 Ok(_) => panic!("a log in the clear opened as encrypted"),
             }
@@ -954,7 +954,7 @@ fn a_store_encrypted_and_a_crash_at_every_point() {
     assert!(open(&dry).is_err(), "opened without its key");
     assert!(matches!(
         Store::encrypt(platform, dir, &opts(), &key),
-        Err(Error::Key(_))
+        Err(Error::Key(..))
     ));
 
     for n in 1..=total {

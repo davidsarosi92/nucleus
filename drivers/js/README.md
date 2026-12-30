@@ -144,6 +144,21 @@ will carry it, or `NUCLEUS_EMBEDDED_ADDON` names one.  Each session is read
 on a thread of its own and its bytes reach the event loop as a socket's
 would: queries never block it.
 
+**Under a key.** With `encryptionKey` everything the database writes to its
+directory is encrypted: a new one is made under the key (32 bytes), an
+existing one opens with its own alone.  The error's `code` says what is wrong with a
+key: `28000` one is needed, `28P01` another is, `55000` the database is not
+encrypted.  Keep the key safe and apart: without it the data is lost.
+`BACKUP` of it asks for a key of its own, `Database.setBackupKey(key)`.
+In a browser it is the same option; there is no `BACKUP` there.
+
+```ts
+const db = await connect("file:app.db", { encryptionKey });   // a Uint8Array of 32 bytes
+const shared = Database.open("app.db", "", { encryptionKey });
+```
+
+> **New in 0.5.5.** `encryptionKey` and `Database.setBackupKey`, in the package's 0.1.11.
+
 ## In the browser (the edition in WebAssembly)
 
 In a browser the package's entry is `dist/browser.js` (the `browser`

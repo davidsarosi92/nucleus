@@ -126,6 +126,19 @@ carries it (`build_wheel.py` makes one from a build: `cargo build
 target/release/libnucleus_embedded.dylib`), or `NUCLEUS_EMBEDDED_LIB`
 names it.  The pure-Python wheel speaks to servers only.
 
+**Under a key.** With `encryption_key` everything the database writes to its
+directory is encrypted: a new one is made under the key (32 bytes), an
+existing one opens with its own alone.  The error's `code` says what is wrong with a
+key: `28000` one is needed, `28P01` another is, `55000` the database is not
+encrypted.  Keep the key safe and apart: without it the data is lost.
+`BACKUP` of it asks for a key of its own, `nucleus.set_backup_key(key)`.
+
+```python
+conn = nucleus.connect("file:app.db", encryption_key=key)   # key: 32 bytes
+```
+
+> **New in 0.5.5.** `encryption_key` and `set_backup_key`, in the package's 0.3.9.
+
 ## Encrypted columns
 
 A column's values encrypted here and decrypted here: the server stores

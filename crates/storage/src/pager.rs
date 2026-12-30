@@ -89,7 +89,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use nucleus_platform::{File, FileSystem, OpenMode};
 
 use crate::cipher::{CIPHER_NONE, PageCipher};
-use crate::error::{Error, Result};
+use crate::error::{Error, KeyProblem, Result};
 use crate::page::{
     PAGE_SIZE, PAYLOAD_SIZE, Page, PageId, PageType, read_u32, read_u64, write_u32, write_u64,
 };
@@ -537,11 +537,14 @@ impl Pager {
         };
         let (cipher, previous, rekey_now) = if under_previous {
             if hdr.previous_check.is_some() {
-                return Err(Error::Key(format!(
-                    "{}: its pages are being sealed again under the key before the one given, \
+                return Err(Error::Key(
+                    KeyProblem::Other,
+                    format!(
+                        "{}: its pages are being sealed again under the key before the one given, \
                      which needs the one before that",
-                    path.display()
-                )));
+                        path.display()
+                    ),
+                ));
             }
             (previous, None, cipher)
         } else {
@@ -550,24 +553,27 @@ impl Pager {
         match (&cipher, hdr.cipher) {
             (None, CIPHER_NONE) => {}
             (None, _) => {
-                return Err(Error::Key(format!(
-                    "{} is encrypted; its key is needed",
-                    path.display()
-                )));
+                return Err(Error::Key(
+                    KeyProblem::Needed,
+                    format!("{} is encrypted; its key is needed", path.display()),
+                ));
             }
             (Some(_), CIPHER_NONE) => {
-                return Err(Error::Key(format!(
-                    "{} is not encrypted (encrypting a database in the clear is \
+                return Err(Error::Key(
+                    KeyProblem::NotEncrypted,
+                    format!(
+                        "{} is not encrypted (encrypting a database in the clear is \
                      `nucleus keys <dir> encrypt`)",
-                    path.display()
-                )));
+                        path.display()
+                    ),
+                ));
             }
             (Some(c), _) => {
                 if hdr.key_check != c.check_value() {
-                    return Err(Error::Key(format!(
-                        "{} is sealed under another key",
-                        path.display()
-                    )));
+                    return Err(Error::Key(
+                        KeyProblem::Wrong,
+                        format!("{} is sealed under another key", path.display()),
+                    ));
                 }
             }
         }
@@ -578,11 +584,14 @@ impl Pager {
                 previous
                     .filter(|p| p.check_value() == check)
                     .ok_or_else(|| {
-                        Error::Key(format!(
-                            "{}: its pages are being sealed again under a new key; the \
+                        Error::Key(
+                            KeyProblem::Other,
+                            format!(
+                                "{}: its pages are being sealed again under a new key; the \
                              previous key is needed until that ends",
-                            path.display()
-                        ))
+                                path.display()
+                            ),
+                        )
                     })?,
             ),
             _ => None,
@@ -591,7 +600,7 @@ impl Pager {
         // generation the header's.
         let own = |c: &PageCipher| {
             c.for_code(hdr.cipher)
-                .map_err(|e| Error::Key(format!("{}: {e}", path.display())))
+                .map_err(|e| Error::Key(KeyProblem::Other, format!("{}: {e}", path.display())))
         };
         let cipher = match cipher {
             Some(c) => {
@@ -667,6 +676,16 @@ impl Pager {
         }
         let cipher = self.keys();
         write_raw(self.file.as_ref(), id, page, cipher.as_deref())
+    }
+
+    /// Whether `key` is what the pages are sealed under now (`None`:
+    /// nothing, they are in the clear).
+    pub fn is_key(&self, key: Option<&PageCipher>) -> bool {
+        match (self.keys(), key) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.check_value() == b.check_value(),
+            _ => false,
+        }
     }
 
     /// The key (and previous key) as they are now.
@@ -783,24 +802,29 @@ impl Pager {
         let mut slot = self.cipher.write().unwrap_or_else(|e| e.into_inner());
         let Some(cur) = slot.clone() else {
             return Err(Error::Key(
+                KeyProblem::Other,
                 "a file in the clear has no key to replace".into(),
             ));
         };
         if cur.previous().is_some() || s.hdr.previous_check.is_some() {
             return Err(Error::Key(
+                KeyProblem::Other,
                 "its pages are still being sealed again under the key before".into(),
             ));
         }
         if key.check_value() == cur.check_value() {
-            return Err(Error::Key("the new key is the key it has".into()));
+            return Err(Error::Key(
+                KeyProblem::Other,
+                "the new key is the key it has".into(),
+            ));
         }
         let generation = cur
             .generation()
             .checked_add(1)
-            .ok_or_else(|| Error::Key("no key generation left".into()))?;
+            .ok_or_else(|| Error::Key(KeyProblem::Other, "no key generation left".into()))?;
         let new = key
             .for_code(cur.code())
-            .map_err(Error::Key)?
+            .map_err(|e| Error::Key(crate::KeyProblem::Other, e))?
             .with_generation(generation)
             .with_previous((*cur).clone());
         s.hdr.key_check = new.check_value();
@@ -1796,10 +1820,10 @@ pub fn encrypt_file(fs: &dyn FileSystem, path: &Path, cipher: &PageCipher) -> Re
     let file = fs.open(path, OpenMode::ReadOnly)?;
     let hdr = read_best_header(file.as_ref(), &[])?;
     if hdr.cipher != CIPHER_NONE {
-        return Err(Error::Key(format!(
-            "{} is encrypted already",
-            path.display()
-        )));
+        return Err(Error::Key(
+            KeyProblem::Other,
+            format!("{} is encrypted already", path.display()),
+        ));
     }
     if file.size()? < hdr.page_count * PAGE_SIZE as u64 {
         return Err(Error::Corrupt {

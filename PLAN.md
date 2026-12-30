@@ -26160,3 +26160,14 @@ has the feature), DOCS, changelog.
   `pub publish --dry-run` do not say so).  The Apache License's terms are
   printed once now; the script knows the limit and CI runs it.  0.1.9 and
   nucleus_graphql 0.1.3 in their place, from tags of their own.
+- **2026-12-30** — gh #87: an embedded database under a key the application
+  gives.  The engine had it all (K2b–K2d); missing were the way in, errors
+  told apart (`KeyProblem`), and the sharing of an open directory, which
+  did not ask for the key.  An argument of its own rather than an option in
+  the text, so that no message can hold it.  *Decided:* `BACKUP` of an
+  encrypted database is refused where nobody has said how backups are kept
+  (no backup key, no key hierarchy), not made in the clear.  The drivers'
+  packages take the key as an argument too, and call a function of its own
+  for it (`nce_open_key`, the worker's `openKey`): an older engine or worker
+  script beside a newer driver then refuses it, where it would have dropped
+  one more argument and written in the clear.

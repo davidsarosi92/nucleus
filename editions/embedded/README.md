@@ -29,6 +29,10 @@ From Rust, `nucleus_embedded::Database::open(path, options)?` and
   Rust crate.
 - **Options:** `cache` (the page cache), `sync` (`ordered` or `full`),
   `wal` (`minimal` or `full`).
+- **Encryption:** `Database::open_with(path, options)` with
+  `encryption_key` set (in C `nce_open_key`) keeps everything the database
+  writes sealed under a 32-byte key of yours; it opens only with that key,
+  and `BACKUP` asks for one too (`set_backup_key`).
 - **Sharing:** a directory this process has open already is shared; the
   last handle's `close` checkpoints and frees it; another process's open
   directory is refused (its lock).

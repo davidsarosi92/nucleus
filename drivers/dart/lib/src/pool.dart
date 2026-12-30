@@ -20,6 +20,7 @@
 
 import 'dart:async';
 import 'dart:collection';
+import 'dart:typed_data';
 
 import 'client.dart';
 import 'platform.dart';
@@ -105,7 +106,7 @@ class Pool {
   /// A pool of connections to [target], as [connectTo] takes it: a
   /// server's `nucleus://…` (or `ws://…`), or `file:…` / `:memory:` — a
   /// database opened once for the pool (closed with it), each connection
-  /// a session of it.
+  /// a session of it; [encryptionKey] as [Database.openEncrypted] takes it.
   static Future<Pool> open(
     String target, {
     ConnectOptions options = const ConnectOptions(),
@@ -115,15 +116,19 @@ class Pool {
     Duration? maxLifetime = const Duration(hours: 1),
     Duration? maxIdle = const Duration(minutes: 10),
     bool reset = true,
+    Uint8List? encryptionKey,
   }) async {
     final t = parseTarget(target, options);
     Database? db;
     Future<Client> Function() make;
     if (t is FileTarget) {
-      final opened = await Database.open(t.path, t.options);
+      final opened = encryptionKey == null
+          ? await Database.open(t.path, t.options)
+          : await Database.openEncrypted(t.path, encryptionKey, options: t.options);
       db = opened;
       make = () => opened.connect(user: options.user, database: options.database, clientName: options.clientName);
     } else {
+      if (encryptionKey != null) throw NucleusError('encryptionKey is for a database in this process', '22023');
       make = () => connect(t as ConnectOptions);
     }
     return Pool(

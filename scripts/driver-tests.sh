@@ -158,6 +158,10 @@ for lang in "${langs[@]}"; do
       "$work/backends/bin/pip" install -q "Django>=6.1,<6.2" "celery>=5.5"
       (
         cd "$root/drivers/django/tests"
+        # (With the embedded edition's library, where it is built: its key.)
+        for lib in "$root"/target/release/{libnucleus_embedded.dylib,libnucleus_embedded.so}; do
+          [ -f "$lib" ] && export NUCLEUS_EMBEDDED_LIB=$lib && break
+        done
         PYTHONPATH="$root/drivers/python:$root/drivers/django:$root/drivers/django/tests" \
           unittest "$work/backends/bin/python" -m django test nucleus_tests --settings=settings_backends
       )

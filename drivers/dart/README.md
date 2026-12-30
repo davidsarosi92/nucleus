@@ -47,6 +47,18 @@ the app goes to the background, where it may be killed, not closed.
 
 > **New in 0.5.2.** `Database.checkpoint()` and the option `checkpoint`.
 
+**Under a key.** `Database.openEncrypted(path, key)` keeps everything the
+database writes to its directory encrypted, in a page's storage too: a
+new one is made under the key (32 bytes), an existing one opens with its
+own alone. The error's `code` says what is wrong with a key: `28000` one
+is needed (`Database.open` says it too), `28P01` another is, `55000` the
+database is not encrypted. Keep the key in the platform's key store
+(`flutter_secure_storage`, for one): without it the data is lost.
+`BACKUP` of it asks for a key of its own, `Database.setBackupKey(key)`.
+`connectTo` and `Pool.open` take `encryptionKey`.
+
+> **New in 0.5.5.** `Database.openEncrypted`, `Database.setBackupKey` and `encryptionKey`, in the package's 0.1.10.
+
 **A full disk** fails the write that finds no room, `NucleusError` with
 the code `53100`; reads go on, and writes once there is room. After a
 failed sync (`58030`, `an earlier sync failed; reopen the database`)

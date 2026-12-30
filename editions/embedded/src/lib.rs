@@ -28,9 +28,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nucleus_kv::{Kv, Options, SyncPolicy};
+use nucleus_kv::{KeyProblem, Kv, SyncPolicy};
 use nucleus_server::{Config, Peer, Stop, Trust};
 use nucleus_sql::ext::Registry;
+
+pub use nucleus_kv::{Options, PageCipher};
+/// The key `BACKUP` seals what it writes under, the process's: an encrypted
+/// database is backed up only once one is set.
+pub use nucleus_sql::backup::{BackupKey, set_backup_key};
 
 pub mod ffi;
 #[cfg(target_os = "wasi")]
@@ -227,6 +232,48 @@ pub const THREADS: bool = !cfg!(target_os = "wasi");
 
 // ------------------------------------------------------------------ database
 
+/// Why a database did not open.  Its message (`Display`) never holds a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// It is encrypted, and no key was given.
+    KeyNeeded(String),
+    /// It is encrypted under another key.
+    WrongKey(String),
+    /// A key was given, and it is in the clear (`nucleus_kv::encrypt`
+    /// encrypts one that is not open).
+    NotEncrypted(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl OpenError {
+    fn of(problem: Option<KeyProblem>, message: String) -> Self {
+        match problem {
+            Some(KeyProblem::Needed) => Self::KeyNeeded(message),
+            Some(KeyProblem::Wrong) => Self::WrongKey(message),
+            Some(KeyProblem::NotEncrypted) => Self::NotEncrypted(message),
+            _ => Self::Other(message),
+        }
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::KeyNeeded(m) | Self::WrongKey(m) | Self::NotEncrypted(m) | Self::Other(m)) =
+            self;
+        f.write_str(m)
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 struct Inner {
     /// What it was opened as (`:memory:` or the directory).
     name: String,
@@ -275,16 +322,45 @@ impl Database {
     /// Opens the database in directory `path` (made if missing), or a new
     /// one in memory for [`MEMORY`]; `options` as [`options`] reads them.
     /// A directory this process has open already is shared (its options
-    /// then are the first opening's).
+    /// then are the first opening's).  An encrypted one needs its key:
+    /// [`open_with`](Self::open_with).
     pub fn open(path: &str, options_text: &str) -> Result<Self, String> {
-        let memory = path == MEMORY;
-        let (opts, schedules) = read_options(options_text, memory)?;
-        if memory {
+        let (opts, schedules) = read_options(options_text, path == MEMORY)?;
+        Self::open_as(path, opts, schedules).map_err(|e| e.to_string())
+    }
+
+    /// [`open`](Self::open) with the engine's own options — [`options`]
+    /// reads them from a text, this platform's defaults from an empty one
+    /// —, [`Options::encryption_key`] among them: a new database is made
+    /// encrypted under it, an existing one opens only with the key it is
+    /// under.  A directory open already is shared with who gives its key,
+    /// and refused to others.  Schedules do not run.
+    ///
+    /// ```
+    /// use nucleus_embedded::{Database, OpenError, PageCipher, options};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("nce-doc-{}", std::process::id()));
+    /// # let dir = dir.to_str().unwrap();
+    /// let mut o = options("cache=16MB", false)?;
+    /// o.encryption_key = Some(PageCipher::new([7; 32]));
+    /// let db = Database::open_with(dir, o)?;
+    /// db.close()?;
+    /// let e = Database::open_with(dir, options("", false)?).unwrap_err();
+    /// assert!(matches!(e, OpenError::KeyNeeded(_)));
+    /// # std::fs::remove_dir_all(dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_with(path: &str, options: Options) -> Result<Self, OpenError> {
+        Self::open_as(path, options, false)
+    }
+
+    fn open_as(path: &str, opts: Options, schedules: bool) -> Result<Self, OpenError> {
+        if path == MEMORY {
             let db = nucleus_kv::Database::open_in_memory(opts).map_err(|e| e.to_string())?;
             return Ok(Self::start(path.to_string(), db, None, schedules));
         }
         if path.is_empty() {
-            return Err("give a directory, or :memory:".into());
+            return Err(OpenError::Other("give a directory, or :memory:".into()));
         }
         let key = if THREADS {
             std::fs::create_dir_all(path).map_err(|e| format!("{path}: {e}"))?;
@@ -294,9 +370,21 @@ impl Database {
             Path::new("/").join(path.trim_start_matches('/'))
         };
         let mut open = lock(opened());
-        if let Some(inner) = open.get(&key).and_then(Weak::upgrade)
-            && lock(&inner.kv).is_some()
-        {
+        let there = open.get(&key).and_then(Weak::upgrade);
+        let db = there.as_ref().and_then(|i| lock(&i.kv).clone());
+        if let (Some(inner), Some(db)) = (there, db) {
+            let given = opts.encryption_key.as_ref();
+            if !db.is_key(given) {
+                let (problem, why) = if given.is_none() {
+                    (KeyProblem::Needed, "encrypted; its key is needed")
+                } else if db.is_key(None) {
+                    (KeyProblem::NotEncrypted, "not encrypted")
+                } else {
+                    (KeyProblem::Wrong, "sealed under another key")
+                };
+                let message = format!("{path} is open in this process, and {why}");
+                return Err(OpenError::of(Some(problem), message));
+            }
             inner.handles.fetch_add(1, Ordering::SeqCst);
             return Ok(Self {
                 inner,
@@ -307,7 +395,7 @@ impl Database {
             Some(pool) => nucleus_kv::Database::open_on(pool, &key, opts),
             None => nucleus_kv::Database::open(&key, opts),
         }
-        .map_err(|e| format!("{path}: {e}"))?;
+        .map_err(|e| OpenError::of(e.key_problem(), format!("{path}: {e}")))?;
         let d = Self::start(path.to_string(), db, Some(key.clone()), schedules);
         open.insert(key, Arc::downgrade(&d.inner));
         Ok(d)

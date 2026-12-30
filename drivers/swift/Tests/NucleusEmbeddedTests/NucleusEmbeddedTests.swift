@@ -119,6 +119,47 @@ final class NucleusEmbeddedTests: XCTestCase {
         try db.close()
     }
 
+    /// Under a key: opened with it alone, nothing in the clear on disk.
+    func testEncrypted() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nucleus-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sealed = dir.appendingPathComponent("sealed").path, plain = dir.appendingPathComponent("plain").path
+        let key = Data(0..<32), other = Data(repeating: 7, count: 32)
+        func refused(_ code: String, _ path: String, _ key: Data?, line: UInt = #line) {
+            XCTAssertThrowsError(try Database.open(path, encryptionKey: key), line: line) {
+                XCTAssertEqual(($0 as? NucleusError)?.code, code, "\($0)", line: line)
+            }
+        }
+        refused("", sealed, Data())
+        let db = try Database.open(sealed, encryptionKey: key)
+        let c = try db.connect()
+        try c.query("CREATE TABLE t AS SELECT 'SECRETWORD' AS v")
+        refused("28000", sealed, nil)
+        refused("28P01", sealed, other)
+        let backup = "BACKUP TO '\(dir.path)/backup'"
+        XCTAssertThrowsError(try c.query(backup)) { XCTAssertEqual(($0 as? NucleusError)?.code, "55000") }
+        XCTAssertThrowsError(try Database.setBackupKey(Data(count: 5)))
+        try Database.setBackupKey(other)
+        try c.query(backup)
+        try Database.setBackupKey(nil)
+        c.close()
+        try db.close()
+        for name in try FileManager.default.subpathsOfDirectory(atPath: dir.path) {
+            let bytes = FileManager.default.contents(atPath: dir.appendingPathComponent(name).path)
+            XCTAssertNil(bytes?.range(of: Data("SECRETWORD".utf8)), name)
+        }
+        refused("28000", sealed, nil)
+        refused("28P01", sealed, other)
+        let again = try Database.open(sealed, encryptionKey: key)
+        let session = try again.connect()
+        XCTAssertEqual(try session.query("SELECT v FROM t").rows[0][0], "SECRETWORD")
+        session.close()
+        try again.close()
+        try Database.open(plain).close()
+        refused("55000", plain, key)
+    }
+
     /// The app's own directory (Application Support), as an app opens it.
     func testOpenNamed() throws {
         let name = "nucleus-test-\(UUID().uuidString)"

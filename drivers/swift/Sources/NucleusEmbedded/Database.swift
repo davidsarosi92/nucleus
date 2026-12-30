@@ -35,22 +35,65 @@ public final class Database {
     /// sync=ordered|full; wal=minimal|full" (`checkpoint`: the log kept before
     /// it is let go of; 16MB on iOS, 1GB on macOS, unless given).  A directory this process has open already is
     /// shared; another process's is refused.
-    public static func open(_ path: String = ":memory:", options: String = "") throws -> Database {
+    ///
+    /// `encryptionKey` (32 bytes) keeps everything written to the directory
+    /// encrypted: a new database is made under it, an existing one opens
+    /// with its own alone.  The error's `code` says what is wrong with it:
+    /// `28000` (one is needed), `28P01` (another is), `55000` (the database
+    /// is not encrypted).  Keep the key, in the Keychain for one: without it
+    /// the data is lost.
+    public static func open(_ path: String = ":memory:", options: String = "",
+                            encryptionKey: Data? = nil) throws -> Database
+    {
         var error: UnsafeMutablePointer<CChar>?
-        guard let db = nce_open(path, options, &error) else {
+        var problem = Int32(NCE_OTHER)
+        let db = withKey(encryptionKey) { key, count in
+            nce_open_key(path, options, key, count, &problem, &error)
+        }
+        guard let db else {
             let message = error.map { String(cString: $0) } ?? "cannot open \(path)"
             nce_free_error(error)
-            throw NucleusError(message: message)
+            let code = switch problem {
+            case Int32(NCE_KEY_NEEDED): "28000"
+            case Int32(NCE_WRONG_KEY): "28P01"
+            case Int32(NCE_NOT_ENCRYPTED): "55000"
+            default: ""
+            }
+            throw NucleusError(code: code, message: message)
         }
         return Database(db, path: path)
     }
 
+    /// A key's bytes for the engine; none: no address, 0 bytes.
+    private static func withKey<T>(_ key: Data?, _ use: (UnsafePointer<UInt8>?, Int) -> T) -> T {
+        guard let key else { return use(nil, 0) }
+        // (An empty one may have no address: a key of 0 bytes, not none.)
+        guard !key.isEmpty else { return withUnsafePointer(to: 0) { use($0, 0) } }
+        return key.withUnsafeBytes { use($0.bindMemory(to: UInt8.self).baseAddress, key.count) }
+    }
+
+    /// The key (32 bytes) `BACKUP` seals what it writes under, for the
+    /// databases in this process; `nil`: none any more.  An encrypted
+    /// database is not backed up without one (`55000`).  `nucleus restore`
+    /// takes it as `--backup-key`, a file of its 64 hexadecimal digits.
+    public static func setBackupKey(_ key: Data?) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard withKey(key, { nce_set_backup_key($0, $1, &error) }) == 0 else {
+            let message = error.map { String(cString: $0) } ?? "the key was not taken"
+            nce_free_error(error)
+            throw NucleusError(message: message)
+        }
+    }
+
     /// Opens (or makes) the database `name` in the app's Application
     /// Support directory: kept with the app's data, backed up with it.
-    public static func open(named name: String, options: String = "") throws -> Database {
+    public static func open(named name: String, options: String = "",
+                            encryptionKey: Data? = nil) throws -> Database
+    {
         let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                               appropriateFor: nil, create: true)
-        return try open(dir.appendingPathComponent(name, isDirectory: true).path, options: options)
+        return try open(dir.appendingPathComponent(name, isDirectory: true).path, options: options,
+                        encryptionKey: encryptionKey)
     }
 
     /// A new session, as `user` (who it runs as: there is no login).

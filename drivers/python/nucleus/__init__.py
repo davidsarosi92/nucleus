@@ -70,7 +70,7 @@ __all__ = [
     "OperationalError", "IntegrityError", "InternalError", "ProgrammingError",
     "NotSupportedError", "DEFAULT_PORT", "DEFAULT_FETCH",
     "Binary", "Date", "Time", "Timestamp", "DateFromTicks", "TimeFromTicks", "TimestampFromTicks",
-    "Pool", "PoolTimeout", "PoolClosed",
+    "Pool", "PoolTimeout", "PoolClosed", "set_backup_key",
 ]
 
 apilevel = "2.0"
@@ -2801,18 +2801,27 @@ class Database:
     ``full``).  Each ``connect()`` is a session on it, with the API a
     server's connection has.  A directory this process has open already
     is shared; another process's is refused.  There is no login: the
-    directory's file permissions guard it."""
+    directory's file permissions guard it.
 
-    def __init__(self, path=":memory:", options=""):
+    ``encryption_key`` (32 bytes) keeps everything written to the directory
+    encrypted: a new database is made under it, an existing one opens with
+    its own alone.  An error's ``code`` says what is wrong with it: 28000
+    (one is needed), 28P01 (another is), 55000 (the database is not
+    encrypted).  Keep the key: without it the data is lost."""
+
+    def __init__(self, path=":memory:", options="", encryption_key=None):
         from . import _embedded
         self.path = path
         # Held as a session begins and as it closes: a cancellation comes
         # from any thread.
         self._lock = _threading.Lock()
         try:
-            self._db = _embedded.open_database(_os.fspath(path), options or "")
+            if encryption_key is None:
+                self._db = _embedded.open_database(_os.fspath(path), options or "")
+            else:
+                self._db = _embedded.open_with_key(_os.fspath(path), options or "", encryption_key)
         except OSError as e:
-            raise OperationalError(f"cannot open {path}: {e}") from e
+            raise OperationalError(f"cannot open {path}: {e}", getattr(e, "code", None)) from e
 
     def connect(self, user="nucleus", database="nucleus", client_name="nucleus-python"):
         """A new session, as the user ``user`` (the database has no login:
@@ -2860,11 +2869,23 @@ class Database:
             pass
 
 
-def open(path=":memory:", options="", user="nucleus", database="nucleus"):
+def set_backup_key(key):
+    """The key (32 bytes) ``BACKUP`` seals what it writes under, for the
+    databases in this process; ``None``: none any more.  An encrypted
+    database is not backed up without one (55000).  ``nucleus restore``
+    takes it as ``--backup-key``, a file of its 64 hexadecimal digits."""
+    from . import _embedded
+    try:
+        _embedded.set_backup_key(key)
+    except OSError as e:
+        raise OperationalError(str(e)) from e
+
+
+def open(path=":memory:", options="", user="nucleus", database="nucleus", encryption_key=None):
     """A connection to a database in this process (``Database``): its
     directory ``path``, or ``":memory:"``; closing the connection closes
     the database.  ``connect("file:" + path)`` is the same."""
-    db = Database(path, options)
+    db = Database(path, options, encryption_key)
     c = db.connect(user=user, database=database)
     c._owned = db
     return c
@@ -2928,7 +2949,7 @@ def _target(s):
 def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
             database=None, timeout=None, tls=None, tls_ca=None, tls_verify=None,
             tls_cert=None, tls_key=None, token=None, options="", hosts=None, target=None,
-            load_balance=None, failover_timeout=None):
+            load_balance=None, failover_timeout=None, encryption_key=None):
     """Opens a connection (the defaults reach a local server as it starts).
 
     ``host`` may instead be a connection string, so a program moves
@@ -2938,7 +2959,8 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
     ``token`` and ``timeout`` as parameters), ``"file:app.db"`` (a
     database in directory ``app.db`` in this process, made if missing:
     the embedded edition; its options as parameters, ``file:app.db?cache=
-    64MB``, or ``options``) or ``":memory:"`` (one in memory).  Keyword
+    64MB``, or ``options``; ``encryption_key`` as ``Database`` takes it,
+    never in the string) or ``":memory:"`` (one in memory).  Keyword
     arguments override what the string says.  A path — ``"/tmp/nucleus.sock"``
     — reaches the server's Unix socket on this machine (``nucleus server
     --socket``): a round trip a third of loopback TCP's.
@@ -2968,7 +2990,9 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
     target = _target(host) if isinstance(host, str) else None
     if target is not None and target[0] == "file":
         return open(target[1], options or target[2], user=given.get("user", "nucleus"),
-                    database=given.get("database", "nucleus"))
+                    database=given.get("database", "nucleus"), encryption_key=encryption_key)
+    if encryption_key is not None:
+        raise InterfaceError("encryption_key is for a database in this process")
     s = {"host": host, "port": DEFAULT_PORT, "user": "nucleus", "password": "nucleus",
          "database": "nucleus", "timeout": 10.0, "tls": False, "tls_ca": None,
          "tls_verify": True, "tls_cert": None, "tls_key": None, "token": None,

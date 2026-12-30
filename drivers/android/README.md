@@ -31,6 +31,21 @@ driver's way (`Config.hosts`, `target`; its README's "A cluster"): the
 primary found by the role each server says it has, and found again after
 a failover.
 
+## Under a key
+
+With `encryptionKey` everything the database writes to its
+directory is encrypted: a new one is made under the key (32 bytes), an
+existing one opens with its own alone.  The exception's `code()` says what is wrong with a
+key: `28000` one is needed, `28P01` another is, `55000` the database is not
+encrypted.  Keep the key safe and apart: without it the data is lost.
+`BACKUP` of it asks for a key of its own, `Database.setBackupKey(key)`.
+
+```kotlin
+val database = Database.open(context, "notes", encryptionKey = key)   // 32 bytes, sealed by the Android Keystore
+```
+
+> **New in 0.5.5.** `encryptionKey` and `Database.setBackupKey`, in the library's 0.2.8.
+
 ## Cancelling a statement
 
 ```kotlin

@@ -25,16 +25,37 @@ JNIEXPORT jstring JNICALL NATIVE(version)(JNIEnv *env, jclass cls) {
     return (*env)->NewStringUTF(env, nce_version());
 }
 
-JNIEXPORT jlong JNICALL NATIVE(open)(JNIEnv *env, jclass cls, jstring path, jstring options) {
+/* `key`: the bytes a database is encrypted under, or null; `problem[0]`
+ * says whether a failure is the key's (NCE_KEY_NEEDED …). */
+JNIEXPORT jlong JNICALL NATIVE(open)(JNIEnv *env, jclass cls, jstring path, jstring options, jbyteArray key,
+                                     jintArray problem) {
     const char *p = (*env)->GetStringUTFChars(env, path, NULL);
     const char *o = options ? (*env)->GetStringUTFChars(env, options, NULL) : NULL;
     char *error = NULL;
-    nce_database *db = p ? nce_open(p, o, &error) : NULL;
+    jbyte *k = key ? (*env)->GetByteArrayElements(env, key, NULL) : NULL;
+    size_t n = k ? (size_t)(*env)->GetArrayLength(env, key) : 0;
+    int why = NCE_OTHER;
+    /* (A key that cannot be read is no database in the clear.) */
+    nce_database *db = p && (k || !key) ? nce_open_key(p, o, (const uint8_t *)k, n, &why, &error) : NULL;
+    jint said = why;
     (void)cls;
+    if (k) (*env)->ReleaseByteArrayElements(env, key, k, JNI_ABORT);
+    if (!(*env)->ExceptionCheck(env)) (*env)->SetIntArrayRegion(env, problem, 0, 1, &said);
     if (o) (*env)->ReleaseStringUTFChars(env, options, o);
     if (p) (*env)->ReleaseStringUTFChars(env, path, p);
     if (!db) fail(env, error, "cannot open the database");
     return (jlong)(intptr_t)db;
+}
+
+JNIEXPORT void JNICALL NATIVE(setBackupKey)(JNIEnv *env, jclass cls, jbyteArray key) {
+    char *error = NULL;
+    jbyte *k = key ? (*env)->GetByteArrayElements(env, key, NULL) : NULL;
+    size_t n = k ? (size_t)(*env)->GetArrayLength(env, key) : 0;
+    (void)cls;
+    if (key && !k) return; /* the exception is thrown */
+    int r = nce_set_backup_key((const uint8_t *)k, n, &error);
+    if (k) (*env)->ReleaseByteArrayElements(env, key, k, JNI_ABORT);
+    if (r != 0) fail(env, error, "the key was not taken");
 }
 
 JNIEXPORT void JNICALL NATIVE(close)(JNIEnv *env, jclass cls, jlong db) {

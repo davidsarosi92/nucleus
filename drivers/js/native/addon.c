@@ -11,6 +11,9 @@
  * socket's 'data' would: the event loop never waits for the engine.
  *
  *   open(path, options)  -> database      (throws)
+ *   openKey(path, options, key | null)    the same, under a key (a
+ *                        Uint8Array); an error of the key's has a code
+ *   setBackupKey(key | null)              what BACKUP seals under (throws)
  *   connect(db, onData)  -> connection    onData(Buffer), then onData(null)
  *   send(conn, buffer)   -> boolean       false once the session ended
  *   end(conn)            ends the session (onData(null) follows)
@@ -20,6 +23,7 @@
 #define NAPI_VERSION 8
 #include <node_api.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,10 +110,37 @@ static napi_value js_version(napi_env env, napi_callback_info info) {
   return out;
 }
 
-static napi_value js_open(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
+/* A key's bytes (a Uint8Array), or NULL and 0 for null; false: neither. */
+static bool key_arg(napi_env env, napi_value v, const uint8_t **key, size_t *len) {
+  napi_valuetype kind;
+  napi_typedarray_type type;
+  bool is = false;
+  void *data = NULL;
+  *key = NULL;
+  *len = 0;
+  if (napi_typeof(env, v, &kind) != napi_ok) return false;
+  if (kind == napi_null || kind == napi_undefined) return true;
+  if (napi_is_typedarray(env, v, &is) != napi_ok || !is ||
+      napi_get_typedarray_info(env, v, &type, len, &data, NULL, NULL) != napi_ok ||
+      type != napi_uint8_array) {
+    return false;
+  }
+  /* (An empty one has no address: a key of 0 bytes, not none.) */
+  *key = data ? data : (const uint8_t *)"";
+  return true;
+}
+
+static napi_value open_database(napi_env env, napi_callback_info info, bool with_key) {
+  size_t argc = 3;
+  napi_value argv[3];
+  const uint8_t *key = NULL;
+  size_t key_len = 0;
+  int problem = NCE_OTHER;
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  if (with_key && (argc < 3 || !key_arg(env, argv[2], &key, &key_len))) {
+    napi_throw_type_error(env, NULL, "openKey(path, options, key): the key a Uint8Array, or null");
+    return NULL;
+  }
   if (argc < 2) {
     napi_throw_type_error(env, NULL, "open(path, options)");
     return NULL;
@@ -123,15 +154,47 @@ static napi_value js_open(napi_env env, napi_callback_info info) {
     return NULL;
   }
   char *error = NULL;
-  nce_database *db = nce_open(path, options, &error);
+  nce_database *db = nce_open_key(path, options, key, key_len, &problem, &error);
   free(path);
   free(options);
-  if (!db) return throw_owned(env, error);
+  if (!db) {
+    /* The key's trouble as an SQLSTATE. */
+    const char *code = problem == NCE_KEY_NEEDED      ? "28000"
+                       : problem == NCE_WRONG_KEY     ? "28P01"
+                       : problem == NCE_NOT_ENCRYPTED ? "55000"
+                                                      : NULL;
+    napi_throw_error(env, code, error ? error : "nucleus: failed");
+    nce_free_error(error);
+    return NULL;
+  }
   database *d = malloc(sizeof *d);
   d->db = db;
   napi_value out;
   CHECK(napi_create_external(env, d, database_finalize, NULL, &out));
   return out;
+}
+
+static napi_value js_open(napi_env env, napi_callback_info info) {
+  return open_database(env, info, false);
+}
+
+static napi_value js_open_key(napi_env env, napi_callback_info info) {
+  return open_database(env, info, true);
+}
+
+static napi_value js_set_backup_key(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  const uint8_t *key;
+  size_t len;
+  char *error = NULL;
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  if (argc < 1 || !key_arg(env, argv[0], &key, &len)) {
+    napi_throw_type_error(env, NULL, "setBackupKey(key): a Uint8Array, or null");
+    return NULL;
+  }
+  if (nce_set_backup_key(key, len, &error) != 0) return throw_owned(env, error);
+  return NULL;
 }
 
 static database *database_arg(napi_env env, napi_value v) {
@@ -297,6 +360,7 @@ NAPI_MODULE_INIT(/* napi_env env, napi_value exports */) {
     const char *name;
     napi_callback fn;
   } fns[] = {{"version", js_version}, {"open", js_open},   {"close", js_close},
+             {"openKey", js_open_key}, {"setBackupKey", js_set_backup_key},
              {"connect", js_connect}, {"send", js_send},   {"end", js_end}};
   for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
     napi_value f;

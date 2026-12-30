@@ -63,7 +63,7 @@ class _Engine {
       if ((d['ok'] as JSBoolean).toDart) {
         c.complete(d['value']);
       } else {
-        c.completeError(NucleusError('${(d['error'] as JSString?)?.toDart}'));
+        c.completeError(NucleusError('${(d['error'] as JSString?)?.toDart}', (d['code'] as JSString?)?.toDart));
       }
     }).toJS;
     _w.onerror = ((JSObject ev) {
@@ -116,6 +116,26 @@ class Database {
   ]) async {
     final e = _engine(worker ?? 'nucleus/dist/worker.js', wasm, pool);
     final db = await e.call('open', [path.toJS, options.toJS]);
+    return Database._(path, e, (db as JSNumber).toDartInt);
+  }
+
+  /// [open] of a database kept encrypted, all that is written to the
+  /// page's storage, under
+  /// [encryptionKey] (32 bytes): a new database is made under it, an
+  /// existing one opens with its own alone. The error's code says what is
+  /// wrong with it: `28000` (one is needed: [open] says so too), `28P01`
+  /// (another is), `55000` (the database is not encrypted). Keep the key:
+  /// without it the data is lost. [libraryPath] is the worker's script.
+  static Future<Database> openEncrypted(
+    String path,
+    Uint8List encryptionKey, {
+    String options = '',
+    String? libraryPath,
+    String? wasm,
+    String? pool,
+  }) async {
+    final e = _engine(libraryPath ?? 'nucleus/dist/worker.js', wasm, pool);
+    final db = await e.call('openKey', [path.toJS, options.toJS, encryptionKey.toJS]);
     return Database._(path, e, (db as JSNumber).toDartInt);
   }
 
@@ -316,10 +336,19 @@ Future<Transport> _openWebSocket(String url, Duration timeout) async {
 /// Connects by a connection string: `:memory:` or `file:name?cache=64MB` a
 /// database in the page (opened for this connection, closed with it),
 /// `ws://…/ncp` or `wss://…/ncp` a server.
-Future<Client> connectTo(String target, {ConnectOptions options = const ConnectOptions(), String? libraryPath}) async {
+/// [encryptionKey] is a database's here, as [Database.openEncrypted] takes
+/// it, never in the string.
+Future<Client> connectTo(
+  String target, {
+  ConnectOptions options = const ConnectOptions(),
+  String? libraryPath,
+  Uint8List? encryptionKey,
+}) async {
   final t = parseTarget(target, options);
   if (t is FileTarget) {
-    final db = await Database.open(t.path, t.options, libraryPath);
+    final db = encryptionKey == null
+        ? await Database.open(t.path, t.options, libraryPath)
+        : await Database.openEncrypted(t.path, encryptionKey, options: t.options, libraryPath: libraryPath);
     try {
       final c = await db.connect(user: options.user, database: options.database, clientName: options.clientName);
       c.onClose = db.close;
@@ -329,5 +358,6 @@ Future<Client> connectTo(String target, {ConnectOptions options = const ConnectO
       rethrow;
     }
   }
+  if (encryptionKey != null) throw NucleusError('encryptionKey is for a database in this process', '22023');
   return connect(t as ConnectOptions);
 }

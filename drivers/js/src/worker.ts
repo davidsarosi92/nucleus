@@ -6,6 +6,7 @@
 // OPFS (reachable for synchronous access only from a worker).
 
 import { LocalBackend } from "./browser.ts";
+import { NucleusError } from "./core.ts";
 
 let backend: LocalBackend | null = null;
 
@@ -25,6 +26,10 @@ self.onmessage = async (ev: MessageEvent<Call>) => {
     const transfer = op === "feed" ? [(value as { reply: Uint8Array }).reply.buffer as ArrayBuffer] : [];
     (self as unknown as Worker).postMessage({ id, ok: true, value }, transfer);
   } catch (e) {
-    (self as unknown as Worker).postMessage({ id, ok: false, error: e instanceof Error ? e.message : String(e) });
+    // (The message without its code, which the page's error adds again.)
+    const code = e instanceof NucleusError ? e.code : null;
+    let error = e instanceof Error ? e.message : String(e);
+    if (code !== null) error = error.slice(0, -(code.length + 3));
+    (self as unknown as Worker).postMessage({ id, ok: false, error, code });
   }
 };

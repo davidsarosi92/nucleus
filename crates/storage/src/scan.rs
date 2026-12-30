@@ -182,10 +182,15 @@ pub fn find_in(
     let adopted = match cipher {
         Some(c) => match crate::pager::file_cipher(fs, &dir.join("data"))? {
             Some(code) if code != crate::cipher::CIPHER_NONE => {
-                let mut own = c.for_code(code).map_err(Error::Key)?;
+                let mut own = c
+                    .for_code(code)
+                    .map_err(|e| Error::Key(crate::KeyProblem::Other, e))?;
                 // The previous key kept: pages still under it open too.
                 if let Some(p) = c.previous() {
-                    own = own.with_previous(p.for_code(code).map_err(Error::Key)?);
+                    own = own.with_previous(
+                        p.for_code(code)
+                            .map_err(|e| Error::Key(crate::KeyProblem::Other, e))?,
+                    );
                 }
                 Some(own)
             }

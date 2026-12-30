@@ -65,6 +65,55 @@ class DatabaseTest {
         assertTrue(File(File(context.filesDir, "nucleus"), name).deleteRecursively())
     }
 
+    /** Under a key: opened with it alone, nothing in the clear on disk. */
+    @Test
+    fun aDatabaseUnderAKey() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = File(context.filesDir, "key-${UUID.randomUUID()}").also { it.mkdirs() }
+        val sealed = File(dir, "sealed").path
+        val key = ByteArray(32) { it.toByte() }
+        val other = ByteArray(32) { 7 }
+
+        fun refused(
+            code: String?,
+            what: () -> Unit,
+        ) {
+            try {
+                what()
+            } catch (e: NucleusException) {
+                assertEquals(e.message, code, e.code())
+                return
+            }
+            fail("not refused: $code")
+        }
+        refused(null) { Database.open(sealed, "", ByteArray(0)) }
+        Database.open(sealed, "", key).use { db ->
+            db.connect().use { c ->
+                c.query("CREATE TABLE t AS SELECT 'SECRETWORD' AS v")
+                refused("28000") { Database.open(sealed) }
+                refused("28P01") { Database.open(sealed, "", other) }
+                val backup = "BACKUP TO '${dir.path}/backup'"
+                refused("55000") { c.query(backup) }
+                refused(null) { Database.setBackupKey(ByteArray(5)) }
+                Database.setBackupKey(other)
+                c.query(backup)
+                Database.setBackupKey(null)
+            }
+        }
+        for (f in dir.walk().filter { it.isFile }) {
+            assertFalse(f.path, String(f.readBytes(), Charsets.ISO_8859_1).contains("SECRETWORD"))
+        }
+        refused("28000") { Database.open(sealed) }
+        refused("28P01") { Database.open(sealed, "", other) }
+        Database.open(sealed, "", key).use { db ->
+            db.connect().use { c -> assertEquals("SECRETWORD", c.query("SELECT v FROM t").rows()[0][0]) }
+        }
+        val plain = File(dir, "plain").path
+        Database.open(plain).close()
+        refused("55000") { Database.open(plain, "", key) }
+        assertTrue(dir.deleteRecursively())
+    }
+
     @Test
     fun aClosedDatabaseRefusesSessions() {
         val db = Database.open()

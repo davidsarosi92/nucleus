@@ -33,6 +33,26 @@ import 'values.dart';
 
 typedef _Version = Pointer<Uint8> Function();
 typedef _OpenN = Pointer<Void> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Pointer<Uint8>>);
+typedef _OpenKeyN =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Size,
+      Pointer<Int32>,
+      Pointer<Pointer<Uint8>>,
+    );
+typedef _OpenKeyD =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      int,
+      Pointer<Int32>,
+      Pointer<Pointer<Uint8>>,
+    );
+typedef _BackupKeyN = Int32 Function(Pointer<Uint8>, Size, Pointer<Pointer<Uint8>>);
+typedef _BackupKeyD = int Function(Pointer<Uint8>, int, Pointer<Pointer<Uint8>>);
 typedef _ConnectN = Pointer<Void> Function(Pointer<Void>, Pointer<Pointer<Uint8>>);
 typedef _SendN = Int32 Function(Pointer<Void>, Pointer<Uint8>, Size);
 typedef _SendD = int Function(Pointer<Void>, Pointer<Uint8>, int);
@@ -53,6 +73,17 @@ typedef _DeallocD = void Function(Pointer<Uint8>, int);
 external Pointer<Uint8> _nceVersion();
 @Native<_OpenN>(symbol: 'nce_open')
 external Pointer<Void> _nceOpen(Pointer<Uint8> path, Pointer<Uint8> options, Pointer<Pointer<Uint8>> error);
+@Native<_OpenKeyN>(symbol: 'nce_open_key')
+external Pointer<Void> _nceOpenKey(
+  Pointer<Uint8> path,
+  Pointer<Uint8> options,
+  Pointer<Uint8> key,
+  int keyLen,
+  Pointer<Int32> problem,
+  Pointer<Pointer<Uint8>> error,
+);
+@Native<_BackupKeyN>(symbol: 'nce_set_backup_key')
+external int _nceSetBackupKey(Pointer<Uint8> key, int keyLen, Pointer<Pointer<Uint8>> error);
 @Native<_ConnectN>(symbol: 'nce_connect')
 external Pointer<Void> _nceConnect(Pointer<Void> db, Pointer<Pointer<Uint8>> error);
 @Native<_SendN>(symbol: 'nce_send')
@@ -75,7 +106,12 @@ external void _nceDealloc(Pointer<Uint8> p, int len);
 const _symbols = [
   'nce_version', 'nce_open', 'nce_connect', 'nce_send', 'nce_recv', 'nce_end', //
   'nce_disconnect', 'nce_close', 'nce_free_error', 'nce_alloc', 'nce_dealloc',
+  'nce_open_key', 'nce_set_backup_key',
 ];
+
+/// Of [_symbols], those every engine has; a later one's address is 0 in an
+/// engine without it.
+const _always = 11;
 
 /// The engine's functions, by their addresses (which any isolate of the
 /// process may use); with none given, as the bundled library declares them.
@@ -92,6 +128,8 @@ final class _Api {
   final _FreeErrorD freeError;
   final _AllocD alloc;
   final _DeallocD dealloc;
+  final _OpenKeyD? openKey;
+  final _BackupKeyD? setBackupKey;
 
   factory _Api(List<int> addresses) => addresses.isEmpty ? _Api._bundled() : _Api._at(addresses);
 
@@ -106,7 +144,11 @@ final class _Api {
       close = Pointer<NativeFunction<_CloseN>>.fromAddress(addresses[7]).asFunction(),
       freeError = Pointer<NativeFunction<_FreeErrorN>>.fromAddress(addresses[8]).asFunction(),
       alloc = Pointer<NativeFunction<_AllocN>>.fromAddress(addresses[9]).asFunction(),
-      dealloc = Pointer<NativeFunction<_DeallocN>>.fromAddress(addresses[10]).asFunction();
+      dealloc = Pointer<NativeFunction<_DeallocN>>.fromAddress(addresses[10]).asFunction(),
+      openKey = addresses[11] == 0 ? null : Pointer<NativeFunction<_OpenKeyN>>.fromAddress(addresses[11]).asFunction(),
+      setBackupKey = addresses[12] == 0
+          ? null
+          : Pointer<NativeFunction<_BackupKeyN>>.fromAddress(addresses[12]).asFunction();
 
   /// The bundled library's functions, called by their declarations.
   _Api._bundled()
@@ -121,7 +163,24 @@ final class _Api {
       close = _nceClose,
       freeError = _nceFreeError,
       alloc = _nceAlloc,
-      dealloc = _nceDealloc;
+      dealloc = _nceDealloc,
+      openKey = _nceOpenKey,
+      setBackupKey = _nceSetBackupKey;
+
+  /// [key]'s bytes in the engine's memory; [use] them, then zeroed and freed.
+  T withBytes<T>(Uint8List key, T Function(Pointer<Uint8>) use) {
+    // (Never of no bytes: null is no key.)
+    final room = key.length + 1;
+    final p = alloc(room);
+    if (p == nullptr) throw NucleusError('out of memory', '53200');
+    final there = p.asTypedList(room)..setRange(0, key.length, key);
+    try {
+      return use(p);
+    } finally {
+      there.fillRange(0, room, 0);
+      dealloc(p, room);
+    }
+  }
 
   /// [s] as a NUL-terminated C string of the engine's memory; [use] it, then
   /// freed.
@@ -185,10 +244,20 @@ List<int> _bundledAddresses() {
       Native.addressOf<NativeFunction<_FreeErrorN>>(_nceFreeError).address,
       Native.addressOf<NativeFunction<_AllocN>>(_nceAlloc).address,
       Native.addressOf<NativeFunction<_DeallocN>>(_nceDealloc).address,
+      _addressOr0(() => Native.addressOf<NativeFunction<_OpenKeyN>>(_nceOpenKey).address),
+      _addressOr0(() => Native.addressOf<NativeFunction<_BackupKeyN>>(_nceSetBackupKey).address),
     ];
   } on ArgumentError {
     _nceVersion(); // (Fails where there is no library.)
     return const [];
+  }
+}
+
+int _addressOr0(int Function() address) {
+  try {
+    return address();
+  } on ArgumentError {
+    return 0;
   }
 }
 
@@ -206,7 +275,9 @@ _Api _load(String? path) {
   try {
     if (path != null) {
       final lib = DynamicLibrary.open(path);
-      addresses = [for (final s in _symbols) lib.lookup<Void>(s).address];
+      addresses = [
+        for (final (i, s) in _symbols.indexed) i < _always || lib.providesSymbol(s) ? lib.lookup<Void>(s).address : 0,
+      ];
     } else {
       addresses = _bundledAddresses();
     }
@@ -243,19 +314,82 @@ class Database {
   /// disk before it is let go of: 16MB on Android and iOS unless given,
   /// 1GB elsewhere.
   /// [libraryPath] names the engine's library instead of the bundled one.
-  static Future<Database> open([String path = ':memory:', String options = '', String? libraryPath]) async {
+  /// One that is encrypted ([openEncrypted]) fails with the code `28000`.
+  static Future<Database> open([String path = ':memory:', String options = '', String? libraryPath]) =>
+      _open(path, options, libraryPath, null);
+
+  /// [open] of a database kept encrypted, all that is written to its
+  /// directory, under
+  /// [encryptionKey] (32 bytes): a new database is made under it, an
+  /// existing one opens with its own alone. The error's code says what is
+  /// wrong with it: `28000` (one is needed: [open] says so too), `28P01`
+  /// (another is), `55000` (the database is not encrypted). Keep the key,
+  /// in the platform's key store for one: without it the data is lost.
+  static Future<Database> openEncrypted(
+    String path,
+    Uint8List encryptionKey, {
+    String options = '',
+    String? libraryPath,
+  }) => _open(path, options, libraryPath, encryptionKey);
+
+  static Future<Database> _open(String path, String options, String? libraryPath, Uint8List? key) async {
     final e = _load(libraryPath);
+    if (key != null && e.openKey == null) throw _noKeys(e);
     final addresses = e.addresses;
     // Recovering a database's log may take a while: not on this isolate.
-    final (db, error) = await Isolate.run(() {
+    final (db, error, problem) = await Isolate.run(() {
       final e = _Api(addresses);
+      final openKey = e.openKey;
+      var problem = 0;
       final (p, error) = e.withError(
-        (err) => e.withString(path, (cp) => e.withString(options, (co) => e.open(cp, co, err))),
+        (err) => e.withString(
+          path,
+          (cp) => e.withString(options, (co) {
+            if (openKey == null) return e.open(cp, co, err);
+            final said = e.alloc(4).cast<Int32>();
+            if (said == nullptr) throw NucleusError('out of memory', '53200');
+            said.value = 0;
+            try {
+              final db = key == null
+                  ? openKey(cp, co, nullptr, 0, said, err)
+                  : e.withBytes(key, (ck) => openKey(cp, co, ck, key.length, said, err));
+              problem = said.value;
+              return db;
+            } finally {
+              e.dealloc(said.cast(), 4);
+            }
+          }),
+        ),
       );
-      return (p.address, error);
+      return (p.address, error, problem);
     });
-    if (db == 0) throw NucleusError('cannot open $path: ${error ?? 'unknown error'}', '58000');
+    if (db == 0) {
+      final code = switch (problem) {
+        1 => '28000',
+        2 => '28P01',
+        3 => '55000',
+        _ => '58000',
+      };
+      throw NucleusError('cannot open $path: ${error ?? 'unknown error'}', code);
+    }
     return Database._(path, e, db);
+  }
+
+  static NucleusError _noKeys(_Api e) =>
+      NucleusError('the embedded engine ${cString(e.version())} takes no key: 0.5.5 is needed', '0A000');
+
+  /// The key (32 bytes) `BACKUP` seals what it writes under, for the
+  /// databases in this process; null: none any more. An encrypted database
+  /// is not backed up without one (`55000`). `nucleus restore` takes it as
+  /// `--backup-key`, a file of its 64 hexadecimal digits.
+  static void setBackupKey(Uint8List? key, {String? libraryPath}) {
+    final e = _load(libraryPath);
+    final set = e.setBackupKey;
+    if (set == null) throw _noKeys(e);
+    final (rc, error) = e.withError(
+      (err) => key == null ? set(nullptr, 0, err) : e.withBytes(key, (p) => set(p, key.length, err)),
+    );
+    if (rc != 0) throw NucleusError(error ?? 'the key was not taken', '22023');
   }
 
   bool get isOpen => _db != 0;

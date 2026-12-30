@@ -36,21 +36,51 @@ class Database private constructor(private var handle: Long, val path: String) :
          * (`checkpoint`: the log kept before it is let go of; 16MB on
          * Android unless given).  A directory this process
          * has open already is shared.
+         *
+         * [encryptionKey] (32 bytes) keeps everything written to the
+         * directory encrypted: a new database is made under it, an existing
+         * one opens with its own alone.  The exception's `code()` says what
+         * is wrong with it: `28000` (one is needed), `28P01` (another is),
+         * `55000` (the database is not encrypted).  Keep the key, sealed by
+         * the Android Keystore for one: without it the data is lost.
          */
         @JvmStatic
         @JvmOverloads
-        fun open(path: String = ":memory:", options: String = ""): Database =
+        fun open(path: String = ":memory:", options: String = "", encryptionKey: ByteArray? = null): Database {
+            val problem = IntArray(1)
             try {
-                Database(Native.open(path, options), path)
+                return Database(Native.open(path, options, encryptionKey, problem), path)
             } catch (e: IOException) {
-                throw NucleusException(e.message ?: "cannot open $path", null as String?)
+                val code =
+                    when (problem[0]) {
+                        1 -> "28000"
+                        2 -> "28P01"
+                        3 -> "55000"
+                        else -> null
+                    }
+                throw NucleusException(e.message ?: "cannot open $path", code)
+            }
+        }
+
+        /**
+         * The key (32 bytes) `BACKUP` seals what it writes under, for the
+         * databases in this process; null: none any more.  An encrypted
+         * database is not backed up without one (`55000`).  `nucleus restore`
+         * takes it as `--backup-key`, a file of its 64 hexadecimal digits.
+         */
+        @JvmStatic
+        fun setBackupKey(key: ByteArray?) =
+            try {
+                Native.setBackupKey(key)
+            } catch (e: IOException) {
+                throw NucleusException(e.message ?: "the key was not taken", null as String?)
             }
 
         /** Opens (or makes) the database [name] in the app's files: `files/nucleus/<name>`. */
         @JvmStatic
         @JvmOverloads
-        fun open(context: Context, name: String, options: String = ""): Database =
-            open(File(File(context.filesDir, "nucleus"), name).also { it.parentFile?.mkdirs() }.path, options)
+        fun open(context: Context, name: String, options: String = "", encryptionKey: ByteArray? = null): Database =
+            open(File(File(context.filesDir, "nucleus"), name).also { it.parentFile?.mkdirs() }.path, options, encryptionKey)
 
         /** The engine's version. */
         @JvmStatic

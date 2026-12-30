@@ -27,6 +27,13 @@ DATABASES = {
 # DATABASES = {"default": {"ENGINE": "django_nucleus", "NAME": "file:app.db"}}
 ```
 
+A database in the process is kept encrypted under a key of yours with
+`"OPTIONS": {"encryption_key": key}` (32 bytes; `nucleus-db` 0.3.9): a new
+one is made under it, an existing one opens with its own alone.  Without
+the key the data is lost.
+
+> **New in 0.5.5.** `OPTIONS["encryption_key"]`, in the package's 0.2.9.
+
 What Django asks of a database, nucleus mostly is: migrations (DDL is
 transactional, so a failed migration leaves nothing behind), the ORM's
 queries (joins, aggregates, window functions, `Subquery`, `union()` with

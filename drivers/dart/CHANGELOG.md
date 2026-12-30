@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `Database.openEncrypted`: a database in the app, or in the page, kept
+  encrypted under a key the app gives; `connectTo` and `Pool.open` take
+  `encryptionKey`. An error's code tells a key that is missing, wrong or
+  not needed. `Database.setBackupKey` for `BACKUP` (gh #87).
+
 ## 0.1.9 — 2026-12-30 (preview)
 
 (0.1.8 was not published.)

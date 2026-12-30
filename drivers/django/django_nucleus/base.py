@@ -6,7 +6,8 @@
 A server — ``HOST``, ``PORT``, ``USER``, ``PASSWORD``, ``NAME`` (the
 database, or a branch of it), ``OPTIONS`` passed to ``nucleus.connect``
 (``tls``, ``tls_ca``, ``token``, …) — or a database in this process, the
-embedded edition: ``NAME = "file:/path/app.db"`` or ``":memory:"``.
+embedded edition: ``NAME = "file:/path/app.db"`` or ``":memory:"``,
+encrypted under ``OPTIONS["encryption_key"]`` (32 bytes) if there is one.
 
 ``OPTIONS["pool"]``: ``True``, or the pool's options (``min_size``,
 ``max_size``, ``timeout``, ``max_lifetime``, ``max_idle``) — the
@@ -319,7 +320,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         s = self.settings_dict
         name = s["NAME"] or "nucleus"
         if is_embedded(name):
-            return {"embedded": name, "user": s["USER"] or "nucleus"}
+            params = {"embedded": name, "user": s["USER"] or "nucleus"}
+            if s["OPTIONS"].get("encryption_key") is not None:
+                params["encryption_key"] = s["OPTIONS"]["encryption_key"]
+            return params
         params = {
             "host": s["HOST"] or "127.0.0.1",
             "database": name,
@@ -342,7 +346,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         params = dict(conn_params)
         name = params.pop("embedded", None)
         if name is not None:
-            connection = embedded_database(name).connect(
+            connection = embedded_database(name, params.get("encryption_key")).connect(
                 user=params["user"], client_name="django-nucleus-db"
             )
         else:

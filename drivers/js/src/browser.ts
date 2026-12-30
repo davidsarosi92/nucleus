@@ -44,7 +44,10 @@ export interface Settings {
 
 /** What runs the engine: on this thread, or in a worker. */
 interface Backend {
+  /** (`openKey` where there is a key: a worker script from before it
+   *  refuses the call, where it would drop another argument.) */
   open(path: string, options: string): Promise<number>;
+  openKey(path: string, options: string, key: Uint8Array): Promise<number>;
   close(db: number): Promise<void>;
   session(db: number): Promise<number>;
   feed(x: number, bytes: Uint8Array): Promise<{ reply: Uint8Array; ended: boolean }>;
@@ -112,15 +115,21 @@ export class LocalBackend implements Backend {
     }
   }
 
-  async open(path: string, options: string): Promise<number> {
+  open(path: string, options: string): Promise<number> {
+    return this.openWith(path, options, null);
+  }
+
+  openKey(path: string, options: string, key: Uint8Array): Promise<number> {
+    return this.openWith(path, options, key);
+  }
+
+  private async openWith(path: string, options: string, key: Uint8Array | null): Promise<number> {
     const engine = await this.ready();
-    if (path !== ":memory:") {
-      await this.storage();
-      const db = engine.open(path, options);
-      await this.topUp();
-      return db;
-    }
-    return engine.open(path, options);
+    if (path === ":memory:") return engine.openKey(path, options, key);
+    await this.storage();
+    const db = engine.openKey(path, options, key);
+    await this.topUp();
+    return db;
   }
 
   async close(db: number): Promise<void> {
@@ -153,11 +162,13 @@ class WorkerBackend implements Backend {
   constructor(settings: Settings) {
     this.worker = new Worker(settings.worker ?? new URL("./worker.js", import.meta.url), { type: "module" });
     this.worker.onmessage = (ev: MessageEvent) => {
-      const { id, ok, value, error } = ev.data as { id: number; ok: boolean; value: unknown; error: string };
+      const { id, ok, value, error, code } = ev.data as {
+        id: number; ok: boolean; value: unknown; error: string; code?: string | null;
+      };
       const w = this.waiting.get(id);
       this.waiting.delete(id);
       if (ok) w?.resolve(value);
-      else w?.reject(new NucleusError(error));
+      else w?.reject(new NucleusError(error, code ?? null));
     };
     const { wasm, pool } = settings;
     void this.call("init", [{ wasm: wasm instanceof URL ? wasm.href : wasm, pool }]);
@@ -173,6 +184,9 @@ class WorkerBackend implements Backend {
 
   open(path: string, options: string): Promise<number> {
     return this.call("open", [path, options]);
+  }
+  openKey(path: string, options: string, key: Uint8Array): Promise<number> {
+    return this.call("openKey", [path, options, key]);
   }
   close(db: number): Promise<void> {
     return this.call("close", [db]);
@@ -306,10 +320,26 @@ export class Database {
     this.db = db;
   }
 
-  /** Opens it; `options` as `"cache=64MB"`. */
-  static async open(path = ":memory:", options = "", settings: Settings = {}): Promise<Database> {
+  /**
+   * Opens it; `options` as `"cache=64MB"`.
+   *
+   * `encryptionKey` (32 bytes) keeps everything written to the page's
+   * storage encrypted: a new database is made under it, an existing one
+   * opens with its own alone.  The error's `code` says what is wrong with
+   * it: `28000` (one is needed), `28P01` (another is), `55000` (the
+   * database is not encrypted).  Keep the key: without it the data is lost.
+   */
+  static async open(
+    path = ":memory:",
+    options = "",
+    { encryptionKey, ...settings }: Settings & { encryptionKey?: Uint8Array } = {},
+  ): Promise<Database> {
+    if (encryptionKey !== undefined && !(encryptionKey instanceof Uint8Array)) {
+      throw new TypeError("encryptionKey is a Uint8Array");
+    }
     const b = backend(settings);
-    return new Database(b, path, await b.open(path, options));
+    const db = encryptionKey === undefined ? b.open(path, options) : b.openKey(path, options, encryptionKey);
+    return new Database(b, path, await db);
   }
 
   /** A new session, as `user` (who it runs as: there is no login). */
@@ -344,13 +374,14 @@ export async function connect(target: string | ConnectOptions = ":memory:", opti
         "a browser reaches a server over a WebSocket (ws://…/ncp) or HTTP (http://…/ncp), or a database in the page (file:, :memory:)",
       );
     }
+    if (o.encryptionKey !== undefined) throw new NucleusError("encryptionKey is for a database in the page");
     return Client.connect(o);
   }
-  const { wasm, pool, slots, worker, ...rest } = options;
+  const { wasm, pool, slots, worker, encryptionKey, ...rest } = options;
   const settings: Settings = Object.fromEntries(
     Object.entries({ wasm, pool, slots, worker }).filter(([, v]) => v !== undefined),
   );
-  const db = await Database.open(t.file, rest.options ?? t.options, settings);
+  const db = await Database.open(t.file, rest.options ?? t.options, { ...settings, encryptionKey });
   try {
     const c = await db.connect(rest);
     c.owned = db;

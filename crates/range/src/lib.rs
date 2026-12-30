@@ -440,6 +440,9 @@ impl Kv for Ranged {
     fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
         self.inner.vacuum_garbage(go_on)
     }
+    fn encrypted(&self) -> bool {
+        self.inner.encrypted()
+    }
     fn rekey(&self, key: nucleus_kv::PageCipher) -> Result<()> {
         self.inner.rekey(key)
     }

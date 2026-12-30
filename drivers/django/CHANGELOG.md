@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `OPTIONS["encryption_key"]`: a database in the process kept encrypted under
+  a key (gh #87).
+
 ## 0.2.8 — 2026-12-29 (preview)
 
 - Released with the Python driver 0.3.8 (nucleus 0.5.4).

@@ -10,6 +10,7 @@ import datetime as dt
 import decimal
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1094,6 +1095,58 @@ def _has_embedded():
         return True
     except Exception:
         return False
+
+
+class Encryption(unittest.TestCase):
+    @unittest.skipUnless(_has_embedded(), "no embedded library")
+    def test_a_database_under_a_key(self):
+        key, other = bytes(range(32)), b"\x07" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            sealed, plain = os.path.join(tmp, "sealed"), os.path.join(tmp, "plain")
+
+            def refused(code, path, k):
+                with self.assertRaises(nucleus.OperationalError) as e:
+                    nucleus.open(path, encryption_key=k)
+                self.assertEqual(e.exception.code, code, e.exception)
+
+            def found(path):
+                n = 0
+                for at, _, names in os.walk(path):
+                    for name in names:
+                        try:
+                            with open(os.path.join(at, name), "rb") as f:
+                                n += f.read().count(b"SECRETWORD")
+                        except PermissionError:
+                            pass  # (The lock, on Windows.)
+                return n
+
+            with nucleus.open(sealed, encryption_key=key) as c:
+                c.execute("CREATE TABLE t (v text)")
+                c.execute("INSERT INTO t VALUES ('SECRETWORD')")
+                refused("28000", sealed, None)
+                refused("28P01", sealed, other)
+                with self.assertRaises(nucleus.Error) as e:
+                    c.execute(f"BACKUP TO '{tmp}/backup'")
+                self.assertEqual(e.exception.code, "55000")
+                nucleus.set_backup_key(other)
+                try:
+                    c.execute(f"BACKUP TO '{tmp}/backup'")
+                finally:
+                    nucleus.set_backup_key(None)
+            self.assertEqual(found(sealed) + found(os.path.join(tmp, "backup")), 0)
+            refused("28000", sealed, None)
+            refused("28P01", sealed, other)
+            with nucleus.connect(f"file:{sealed}", encryption_key=bytearray(key)) as c:
+                self.assertEqual(c.execute("SELECT v FROM t").rows, [("SECRETWORD",)])
+            with nucleus.open(plain) as c:
+                c.execute("CREATE TABLE t AS SELECT 'SECRETWORD' AS v")
+            self.assertGreater(found(plain), 0)
+            refused("55000", plain, key)
+            refused(None, sealed, b"short")
+            with self.assertRaises(TypeError):
+                nucleus.open(sealed, encryption_key=32)
+            with self.assertRaises(nucleus.InterfaceError):
+                nucleus.connect("nucleus://127.0.0.1:1", encryption_key=key)
 
 
 class Sync(unittest.TestCase):

@@ -487,6 +487,9 @@ export interface ConnectOptions {
    *  `"cache=64MB; sync=full"` (`cache`; `sync` `ordered` or `full`;
    *  `wal` `minimal` or `full`). */
   options?: string;
+  /** A database in this process: the key (32 bytes) it is encrypted under,
+   *  as `Database.open` takes it. */
+  encryptionKey?: Uint8Array;
   /** A server reached over WebSocket (the `web` front end): its URL,
    *  `ws://host:20039/ncp` or `wss://…` — from a browser, Node 22+, Deno
    *  or Bun.  `host`, `port` and `tls` are not used then. */

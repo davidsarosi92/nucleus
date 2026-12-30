@@ -31,7 +31,7 @@ pub use btree::{BTree, Tails};
 pub use buffer::{BufferPool, PageRef};
 pub use cipher::PageCipher;
 pub use engines::{EngineKind, Route, Tables};
-pub use error::{Error, Result};
+pub use error::{Error, KeyProblem, Result};
 pub use page::{PAGE_SIZE, PAYLOAD_SIZE, Page, PageId, PageType};
 pub use pager::{Pager, Rekey, peek_meta};
 pub use store::{

@@ -92,6 +92,8 @@ setTransport(
 interface Addon {
   version(): string;
   open(path: string, options: string): object;
+  openKey?(path: string, options: string, key: Uint8Array | null): object;
+  setBackupKey?(key: Uint8Array | null): void;
   close(db: object): void;
   connect(db: object, onData: (chunk: Buffer | null) => void): object;
   send(conn: object, data: Buffer): boolean;
@@ -125,6 +127,11 @@ function loadAddon(): Addon {
     `the embedded edition is not installed (tried ${tried.join(", ")}): install nucleus-db-${platform}, ` +
       "build it (native/build.sh), or set NUCLEUS_EMBEDDED_ADDON",
   );
+}
+
+/** Where the addon is an older one than this driver. */
+function noKeys(native: Addon): NucleusError {
+  return new NucleusError(`the embedded engine ${native.version()} takes no key: 0.5.5 is needed`);
 }
 
 /** A session's bytes in this process, as a socket carries them. */
@@ -179,14 +186,38 @@ export class Database {
     this.db = db;
   }
 
-  /** Opens it; `options` as `"cache=64MB; sync=full"`. */
-  static open(path = ":memory:", options = ""): Database {
+  /**
+   * Opens it; `options` as `"cache=64MB; sync=full"`.
+   *
+   * `encryptionKey` (32 bytes) keeps everything written to the directory
+   * encrypted: a new database is made under it, an existing one opens with
+   * its own alone.  The error's `code` says what is wrong with it: `28000`
+   * (one is needed), `28P01` (another is), `55000` (the database is not
+   * encrypted).  Keep the key: without it the data is lost.
+   */
+  static open(path = ":memory:", options = "", { encryptionKey }: { encryptionKey?: Uint8Array } = {}): Database {
     const native = loadAddon();
+    if (encryptionKey !== undefined && native.openKey === undefined) throw noKeys(native);
     try {
-      return new Database(native, path, native.open(path, options));
+      const db = native.openKey?.(path, options, encryptionKey ?? null) ?? native.open(path, options);
+      return new Database(native, path, db);
     } catch (e) {
-      throw new NucleusError(`cannot open ${path}: ${e instanceof Error ? e.message : String(e)}`);
+      const code = (e as { code?: unknown }).code;
+      throw new NucleusError(
+        `cannot open ${path}: ${e instanceof Error ? e.message : String(e)}`,
+        typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null,
+      );
     }
+  }
+
+  /** The key (32 bytes) `BACKUP` seals what it writes under, for the
+   *  databases in this process; `null`: none any more.  An encrypted
+   *  database is not backed up without one (`55000`).  `nucleus restore`
+   *  takes it as `--backup-key`, a file of its 64 hexadecimal digits. */
+  static setBackupKey(key: Uint8Array | null): void {
+    const native = loadAddon();
+    if (native.setBackupKey === undefined) throw noKeys(native);
+    native.setBackupKey(key);
   }
 
   /** A new session, as `user` (who it runs as: there is no login). */
@@ -218,14 +249,14 @@ export class Database {
  * `tls`, `tls_ca`, `tls_verify`, `tls_cert`, `tls_key`, `token` and
  * `timeout` as parameters), `"file:app.db"` (a database in directory
  * `app.db` in this process, made if missing: the embedded edition; its
- * options as parameters, `file:app.db?cache=64MB`) or `":memory:"`.
+ * options as parameters, `file:app.db?cache=64MB`; `encryptionKey` only in
+ * `options`) or `":memory:"`.
  * `options` override what the string says.
  */
 export async function connect(target: string | ConnectOptions = {}, options: ConnectOptions = {}): Promise<Client> {
-  if (typeof target !== "string") return Client.connect(target);
-  const t = parseTarget(target);
+  const t = typeof target === "string" ? parseTarget(target) : target;
   if ("file" in t) {
-    const db = Database.open(t.file, options.options ?? t.options);
+    const db = Database.open(t.file, options.options ?? t.options, options);
     try {
       const c = await db.connect(options);
       c.owned = db;
@@ -235,7 +266,9 @@ export async function connect(target: string | ConnectOptions = {}, options: Con
       throw e;
     }
   }
-  return Client.connect({ ...t, ...options });
+  const all = typeof target === "string" ? { ...t, ...options } : target;
+  if (all.encryptionKey !== undefined) throw new NucleusError("encryptionKey is for a database in this process");
+  return Client.connect(all);
 }
 
 /**
@@ -252,7 +285,7 @@ export class Pool extends PoolOf {
     let db: Database | null = null;
     if (make === undefined && typeof target === "string") {
       const t = parseTarget(target);
-      if ("file" in t) db = Database.open(t.file, conn.options ?? t.options);
+      if ("file" in t) db = Database.open(t.file, conn.options ?? t.options, conn);
     }
     super(db !== null ? () => db.connect(conn) : () => connect(target, conn), pool);
     this.owned = db;

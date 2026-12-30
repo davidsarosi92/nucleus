@@ -42,3 +42,5 @@ type_complexity = "allow"
 nucleus-client.workspace = true
 # The slt suite, run in the process as the server runs it.
 nucleus-testkit.workspace = true
+# The level, to upgrade from it.
+nucleus-storage.workspace = true

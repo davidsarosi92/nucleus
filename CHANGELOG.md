@@ -10,6 +10,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- An embedded database can be kept under a key the application gives:
+  `nucleus_embedded::Database::open_with`, in C `nce_open_key`.  A key that
+  is missing, wrong or not needed is an error of its own (gh #87).  So in
+  the Python, JavaScript (Node and the browser), Dart, Swift and Android
+  packages; `nce_set_backup_key` sets the key of its backups.
+- `BACKUP` of an encrypted database is refused (`55000`) where neither a
+  backup key nor a key hierarchy is set, as in a program that opens the
+  engine itself; it was made in the clear.  The server's are as before.
+- Rust: `nucleus_storage::Error::Key` says which trouble it is
+  (`KeyProblem`), `nucleus_kv::Error::key_problem` too.
 - A `SYNC` that waits (`"wait"`) ends with `57014` when it is cancelled; it
   waited to its end and answered as if nothing had happened (gh #86).  It
   and `CHANGES … WAIT` are woken by the cancellation: at once, where
