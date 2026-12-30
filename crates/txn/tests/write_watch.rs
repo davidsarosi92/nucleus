@@ -267,6 +267,39 @@ fn a_waiter_wakes_at_a_commit_into_its_range_and_not_before() {
     });
 }
 
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn a_waiter_is_woken_though_nothing_is_written() {
+    let e = engine(EngineOptions::default());
+    let w = e.watch_writes(range(b"c", b"d"));
+    let other = e.watch_writes(range(b"c", b"d"));
+    let at = now(&e);
+    let wake = w.waker();
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            wake();
+        });
+        assert_eq!(w.wait(at, Duration::from_secs(30)), at);
+    });
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    // Called before the wait: that one ends, once; another's does not.
+    wake();
+    let t0 = std::time::Instant::now();
+    assert_eq!(other.wait(at, Duration::from_millis(30)), at);
+    assert!(t0.elapsed() >= Duration::from_millis(30));
+    let t0 = std::time::Instant::now();
+    w.wait(at, Duration::from_secs(30));
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    let t0 = std::time::Instant::now();
+    w.wait(at, Duration::from_millis(30));
+    assert!(t0.elapsed() >= Duration::from_millis(30));
+    // The engine gone, it does nothing.
+    drop((w, other, e));
+    wake();
+}
+
 /// A reader that re-reads a range each time its watch says something it
 /// did not see was written: under writers it never misses a commit — its
 /// last read, once the writers are done, is the range as it is.

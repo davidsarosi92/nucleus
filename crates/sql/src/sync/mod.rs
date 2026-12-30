@@ -910,10 +910,7 @@ pub(crate) fn exchange(
                     })?)
                 }
             };
-            crate::budget::refuse_if_stopping()?;
-            if w.last() <= at {
-                w.wait(at, left.min(crate::live::SLICE));
-            }
+            crate::live::wait_for_commit(cx.requests, w, at, left)?;
             continue;
         }
         return answer(cx.kv, at, &answers, results, req.form);

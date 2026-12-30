@@ -1046,6 +1046,8 @@ struct WriteSlot {
     /// The keys written, where the watch keeps them
     /// ([`Engine::watch_writes_keyed`]).
     written: Option<Mutex<Written>>,
+    /// Its wait is to end though nothing was written ([`WriteWatch::waker`]).
+    woken: AtomicBool,
 }
 
 /// The most keys a keyed watch keeps: past them, its commits' keys are
@@ -1126,8 +1128,9 @@ impl WriteWatch {
     }
 
     /// Waits until [`last`](Self::last) is past `after` — a snapshot's
-    /// timestamp: something it did not see was written — or `timeout`
-    /// has passed; then [`last`](Self::last).
+    /// timestamp: something it did not see was written —, `timeout`
+    /// has passed or its [`waker`](Self::waker) was called; then
+    /// [`last`](Self::last).
     pub fn wait(&self, after: Timestamp, timeout: std::time::Duration) -> Timestamp {
         let mut guard = lock(&self.engine.written);
         // Without threads nothing else can commit while this waits
@@ -1139,7 +1142,8 @@ impl WriteWatch {
         loop {
             let last = self.last();
             let now = std::time::Instant::now();
-            if last > after || now >= deadline {
+            let woken = self.slot.woken.swap(false, Ordering::AcqRel);
+            if last > after || now >= deadline || woken {
                 return last;
             }
             guard = self
@@ -1148,6 +1152,23 @@ impl WriteWatch {
                 .wait_timeout(guard, deadline - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+        }
+    }
+}
+
+impl WriteWatch {
+    /// What ends the [`wait`](Self::wait) that runs, or else the next one:
+    /// for another thread to call.
+    pub fn waker(&self) -> impl Fn() + Send + Sync + use<> {
+        let engine = Arc::downgrade(&self.engine);
+        let slot = Arc::clone(&self.slot);
+        move || {
+            slot.woken.store(true, Ordering::Release);
+            if let Some(engine) = engine.upgrade() {
+                // (Not between a waiter's look and its wait, as a commit.)
+                drop(lock(&engine.written));
+                engine.written_cv.notify_all();
+            }
         }
     }
 }
@@ -1698,6 +1719,7 @@ impl Engine {
             ranges,
             last: AtomicU64::new(*last),
             written,
+            woken: AtomicBool::new(false),
         });
         let mut all = write(&self.inner.write_watches);
         let mut list = all.as_ref().clone();

@@ -16497,8 +16497,10 @@ on: idle, or in a failed block if it was in one.  The statement stops
 where it would look at its deadline (§9, *Statement budgets*: every 64
 rows read, every 4,096 steps of work, on its worker threads too) and
 where it waits — a stream (`w`, `stream_wait`), a commit
-(`nc_wait_commit`), a live query's change (`CHANGES … WAIT`), pending embeddings, its turn at a schema change, the
-next of a `COPY`'s data — looked at every 100 ms.  A statement that has begun to commit
+(`nc_wait_commit`), pending embeddings, its turn at a schema change, the
+next of a `COPY`'s data — looked at every 100 ms.  A wait for a commit
+(`CHANGES … WAIT`, a `SYNC` with `"wait"`) is woken by the cancellation,
+at once.  A statement that has begun to commit
 finishes: the answer 1 says that the request was still to be answered,
 not that nothing of it took effect.  What waits on another system (a
 foreign server's answer, an S3 read) is not interrupted: it stops when
@@ -16511,6 +16513,8 @@ requests.  Any statement tried — joins, sorts, an `INSERT … SELECT`, an
 > **New in 0.4.8.** A client can cancel a statement while it runs (protocol version 17): it ends with `57014` and the session goes on.
 
 > **Changed in 0.5.0.** `CHANGES … WAIT` can be cancelled too; before, it waited to its end.
+
+> **Changed in 0.5.5.** A `SYNC` that waits can be cancelled too; before, it waited to its end and answered. It and `CHANGES … WAIT` end at once, not up to a second later.
 
 **Replication** (version 11, PLAN.md §M17.5 R2, D25;
 `nucleus_wire::replication`).  After a login as a superuser, `L` turns

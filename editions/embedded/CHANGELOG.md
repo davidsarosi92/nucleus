@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A `SYNC` that waits can be cancelled (gh #86).
+
 ## 0.5.4 — 2026-12-29 (preview)
 
 - The embedded engine may be built unmodified into closed programs: a

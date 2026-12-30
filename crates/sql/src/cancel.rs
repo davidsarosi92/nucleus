@@ -64,6 +64,9 @@ const SHOWN: usize = 4096;
 /// What ends a session's wait for its client ([`Requests::on_end`]).
 type Closer = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// What ends a wait of the statement that runs ([`Requests::waking`]).
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// A session's requests, as a cancellation sees them, and what it runs.
 #[derive(Default)]
 pub struct Requests {
@@ -74,6 +77,7 @@ pub struct Requests {
     number: AtomicU64,
     state: Mutex<State>,
     closer: Mutex<Option<Closer>>,
+    waker: Mutex<Option<Waker>>,
 }
 
 impl std::fmt::Debug for Requests {
@@ -146,6 +150,8 @@ impl Requests {
         let mut s = self.state();
         if n == s.last && s.running {
             self.stop.fetch_or(REQUEST, Ordering::AcqRel);
+            drop(s);
+            self.wake();
             return true;
         }
         if n > s.last && s.early.len() < EARLY {
@@ -160,8 +166,31 @@ impl Requests {
     /// The session's client is gone: the request that runs is stopped, and
     /// so is each it sent after it.  Nobody waits for their answers.
     pub fn client_gone(&self) {
-        let _s = self.state();
+        let s = self.state();
         self.stop.fetch_or(GONE, Ordering::AcqRel);
+        drop(s);
+        self.wake();
+    }
+
+    /// `wake` is called when what runs is to stop, until the guard drops:
+    /// for a wait that need not look at [`check`](Self::check) again and
+    /// again.  To be looked at once after this, for a stop that came
+    /// before.  One at a time.
+    pub(crate) fn waking(&self, wake: impl Fn() + Send + Sync + 'static) -> Waking<'_> {
+        *self.waker() = Some(Arc::new(wake));
+        Waking(self)
+    }
+
+    fn waker(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.waker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self) {
+        // (Called with no lock held: it takes some of its own.)
+        let wake = self.waker().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     /// The session's next statement begins, at `now`: what others see of
@@ -222,10 +251,15 @@ impl Requests {
     pub fn cancel_statement(&self, n: Option<u64>) -> Option<u64> {
         let s = self.state();
         let runs = s.doing.active && n.is_none_or(|n| n == s.doing.statement);
-        runs.then(|| {
+        let n = s.doing.statement;
+        if runs {
             self.stop.fetch_or(STATEMENT, Ordering::AcqRel);
-            s.doing.statement
-        })
+        }
+        drop(s);
+        if runs {
+            self.wake();
+        }
+        runs.then_some(n)
     }
 
     /// The session ended from outside it: what runs is stopped (`57P01`),
@@ -240,6 +274,7 @@ impl Requests {
             }
             s.running || s.doing.active
         };
+        self.wake();
         let closer = self.closer().clone();
         if let Some(close) = closer {
             close(runs);
@@ -305,6 +340,15 @@ impl Requests {
                 "canceling statement due to user request",
             )),
         }
+    }
+}
+
+/// A wait that a stop ends ([`Requests::waking`]).
+pub(crate) struct Waking<'a>(&'a Requests);
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        *self.0.waker() = None;
     }
 }
 

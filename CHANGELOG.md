@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- A `SYNC` that waits (`"wait"`) ends with `57014` when it is cancelled; it
+  waited to its end and answered as if nothing had happened (gh #86).  It
+  and `CHANGES … WAIT` are woken by the cancellation: at once, where
+  `CHANGES` took up to a second.
+
 ## 0.5.4 — 2026-12-29 (preview)
 
 - The Dart package's box in memory encodes a value when it is written, not

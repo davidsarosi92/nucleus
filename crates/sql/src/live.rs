@@ -531,6 +531,22 @@ impl Shared {
     }
 }
 
+/// Waits for a commit past `seen` to what `watch` watches, up to `left` or
+/// [`SLICE`]: for the caller to look again.  The statement cancelled or the
+/// server stopping ends it with their error, the first at once.
+pub(crate) fn wait_for_commit(
+    requests: &crate::cancel::Requests,
+    watch: &nucleus_kv::WriteWatch,
+    seen: Timestamp,
+    left: Duration,
+) -> Result<()> {
+    let _waking = requests.waking(watch.waker());
+    crate::budget::refuse_if_stopping()?;
+    requests.check()?;
+    watch.wait(seen, left.min(SLICE));
+    requests.check()
+}
+
 /// One run of a live query.
 pub(crate) struct Run {
     pub(crate) at: Timestamp,
@@ -1179,9 +1195,7 @@ impl Subscriptions {
                     rows: Vec::new(),
                 });
             }
-            crate::budget::refuse_if_stopping()?;
-            cx.requests.check()?;
-            sub.watch.wait(sub.seen, (deadline - now).min(SLICE));
+            wait_for_commit(cx.requests, &sub.watch, sub.seen, deadline - now)?;
         }
     }
 
