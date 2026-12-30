@@ -40,7 +40,7 @@ pub enum Expr {
     /// `x IS [NOT] NULL`.
     IsNull(Box<Expr>, bool),
     /// `x [NOT] IN (list)`.
-    InList(Box<Expr>, Vec<Expr>, bool),
+    InList(Box<Expr>, List<Vec<Expr>>, bool),
     /// `x [NOT] [I]LIKE pattern`.
     Like {
         /// The operand.
@@ -82,10 +82,85 @@ pub enum Expr {
         /// The comparison.
         op: BinaryOp,
         /// The array.
-        right: Box<Expr>,
+        right: List<Box<Expr>>,
         /// `ALL`.
         all: bool,
     },
+}
+
+/// What `IN`, `ANY` and `ALL` compare with — a list's items, or an array —
+/// and which it is, kept by its copies: what an execution keeps its values
+/// by ([`crate::members`]), as a subquery's rows by [`SubPlan::id`].
+/// Changed in place, it is another.
+#[derive(Clone)]
+pub struct List<T> {
+    of: T,
+    id: u64,
+}
+
+fn new_list() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl<T> List<T> {
+    /// Which it is.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl<T> From<T> for List<T> {
+    fn from(of: T) -> List<T> {
+        List { of, id: new_list() }
+    }
+}
+
+// Equal and shown alike whatever its id.
+impl<T: PartialEq> PartialEq for List<T> {
+    fn eq(&self, other: &List<T>) -> bool {
+        self.of == other.of
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for List<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.of.fmt(f)
+    }
+}
+
+impl FromIterator<Expr> for List<Vec<Expr>> {
+    fn from_iter<I: IntoIterator<Item = Expr>>(items: I) -> Self {
+        Vec::from_iter(items).into()
+    }
+}
+
+impl std::ops::Deref for List<Vec<Expr>> {
+    type Target = Vec<Expr>;
+    fn deref(&self) -> &Vec<Expr> {
+        &self.of
+    }
+}
+
+impl std::ops::DerefMut for List<Vec<Expr>> {
+    fn deref_mut(&mut self) -> &mut Vec<Expr> {
+        self.id = new_list();
+        &mut self.of
+    }
+}
+
+impl std::ops::Deref for List<Box<Expr>> {
+    type Target = Expr;
+    fn deref(&self) -> &Expr {
+        &self.of
+    }
+}
+
+impl std::ops::DerefMut for List<Box<Expr>> {
+    fn deref_mut(&mut self) -> &mut Expr {
+        self.id = new_list();
+        &mut self.of
+    }
 }
 
 /// A subquery inside an expression.
@@ -451,6 +526,8 @@ pub struct Ctx<'a> {
     pub(crate) keeps: RefCell<Kept<usize, crate::fragment::Keep>>,
     /// The per-row costs measured in a kept plan's runs (gh #31).
     pub(crate) row_costs: Option<&'a crate::exec::RowCosts>,
+    /// The lists its `ANY`, `ALL` and `IN` look values up in (gh #88).
+    pub(crate) members: crate::members::Cache,
 }
 
 impl<'a> Ctx<'a> {
@@ -478,6 +555,7 @@ impl<'a> Ctx<'a> {
             join_tables: RefCell::new(Kept::with_hasher(seed)),
             keeps: RefCell::new(Kept::with_hasher(seed)),
             row_costs: None,
+            members: Default::default(),
         }
     }
 }
@@ -568,8 +646,14 @@ impl Expr {
         Ok(match self {
             Expr::InList(e, list, negated) => {
                 let v = e.eval(env)?;
+                // (The same for every row: evaluated once, looked up.)
+                if list.len() > crate::members::SCAN && crate::members::all_given(list) {
+                    let items = || Ok(Some(eval_all(list, env)?));
+                    let test = |m: &crate::members::Members| m.test(&v, *negated);
+                    return env.ctx.members.list(list.id(), items, test)?;
+                }
                 let mut items = Vec::with_capacity(list.len());
-                for item in list {
+                for item in list.iter() {
                     items.push(item.eval(env)?);
                 }
                 in_values(&v, items.iter(), *negated)?
@@ -660,15 +744,15 @@ impl Expr {
                 all,
             } => {
                 let l = left.eval(env)?;
-                let items = match right.eval(env)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::Array(items) => items,
-                    v => {
-                        return Err(Error::type_mismatch(format!(
-                            "op ANY/ALL (array) requires an array, not {}",
-                            type_name(&v)
-                        )));
-                    }
+                if let Some(negated) = membership(*op, *all)
+                    && crate::members::same_for_all(right)
+                {
+                    let items = || crate::members::items_of(right.eval(env)?);
+                    let test = |m: &crate::members::Members| m.test(&l, negated);
+                    return env.ctx.members.list(right.id(), items, test)?;
+                }
+                let Some(items) = crate::members::items_of(right.eval(env)?)? else {
+                    return Ok(Value::Null);
                 };
                 // Three-valued: ANY is true on a match, ALL false on a miss;
                 // a NULL comparison leaves it unknown.
@@ -736,12 +820,13 @@ impl Expr {
                 }
             }
             Expr::Call(_, args) | Expr::Array(args) => args.iter().for_each(|x| x.walk(f)),
-            Expr::Subscript(a, b)
-            | Expr::AnyAll {
-                left: a, right: b, ..
-            } => {
+            Expr::Subscript(a, b) => {
                 a.walk(f);
                 b.walk(f);
+            }
+            Expr::AnyAll { left, right, .. } => {
+                left.walk(f);
+                right.walk(f);
             }
             Expr::Slice(a, lo, hi) => {
                 a.walk(f);
@@ -795,12 +880,13 @@ impl Expr {
                 }
             }
             Expr::Call(_, args) | Expr::Array(args) => args.iter_mut().for_each(|x| x.walk_mut(f)),
-            Expr::Subscript(a, b)
-            | Expr::AnyAll {
-                left: a, right: b, ..
-            } => {
+            Expr::Subscript(a, b) => {
                 a.walk_mut(f);
                 b.walk_mut(f);
+            }
+            Expr::AnyAll { left, right, .. } => {
+                left.walk_mut(f);
+                right.walk_mut(f);
             }
             Expr::Slice(a, lo, hi) => {
                 a.walk_mut(f);
@@ -907,7 +993,7 @@ impl Expr {
             } => Expr::AnyAll {
                 left: m(left),
                 op: *op,
-                right: m(right),
+                right: m(right).into(),
                 all: *all,
             },
             Expr::Subquery(s) => {
@@ -1062,7 +1148,12 @@ fn subquery(sub: &SubPlan, env: &Env) -> Result<Value> {
         },
         SubKind::In(e, negated) => {
             let v = e.eval(env)?;
-            in_values(&v, rows.iter().map(|r| &r[0]), *negated)?
+            if sub.correlated {
+                in_values(&v, rows.iter().map(|r| &r[0]), *negated)?
+            } else {
+                let test = |m: &crate::members::Members| m.test(&v, *negated);
+                env.ctx.members.rows(sub.id, rows, test)??
+            }
         }
         SubKind::Array => Value::Array(rows.iter().map(|r| r[0].clone()).collect()),
     })
@@ -1193,6 +1284,21 @@ pub fn setting(name: &str) -> Option<String> {
 }
 
 /// `v IN (items)` with SQL's NULL rules.
+/// The values of `list`.
+pub(crate) fn eval_all(list: &[Expr], env: &Env) -> Result<Vec<Value>> {
+    list.iter().map(|x| x.eval(env)).collect()
+}
+
+/// `x op ANY|ALL (array)` that asks whether `x` is one of the array's:
+/// `= ANY` is `IN`, `<> ALL` is `NOT IN` (`true`).
+pub(crate) fn membership(op: BinaryOp, all: bool) -> Option<bool> {
+    match (op, all) {
+        (BinaryOp::Eq, false) => Some(false),
+        (BinaryOp::NotEq, true) => Some(true),
+        _ => None,
+    }
+}
+
 pub(crate) fn in_values<'v>(
     v: &Value,
     items: impl Iterator<Item = &'v Value>,

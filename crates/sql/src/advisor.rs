@@ -129,11 +129,11 @@ fn reads(plan: &Plan, st: &Stats) -> f64 {
                         Expr::AnyAll {
                             left: at(k),
                             op: BinaryOp::Eq,
-                            right: Box::new(any[0].clone()),
+                            right: Box::new(any[0].clone()).into(),
                             all: false,
                         }
                     } else {
-                        Expr::InList(at(k), any.clone(), false)
+                        Expr::InList(at(k), any.clone().into(), false)
                     });
                 }
                 if let Some(next) = keys.get(prefix.len() + usize::from(!any.is_empty())) {

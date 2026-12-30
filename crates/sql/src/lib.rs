@@ -107,6 +107,7 @@ pub mod lint;
 pub mod live;
 mod locking;
 pub mod matview;
+mod members;
 pub mod memory;
 pub mod metrics;
 pub mod migrations;

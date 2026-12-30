@@ -573,7 +573,7 @@ mod tests {
             10 => Expr::IsNull(one(), rng.below(2) == 0),
             11 => Expr::Cast(one(), TYPES[rng.below(9) as usize]),
             12 => Expr::Subscript(Box::new(Expr::Param(9)), one()),
-            13 => Expr::InList(one(), vec![*one(), *one()], rng.below(2) == 0),
+            13 => Expr::InList(one(), vec![*one(), *one()].into(), rng.below(2) == 0),
             14 => Expr::Case {
                 operand: None,
                 whens: vec![(*one(), *one())],

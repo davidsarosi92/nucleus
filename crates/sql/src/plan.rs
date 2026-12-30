@@ -559,7 +559,7 @@ impl Access {
         {
             return !spread
                 && matches!(&**x, Expr::Column(c) if cols.get(prefix.len()) == Some(c))
-                && list == any;
+                && **list == *any;
         }
         if let Expr::AnyAll {
             left,

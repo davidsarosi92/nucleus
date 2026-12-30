@@ -21,6 +21,7 @@ checked against.
 
 - **PostgreSQL's compiled expressions and HyPer's typed code** — that an expression run again and again is worth compiling once; here a typed tree over a PL/pgSQL routine's variables, written fresh, no source read. DOCS.md, *A PL/pgSQL expression is compiled*; PLAN.md, 0.5.2.
 - **PostgreSQL's `pg_stat_activity`, `pg_cancel_backend`, `pg_terminate_backend`** — what each session runs, and stopping it from another (here a statement is named by its number too). DOCS.md, *Sessions*.
+- **PostgreSQL's hashed `= ANY` of a constant array** (its version 14) — that a long list is looked up, not gone through, and from how many values on; written fresh, no source read. DOCS.md §8.6; PLAN.md, gh #88.
 - **PostgreSQL's `CancelRequest`** — a running statement given up over a connection of its own, by a session number and a secret (here it names the request too). DOCS.md §10.
 
 ## SQL planner and optimizer

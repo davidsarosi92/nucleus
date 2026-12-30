@@ -5348,7 +5348,7 @@ impl<'a> Binder<'a> {
                     Expr::AnyAll {
                         left: Box::new(l),
                         op: *op,
-                        right: Box::new(r),
+                        right: Box::new(r).into(),
                         all: *all,
                     },
                     Some(DataType::Bool),
@@ -5516,7 +5516,7 @@ impl<'a> Binder<'a> {
                     items.push(i.0);
                 }
                 (
-                    Expr::InList(Box::new(x), items, *negated),
+                    Expr::InList(Box::new(x), items.into(), *negated),
                     Some(DataType::Bool),
                 )
             }

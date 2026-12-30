@@ -26171,3 +26171,25 @@ has the feature), DOCS, changelog.
   for it (`nce_open_key`, the worker's `openKey`): an older engine or worker
   script beside a newer driver then refuses it, where it would have dropped
   one more argument and written in the clear.
+- **2026-12-30** — gh #88: `key = ANY ($1)` took time with the square of the
+  list.  The rows came through the key (gh #59), and the filter kept beside
+  it evaluated the array anew for each row and went through it; `<> ALL`
+  and a scan without an index did the same, and an `IN` of constants had a
+  hash for integers and text alone, made anew for each batch.  Now such a
+  list is `members::Members`, evaluated once a statement, shared by its
+  workers, looked up by hash (integers, times, text, a registered type's
+  bytes) or by bisection (what else has one total order); a value of another
+  kind than the list's is compared as before, so the answers and the errors
+  are the comparisons' own (checked against them at random).  Known again by
+  an id its copies keep, as a subquery's rows are (`expr::List`): by its
+  address it could be another's, and by its values it was compared with
+  itself for each batch, which through a key hold a row or two — the square
+  again.  PostgreSQL hashes a constant array of
+  nine or more (its 14's release notes); taken: the idea and the threshold.
+  *Measured* (embedded, release, macOS arm64, 200,000 rows, ms, at 4,000 and
+  16,000 values): `uuid` through the primary key 334 and 5,083 → 10 and 40;
+  `bigint` without an index 2,475 and 9,358 → 2.5 and 4.7; `text` without
+  one 8,794 → 4 at 4,000; `IN` of 4,000 `uuid` constants 1,755 → 8 (its
+  duplicates are dropped by hash in the planner too); the join with
+  `unnest` 75–100 as before.  *Not taken*: leaving the condition out of the
+  filter where the key range applies it: looked up, it costs too little.

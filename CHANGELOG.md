@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- `= ANY ($1)`, `<> ALL ($1)` and `IN` of a long list no longer compare each
+  row with each value: the list is looked up by hash or in sorted order, for
+  every type (gh #88).  The time grew with the square of the list where the
+  rows came through a key: 16,000 `uuid`s of 200,000 rows took 5 s, and take
+  40 ms.
 - An embedded database can be kept under a key the application gives:
   `nucleus_embedded::Database::open_with`, in C `nce_open_key`.  A key that
   is missing, wrong or not needed is an error of its own (gh #87).  So in

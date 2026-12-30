@@ -35,6 +35,7 @@ use crate::exec::{Entries, Rows, env};
 use crate::expr::{Ctx, Env, Expr};
 use crate::ext::{Accumulator, AggRef, CallContext, GroupAccumulator};
 use crate::kernels::{self, Arith, Cmp, FArith, MixState, Rhs};
+use crate::members::{self, Members};
 use crate::plan::{Access, Agg, JoinAlgo, JoinType, Plan};
 use crate::types::{DataType, Row, Value};
 
@@ -569,13 +570,8 @@ fn eval(e: &Expr, b: &Batch, sel: &Sel, cx: Cx) -> Result<Rc<Vector>> {
             };
             let rows = crate::expr::uncorrelated_rows(s, &cx.env(&[]))?;
             let x = eval(operand, b, sel, cx)?;
-            let consts: Vec<&Value> = rows.iter().map(|r| &r[0]).collect();
-            match in_consts(&x, &consts, *negated, b.len, sel) {
-                Some(v) => Rc::new(v),
-                None => each(b.len, sel, |i| {
-                    crate::expr::in_values(&x.value(i), consts.iter().copied(), *negated)
-                })?,
-            }
+            let over = |m: &Members| m.over(&x, *negated, b.len, sel);
+            Rc::new(cx.ctx.members.rows(s.id, &rows, over)??)
         }
         Expr::Column(i) => b
             .cols
@@ -645,6 +641,11 @@ fn eval(e: &Expr, b: &Batch, sel: &Sel, cx: Cx) -> Result<Rc<Vector>> {
         }
         Expr::InList(x, list, negated) => {
             let x = eval(x, b, sel, cx)?;
+            if list.len() > members::SCAN && members::all_given(list) {
+                let items = || Ok(Some(crate::expr::eval_all(list, &cx.env(&[]))?));
+                let over = |m: &Members| m.over(&x, *negated, b.len, sel);
+                return Ok(Rc::new(cx.ctx.members.list(list.id(), items, over)??));
+            }
             let items = list
                 .iter()
                 .map(|item| eval(item, b, sel, cx))
@@ -742,6 +743,20 @@ fn eval(e: &Expr, b: &Batch, sel: &Sel, cx: Cx) -> Result<Rc<Vector>> {
             sel,
             cx,
         )?),
+        // `x = ANY (array)`, `x <> ALL (array)` of an array the same for
+        // every row: looked up in it (gh #88).
+        Expr::AnyAll {
+            left,
+            op,
+            right,
+            all,
+        } if crate::expr::membership(*op, *all).is_some() && members::same_for_all(right) => {
+            let negated = crate::expr::membership(*op, *all).expect("matched above");
+            let x = eval(left, b, sel, cx)?;
+            let over = |m: &Members| m.over(&x, negated, b.len, sel);
+            let items = || members::items_of(right.eval(&cx.env(&[]))?);
+            Rc::new(cx.ctx.members.list(right.id(), items, over)??)
+        }
         // A constant (`ARRAY[0.5, 0.95]`, say): evaluated once, not per row.
         _ if crate::optimizer::constant(e) => Rc::new(Vector::Const(e.eval(&cx.env(&[]))?)),
         // The rest a row at a time.
@@ -1448,8 +1463,11 @@ fn in_list(
             _ => None,
         })
         .collect();
-    if let Some(v) = consts.and_then(|c| in_consts(x, &c, negated, len, sel)) {
-        return Ok(v);
+    if let Some(c) = consts {
+        if let Some(v) = in_consts(x, &c, negated, len, sel) {
+            return Ok(v);
+        }
+        return Members::new(Some(c.into_iter().cloned().collect())).over(x, negated, len, sel);
     }
     let out = each(len, sel, |i| {
         crate::expr::in_values(
@@ -5026,6 +5044,7 @@ pub(crate) fn on_workers_kept<S, T: Send, U: Send>(
     // and the hash joins' key filters.
     let cache = ctx.cache.borrow().clone();
     let key_filters = ctx.key_filters.borrow().clone();
+    let lists = ctx.members.shared();
     let (registry, params, needed, validated, memoize, row_costs) = (
         ctx.registry,
         ctx.params,
@@ -5055,6 +5074,7 @@ pub(crate) fn on_workers_kept<S, T: Send, U: Send>(
                         wctx.row_costs = row_costs;
                         wctx.validated = validated;
                         wctx.memoize = memoize;
+                        wctx.members = members::Cache::of(&lists);
                         if !cache.is_empty() {
                             *wctx.cache.get_mut() = cache.clone();
                         }

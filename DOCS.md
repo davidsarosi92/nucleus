@@ -6428,6 +6428,11 @@ index descent a value) —, and so `= ANY (array)` of an array free of the
 row, a parameter (`id = ANY ($1)`, gh #59): its elements the values,
 read as the range is (`Access::Key::spread`), costed as a list of 16
 (`ANY_GUESS`) —; the filter always stays, so an access path only narrows.
+A list that is the same for every row — `= ANY`, `<> ALL` of an array made
+of parameters and constants, `IN`, `NOT IN` of constants, parameters or an
+uncorrelated subquery's rows — is evaluated once a statement and looked up
+by hash, or in sorted order, once it has more than eight values (`members`,
+gh #88): a row costs the same however long the list is.
 
 > **Changed in 0.4.6.** `col = ANY ($1)` of an array reads through the key or an index on `col`, as `col IN (…)` does; before, it scanned the table.
 A condition whose correlated subquery reads this row's columns goes only

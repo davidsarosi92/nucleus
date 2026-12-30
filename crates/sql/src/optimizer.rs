@@ -2380,8 +2380,14 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                 _ => None,
             })
         {
-            for e in list {
-                if !any.contains(e) {
+            // Each once: constants by hash (gh #88).
+            let mut seen = std::collections::HashSet::new();
+            for e in list.iter() {
+                let new = match e {
+                    Expr::Literal(v) => seen.insert(v),
+                    e => !any.contains(e),
+                };
+                if new {
                     any.push(e.clone());
                 }
             }

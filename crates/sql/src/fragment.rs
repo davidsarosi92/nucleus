@@ -279,7 +279,7 @@ fn expr(e: &Expr, table: &Table, ctx: &Ctx, w: &mut Writer) -> Option<()> {
             w.u8(5);
             expr(x, table, ctx, w)?;
             w.u32(n(list.len())?);
-            for i in list {
+            for i in list.iter() {
                 expr(i, table, ctx, w)?;
             }
             w.u8(u8::from(*negated));
@@ -506,7 +506,7 @@ fn read_expr(r: &mut Reader, columns: usize, depth: usize) -> Result<Expr> {
             for _ in 0..n {
                 list.push(*sub(r)?);
             }
-            Expr::InList(x, list, r.u8()? != 0)
+            Expr::InList(x, list.into(), r.u8()? != 0)
         }
         6 => {
             let expr = sub(r)?;
