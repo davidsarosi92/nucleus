@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.11 — 2026-12-31 (preview)
+
 - A database in the process kept encrypted under a key the application
   gives: `encryptionKey` (`connect`, `Database.open`, `Pool`; in the browser too)
   and `Database.setBackupKey`.  An error's code tells a key

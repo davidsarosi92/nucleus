@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.10 — 2026-12-31 (preview)
 
 - `Database.openEncrypted`: a database in the app, or in the page, kept
   encrypted under a key the app gives; `connectTo` and `Pool.open` take

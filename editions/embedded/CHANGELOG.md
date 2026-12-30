@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.5 — 2026-12-31 (preview)
+
 - A database under a key: `Database::open_with(path, options)` with
   `encryption_key`, `OpenError`, and `nce_open_key` in C (gh #87).  A
   directory open already is shared only with who gives its key.  `BACKUP` of

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.9 — 2026-12-31 (preview)
+
 - `OPTIONS["encryption_key"]`: a database in the process kept encrypted under
   a key (gh #87).
 

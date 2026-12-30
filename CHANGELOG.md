@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.5 — 2026-12-31 (preview)
+
 - `= ANY ($1)`, `<> ALL ($1)` and `IN` of a long list no longer compare each
   row with each value: the list is looked up by hash or in sorted order, for
   every type (gh #88).  The time grew with the square of the list where the
