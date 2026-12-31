@@ -75,6 +75,27 @@ environment's.  Off, the job is skipped and nothing else changes.
 | DigitalOcean | the Space `nucleus-storage` (fra1), its CDN on `download.nucleusdb.org` with a Let's Encrypt certificate | the download mirror |
 | pub.dev | the first version of `nucleus_db` and of `nucleus_graphql` published by hand; then, for each, "automated publishing" from this repository (workflow_dispatch enabled, environment `release`), the tag patterns `dart-v{{version}}` and `dart-graphql-v{{version}}` | pub.dev publishes only from the workflow it names |
 
+## Before a release for production
+
+GitHub never shows a secret again, so it is no copy of one.  Before the
+first release that is not a preview, and once a year after it:
+
+- [ ] The release key and its passphrase are kept in two places outside
+      GitHub, one of them not on the computer in daily use, and the
+      owner knows where.
+- [ ] That copy was tried: imported into an empty keyring
+      (`gpg --homedir "$(mktemp -d)" --import …`) it has the fingerprint
+      above, and it signs with the passphrase that was kept.
+- [ ] A revocation certificate is kept with it, for the day the key is
+      lost or stolen.
+- [ ] The key does not expire soon (now: 2029-12-15).  It is extended
+      well before, and its public half published again everywhere it is
+      (*Renewing and revoking*, below).
+- [ ] No secret's value lies in a plain file on a computer: neither the
+      key, nor a token, nor the Space's.
+- [ ] Every token is still valid, and each can do only what its row above
+      says; the Space's key reaches that Space alone.
+
 ## Renewing and revoking
 
 - A token that expires (the fine-grained GitHub tokens, Docker Hub's,
