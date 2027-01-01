@@ -6,7 +6,7 @@ description: The nucleus database server — SQL, documents, vectors, text searc
 type: application
 # The chart's own version; appVersion is the server's (Cargo.toml).
 version: 0.1.0
-appVersion: "0.5.5"
+appVersion: "0.5.6"
 kubeVersion: ">=1.27.0-0"
 home: https://nucleusdb.org/
 sources:
