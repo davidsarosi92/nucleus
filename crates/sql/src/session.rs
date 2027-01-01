@@ -595,6 +595,12 @@ fn writes_apart(stmt: &Statement) -> bool {
     )
 }
 
+/// Whether a statement of definitions runs in transactions of its own
+/// ([`Session::run_apart`]).
+fn runs_apart(stmt: &Statement) -> bool {
+    writes_apart(stmt) || matches!(stmt, Statement::Backup { .. })
+}
+
 /// Whether a statement is about what the server keeps for all of its
 /// databases ([`crate::databases`]).
 fn server_wide(stmt: &Statement) -> bool {
@@ -1922,7 +1928,9 @@ impl Session {
             }
     }
 
-    /// Runs `f` with the session's catalog cache lent to this thread.
+    /// Runs `f` as the session's identity, with the session's catalog cache
+    /// lent to this thread: every statement goes through here, and so does
+    /// one only described — binding may run a function (`AS OF`).
     fn with_catalog<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if !Arc::ptr_eq(&self.catalog_who, &self.who) {
             // Another identity: what was read for the last one is not
@@ -1946,6 +1954,7 @@ impl Session {
         if let Some(home) = crate::databases::home_of(self.kv.instance()) {
             cache.at_home(&*home);
         }
+        let who = Arc::clone(&self.who);
         let (out, cache) = crate::sequences::with_session(&values, || {
             let prepared = self.prepared.clone();
             let advisory = self.advisory.clone();
@@ -1954,7 +1963,11 @@ impl Session {
             let replica = self.kv.is_replica();
             prepared.lend(|| {
                 advisory.lend(timeout.as_deref(), || {
-                    channels.lend(replica, || crate::catalog_cache::with(cache, || f(self)))
+                    channels.lend(replica, || {
+                        crate::catalog_cache::with(cache, || {
+                            crate::access::with_who(&who, || f(self))
+                        })
+                    })
                 })
             })
         });
@@ -2032,6 +2045,92 @@ impl Session {
             self.kv = here;
             return r;
         }
+        if self.block.is_none() && runs_apart(stmt) {
+            return self.run_apart(stmt, params, sink);
+        }
+        self.dispatch(stmt, params, sink)
+    }
+
+    /// A statement of definitions that runs in transactions of its own:
+    /// as the session's identity with its settings, the event triggers
+    /// around it, and in the audit log, as those in one transaction.
+    fn run_apart(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        sink: &mut dyn Sink,
+    ) -> Result<Output> {
+        let mut who = (*self.who).clone();
+        who.settings = self.settings.clone();
+        let who = Arc::new(who);
+        self.charge_rate(&who)?;
+        let text = self.text.take();
+        crate::access::with_who(&who, || {
+            let r = self.between_events(stmt, |s| s.dispatch(stmt, params, sink));
+            if self.audited {
+                let now = crate::datetime::from_system(self.kv.wall_clock());
+                let record = crate::datetime::with_now(now, &self.kv, || {
+                    Self::statement_record(&who, stmt, text.as_deref(), &r)
+                });
+                self.audit_apart(record)?;
+            }
+            r
+        })
+    }
+
+    /// Runs `f`, which does `stmt` in transactions of its own, the event
+    /// triggers before and after it in one of theirs each: one that fails
+    /// before refuses the statement, one after does not undo it.
+    fn between_events(
+        &mut self,
+        stmt: &Statement,
+        f: impl FnOnce(&mut Self) -> Result<Output>,
+    ) -> Result<Output> {
+        use crate::triggers::events;
+        if !events::watched(&*self.kv.begin(TxnOptions::read_only())?, stmt)? {
+            return f(self);
+        }
+        let before = self.events_of(stmt, events::Part::Before)?;
+        let out = f(self)?;
+        if let events::Part::After(_) = before {
+            self.events_of(stmt, before)?;
+        }
+        Ok(out)
+    }
+
+    /// The event triggers of one side of `stmt` in a transaction, tried
+    /// again on a conflict; the other side to come.
+    fn events_of(
+        &mut self,
+        stmt: &Statement,
+        part: crate::triggers::events::Part,
+    ) -> Result<crate::triggers::events::Part> {
+        let who = crate::access::current();
+        let mut attempt = 0;
+        loop {
+            let budget = self.budget(&who)?;
+            let (r, next) = crate::triggers::events::alone(part.clone(), || {
+                crate::budget::with_budget(budget, || {
+                    self.run_unaudited(stmt, &[], &mut Collect::default())
+                })
+            });
+            match r {
+                Ok(_) => return Ok(next),
+                Err(e) if e.code == "40001" && attempt < 20 => {
+                    attempt += 1;
+                    self.kv.back_off(attempt);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        sink: &mut dyn Sink,
+    ) -> Result<Output> {
         match stmt {
             Statement::Begin(mode) => {
                 if self.block.is_none() {
@@ -2507,6 +2606,11 @@ impl Session {
                         "VACUUM cannot run inside a transaction block",
                     ));
                 }
+                crate::privileges::authorize_ddl(
+                    &*self.kv.begin(TxnOptions::read_only())?,
+                    &self.registry,
+                    stmt,
+                )?;
                 self.kv.vacuum()?;
                 if *analyze {
                     let each: Vec<Option<String>> = if tables.is_empty() {

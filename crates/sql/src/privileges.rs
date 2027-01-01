@@ -1194,13 +1194,18 @@ pub const DATABASE: &str = "nucleus";
 /// runs: `CREATE` on schema `public` to make a table or a type, the
 /// owner's rights to change or drop one or its indexes, `REFERENCES` on
 /// the columns a foreign key references, `USAGE` on the types columns
-/// get.  Other statements need nothing here.
+/// get.  Other statements need nothing here.  Refused where nobody was
+/// named to ask it: a path that forgot to must not have the system's
+/// rights.
 pub fn authorize_ddl(
     txn: &dyn KvTxn,
     reg: &crate::ext::Registry,
     stmt: &crate::ast::Statement,
 ) -> Result<()> {
     use crate::ast::{SqlType, Statement, TableConstraint};
+    if crate::access::current_who().is_none() {
+        return Err(crate::access::denied("a statement of nobody's"));
+    }
     let c = Checker::new();
     let references = |r: &crate::ast::References| -> Result<()> {
         let parent = crate::catalog::table(txn, &r.table)?;
@@ -1513,6 +1518,13 @@ pub fn authorize_ddl(
         Statement::DropType { names, .. } => {
             for name in names {
                 c.require_owner(txn, Kind::Type, name)?;
+            }
+        }
+        Statement::Vacuum { tables, .. } => {
+            for table in tables {
+                if crate::catalog::get_table(txn, table)?.is_some() {
+                    c.require_owner(txn, Kind::Table, table)?;
+                }
             }
         }
         Statement::Analyze(Some(table)) if crate::catalog::get_table(txn, table)?.is_some() => {

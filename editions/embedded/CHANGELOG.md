@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.7 — 2027-01-01 (preview)
+
+- **Security** (GHSA-32v3-m4qv-h6hg): where an application runs statements
+  as roles (`SET ROLE`, a login), those that run in transactions of their
+  own asked none of the role's rights.  See the server's 0.5.7.
+
 ## 0.5.6 — 2027-01-01 (preview)
 
 - A `SYNC` whose connection breaks, or that is cancelled, no longer refuses

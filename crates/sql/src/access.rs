@@ -230,10 +230,22 @@ pub fn current_who() -> Option<Arc<Who>> {
 
 /// Runs `f` as `who`.
 pub fn with_who<T>(who: &Arc<Who>, f: impl FnOnce() -> T) -> T {
-    let before = WHO.with(|w| w.replace(Some(who.clone())));
-    let out = f();
-    WHO.with(|w| *w.borrow_mut() = before);
-    out
+    // (Put back though `f` panics: the thread may serve another next.)
+    struct Back(Option<Arc<Who>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            WHO.with(|w| *w.borrow_mut() = before);
+        }
+    }
+    let _back = Back(WHO.with(|w| w.replace(Some(who.clone()))));
+    f()
+}
+
+/// Runs `f` as the system itself: its own upkeep, which no role asked for
+/// — never anything a role chose (a function, an expression).
+pub(crate) fn as_system<T>(f: impl FnOnce() -> T) -> T {
+    with_who(&Arc::new(Who::system()), f)
 }
 
 impl Who {
@@ -267,7 +279,9 @@ pub(crate) fn as_owner<T>(
     with_who(&Arc::new(who), f)
 }
 
-/// Who the current statement runs as.
+/// Who the current statement runs as: the system, where nobody was named
+/// (its upkeep).  What decides over a definition asks [`current_who`], and
+/// refuses when nobody was ([`crate::privileges::authorize_ddl`]).
 pub fn current() -> Arc<Who> {
     WHO.with(|w| w.borrow().clone())
         .unwrap_or_else(|| Arc::new(Who::system()))

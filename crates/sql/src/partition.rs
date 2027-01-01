@@ -853,13 +853,16 @@ pub fn apply_retention(
         let stmt = crate::parser::parse(&sql)?.remove(0);
         let mut txn = kv.begin(nucleus_kv::TxnOptions::default())?;
         let r = crate::datetime::with_now(now, kv, || {
-            crate::session::execute(
-                txn.as_mut(),
-                reg,
-                &stmt,
-                &[],
-                &mut crate::session::Collect::default(),
-            )
+            // (Whoever owns the partition: the table's retention asks.)
+            crate::access::as_system(|| {
+                crate::session::execute(
+                    txn.as_mut(),
+                    reg,
+                    &stmt,
+                    &[],
+                    &mut crate::session::Collect::default(),
+                )
+            })
         });
         match r {
             Ok(_) => {

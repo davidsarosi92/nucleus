@@ -1769,25 +1769,11 @@ fn row_exists(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, w: &Write) -> Re
     Ok(!sink.rows.is_empty())
 }
 
-/// Whether `code` says something of the write that met it — a constraint,
-/// a right, a type, its merge function's refusal — and not of the moment:
-/// the request cancelled or its client gone (57), another transaction (40,
-/// but a constraint's own; a lock, a snapshot too old), what the server or
-/// another one lacks (53, 58, 08, a damaged page), a database that takes no
-/// writes now.  Those the same write may pass when it is sent again.
-fn of_the_write(code: &str) -> bool {
-    match code {
-        "40002" => true,
-        "55P03" | "55006" | "72000" | "25006" | "XX001" | "XX002" => false,
-        _ => !matches!(&code[..2], "08" | "40" | "53" | "57" | "58"),
-    }
-}
-
 /// The writes of a request applied, exactly once for the device: each
 /// past the last applied in a savepoint of one transaction, refused ones
 /// taken back and kept; the record's acknowledged refusals dropped.  A
 /// serialization failure runs them all again; an error that is not a
-/// write's own ([`of_the_write`]) ends the request with nothing recorded.
+/// write's own ([`Error::of_the_moment`]) ends the request with nothing recorded.
 fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<Outcome>> {
     let user = crate::access::current_who()
         .map(|w| w.user.clone())
@@ -1829,7 +1815,7 @@ fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<
                     }
                     // The whole request's to run again: here, or as the
                     // device sends it again.
-                    Err(e) if !of_the_write(e.code) => return Err(e),
+                    Err(e) if e.of_the_moment() => return Err(e),
                     Err(e) => {
                         txn.rollback_to_savepoint()?;
                         txn.release_savepoint();

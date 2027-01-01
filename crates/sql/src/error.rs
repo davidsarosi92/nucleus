@@ -51,6 +51,20 @@ impl Error {
         self
     }
 
+    /// Whether it says something of the moment, and not of what met it (a
+    /// constraint, a right, a type, a function's own refusal): cancelled
+    /// or the client gone (57), another transaction (40, but a
+    /// constraint's own; a lock, a snapshot too old), what the server or
+    /// another one lacks (53, 58, 08, a damaged page), a database that
+    /// takes no writes now.  The same may pass when it is tried again.
+    pub(crate) fn of_the_moment(&self) -> bool {
+        match self.code {
+            "40002" => false,
+            "55P03" | "55006" | "72000" | "25006" | "XX001" | "XX002" => true,
+            code => matches!(&code[..2], "08" | "40" | "53" | "57" | "58"),
+        }
+    }
+
     /// The rest of what it says, to be added to.
     pub fn more_mut(&mut self) -> &mut More {
         self.more.get_or_insert_default()

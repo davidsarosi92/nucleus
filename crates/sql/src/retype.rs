@@ -519,11 +519,12 @@ fn start(
     Ok(true)
 }
 
-/// Whether an error found by the backfill is the data's — the conversion
+/// Whether an error found by the backfill is the data's or the
+/// conversion's own (what its function may not read, what it raises) — it
 /// cannot be done, and is abandoned — rather than the system's (left to
 /// run again).
 fn data_error(e: &Error) -> bool {
-    e.code.starts_with("22") || e.code.starts_with("23") || e.code == "42804"
+    !e.of_the_moment() && !e.code.starts_with("XX")
 }
 
 /// Finishes `table`'s conversion from whatever phase it is in.
@@ -839,7 +840,7 @@ pub fn resume_all(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<Vec<String>> {
         let Some(_running) = Running::claim(kv, &name) else {
             continue;
         };
-        match finish(kv, reg, &name) {
+        match finish_as_owner(kv, reg, &name) {
             Ok(()) => done.push(name),
             Err(e) if data_error(&e) => done.push(name), // abandoned: the table as before
             Err(e) => return Err(e),
@@ -855,9 +856,19 @@ pub(crate) fn settle(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<()> {
     let names = converting(kv)?;
     for name in names {
         abandon(kv, &name)?;
-        finish(kv, reg, &name)?;
+        finish_as_owner(kv, reg, &name)?;
     }
     Ok(())
+}
+
+/// [`finish`] where its statement is gone: with the rights of the table's
+/// owner, whose functions the conversion may call.
+fn finish_as_owner(kv: &Arc<dyn Kv>, reg: &Registry, name: &str) -> Result<()> {
+    let txn = kv.begin(TxnOptions::read_only())?;
+    let Some(t) = catalog::get_table(&*txn, name)? else {
+        return finish(kv, reg, name);
+    };
+    crate::access::as_owner(&*txn, &t, || finish(kv, reg, name))
 }
 
 /// Whether `t` may take a change of definition other than its

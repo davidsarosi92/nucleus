@@ -513,7 +513,14 @@ pub fn resume_all(kv: &Arc<dyn Kv>, reg: &Registry) -> Result<Vec<String>> {
     };
     let mut done = Vec::new();
     for (table, name) in builds {
-        match build(kv, reg, &table, &name) {
+        // (As the table's owner: an index's expressions may call functions.)
+        let txn = kv.begin(TxnOptions::read_only())?;
+        let built = match catalog::get_table(&*txn, &table)? {
+            Some(t) => crate::access::as_owner(&*txn, &t, || build(kv, reg, &table, &name)),
+            None => build(kv, reg, &table, &name),
+        };
+        drop(txn);
+        match built {
             Ok(()) => done.push(name),
             Err(e) if e.code == "55006" => {} // its statement's, running
             Err(e) if e.code.starts_with("23") => done.push(name), // abandoned

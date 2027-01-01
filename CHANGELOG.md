@@ -10,6 +10,24 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.7 — 2027-01-01 (preview)
+
+- **Security** (GHSA-32v3-m4qv-h6hg): statements that run in transactions of
+  their own (`CREATE INDEX CONCURRENTLY`, `ALTER COLUMN … TYPE …
+  CONCURRENTLY`, `ALTER TABLE … SET (…)`, `SET STORAGE`, `SET STORAGE
+  POLICY`, `SET RETENTION`) did not check the rights of the role that ran
+  them.  They run as the role now and ask what the same statement in one
+  transaction asks; so does describing a query.  **Upgrade every server that
+  more than one role logs in to.**
+- A change of definitions that nobody is named to ask is refused, rather than
+  run with the system's rights.
+- A column's type change or an index build that was cut short is finished
+  with the table owner's rights.
+- `VACUUM t` needs the rights of `t`'s owner.
+- Event triggers run for these statements too, and the audit log has them.
+- `ALTER COLUMN … TYPE … USING f(x) CONCURRENTLY` whose function fails is
+  given up, and the table as before; it stayed half changed.
+
 ## 0.5.6 — 2027-01-01 (preview)
 
 - A `SYNC` whose connection breaks, or that is cancelled, no longer refuses

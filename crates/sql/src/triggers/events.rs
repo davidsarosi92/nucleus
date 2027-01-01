@@ -736,6 +736,45 @@ fn compare(tag: &'static str, before: &Objects, after: &Objects) -> Did {
     did
 }
 
+/// One side of a statement that runs in transactions of its own, whose
+/// event triggers run in others.
+#[derive(Clone)]
+pub(crate) enum Part {
+    /// Before it.
+    Before,
+    /// After it: the database's objects as they were.
+    After(Rc<Objects>),
+    /// Nothing runs after it.
+    Done,
+}
+
+thread_local! {
+    /// What [`around`] is to run alone, without its statement.
+    static PART: RefCell<Option<Part>> = const { RefCell::new(None) };
+}
+
+/// Whether an event trigger runs for `stmt`.
+pub(crate) fn watched(txn: &dyn KvTxn, stmt: &Statement) -> Result<bool> {
+    let Some(tag) = tag(stmt) else {
+        return Ok(false);
+    };
+    let runs = |t: &EventTrigger| {
+        [On::Start, On::End, On::Drop]
+            .iter()
+            .any(|o| t.runs(*o, tag))
+    };
+    Ok(all(txn)?.iter().any(runs))
+}
+
+/// Runs `f`, which runs a statement: of that, its event triggers of `part`
+/// alone.  The part that is left.
+pub(crate) fn alone<T>(part: Part, f: impl FnOnce() -> T) -> (T, Part) {
+    PART.with(|p| *p.borrow_mut() = Some(part));
+    let out = f();
+    let left = PART.with(|p| p.borrow_mut().take());
+    (out, left.unwrap_or(Part::Done))
+}
+
 /// Runs `f`, which does `stmt`, the event triggers around it.
 pub(crate) fn around(
     txn: &mut dyn KvTxn,
@@ -743,8 +782,10 @@ pub(crate) fn around(
     stmt: &Statement,
     f: impl FnOnce(&mut dyn KvTxn) -> Result<Output>,
 ) -> Result<Output> {
+    let part = PART.with(|p| p.borrow_mut().take());
+    let none = || Ok(Output::Command(String::new()));
     let Some(tag) = tag(stmt).filter(|_| !WITHIN.with(Cell::get)) else {
-        return f(txn);
+        return if part.is_some() { none() } else { f(txn) };
     };
     let all = all(&*txn)?;
     let told = |on: On| all.iter().filter(move |t| t.runs(on, tag));
@@ -752,6 +793,9 @@ pub(crate) fn around(
         .map(|o| told(o).next().is_some())
         .contains(&true)
     {
+        if part.is_some() {
+            return none();
+        }
         let _within = Within::set(true);
         return f(txn);
     }
@@ -778,6 +822,19 @@ pub(crate) fn around(
         }
         Ok(())
     };
+    let after = |txn: &mut dyn KvTxn, before: &Objects| -> Result<()> {
+        crate::routines::settle(txn)?;
+        crate::catalog_cache::changed();
+        let did = Rc::new(compare(tag, before, &objects(&*txn)?));
+        if !did.dropped.is_empty() {
+            run(txn, On::Drop, did.clone())?;
+        }
+        run(txn, On::End, did)
+    };
+    if let Some(Part::After(before)) = &part {
+        after(txn, before)?;
+        return none();
+    }
     run(txn, On::Start, Rc::default())?;
     let asks = [On::End, On::Drop]
         .iter()
@@ -786,18 +843,18 @@ pub(crate) fn around(
         true => objects(&*txn)?,
         false => Objects::new(),
     };
+    if part.is_some() {
+        if asks {
+            PART.with(|p| *p.borrow_mut() = Some(Part::After(Rc::new(before))));
+        }
+        return none();
+    }
     let out = {
         let _within = Within::set(true);
         f(txn)?
     };
     if asks {
-        crate::routines::settle(txn)?;
-        crate::catalog_cache::changed();
-        let did = Rc::new(compare(tag, &before, &objects(&*txn)?));
-        if !did.dropped.is_empty() {
-            run(txn, On::Drop, did.clone())?;
-        }
-        run(txn, On::End, did)?;
+        after(txn, &before)?;
     }
     Ok(out)
 }

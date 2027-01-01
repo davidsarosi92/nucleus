@@ -26196,9 +26196,21 @@ has the feature), DOCS, changelog.
 - **2027-01-01** — gh #89: a device whose connection broke while its `SYNC`
   ran had its writes recorded as refused (`57014`), and took them back.
   `push` kept every error but `40001` as the write's own.  Now one of the
-  moment (`sync::of_the_write`: cancelled, another transaction's, what the
+  moment (`Error::of_the_moment`: cancelled, another transaction's, what the
   server lacks) ends the request, and nothing is recorded.  *Accepted*: a
   write that meets such an error every time, as one always out of time,
   holds the device's later writes back: nobody can tell it from a loaded
   server's, a wrong refusal takes a user's change away, and a stopped queue
   says its error each round.
+- **2027-01-01** — GHSA-32v3-m4qv-h6hg: the statements that run in
+  transactions of their own checked rights, and ran, where no identity was
+  set, which `access::current` takes for the system's upkeep; describing a
+  query did the same.  Now `Session::with_catalog`,
+  which every statement and description goes through, sets the session's
+  identity; `authorize_ddl` refuses where nobody is named, so that a path
+  that forgets fails closed; the upkeep that runs a role's functions
+  (`retype`, `online_index`) does it as the table's owner.  `run_apart`
+  gives these statements the event triggers and the audit log the others
+  have.  *Left*: a `CREATE INDEX` that falls back to an online build after a
+  conflict (issue #18) keeps nothing of what its event triggers wrote in the
+  transaction that failed.

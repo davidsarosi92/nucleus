@@ -7131,6 +7131,8 @@ server's runs when the database is idle) a load's spilled writes are
 read through their transaction's status.  Deleted rows need none: the
 server sweeps a table's once enough were deleted (§6.1, `Kv::vacuum_garbage`).
 
+> **Changed in 0.5.7.** `VACUUM t` needs the rights of `t`'s owner (`42501`), as `ANALYZE t` does.
+
 `CHECKPOINT` (a superuser's, PostgreSQL's) writes what the log holds to
 the data files and lets go of the log: next to nothing is left of it
 (`Kv::checkpoint`, `Store::empty_log`), unless a replica still needs it.
@@ -14119,7 +14121,12 @@ CREATE EVENT TRIGGER keep ON ddl_command_start WHEN TAG IN ('DROP TABLE')
 ```
 
 Statements about event triggers, roles and databases run none, so one that
-forbids too much can be switched off.
+forbids too much can be switched off.  Around a statement that runs in
+transactions of its own (`CREATE INDEX CONCURRENTLY`, `ALTER TABLE … SET
+(…)`, `SET STORAGE`, `SET RETENTION`) they run in one before it and one
+after it: refused before, it does nothing; an error after does not undo it.
+
+> **Changed in 0.5.7.** Event triggers run for the statements that run in transactions of their own too; they did not.
 
 **Seen.**  `nc_catalog.triggers` and `nc_catalog.event_triggers` (§8.11).
 For PostgreSQL's clients `pg_trigger`, `pg_event_trigger`,
@@ -15224,6 +15231,8 @@ most, and let go before an index is built online), and a DDL statement
 is tried 40 times against conflicts (a data statement 10) — twenty sessions declaring one queue
 at once, each a Celery worker's connection, failed `40001` one in three
 before, none now; forty making tables of their own, none of 800.
+
+> **Changed in 0.5.7.** The definitions' statements that run in transactions of their own (`CREATE INDEX CONCURRENTLY`, `ALTER TABLE … SET (…)`, `SET STORAGE`, `SET RETENTION`, branches, databases, `ROTATE KEY`) and `BACKUP` are in the audit log too, refused ones as well; they were not.
 
 > **Changed in 0.5.1.** A login, or a statement recorded in the audit log, no longer ends a transaction open meanwhile that changes the schema or is recorded itself (`40001`).
 
