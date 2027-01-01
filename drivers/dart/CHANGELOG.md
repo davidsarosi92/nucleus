@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11 — 2027-01-01 (preview)
+
+- The embedded engine is 0.5.7's, with a security fix for applications that
+  run statements as roles of their own (GHSA-32v3-m4qv-h6hg).
+
 ## 0.1.10 — 2026-12-31 (preview)
 
 - `Database.openEncrypted`: a database in the app, or in the page, kept

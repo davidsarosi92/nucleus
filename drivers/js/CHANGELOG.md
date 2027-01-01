@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.12 — 2027-01-01 (preview)
+
+- The embedded engine is 0.5.7's, with a security fix for applications that
+  run statements as roles of their own (GHSA-32v3-m4qv-h6hg).
+
 ## 0.1.11 — 2026-12-31 (preview)
 
 - A database in the process kept encrypted under a key the application

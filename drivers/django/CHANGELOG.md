@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.10 — 2027-01-01 (preview)
+
+- Released with `nucleus-db` 0.3.10.
+
 ## 0.2.9 — 2026-12-31 (preview)
 
 - `OPTIONS["encryption_key"]`: a database in the process kept encrypted under
