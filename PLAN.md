@@ -26214,3 +26214,29 @@ has the feature), DOCS, changelog.
   have.  *Left*: a `CREATE INDEX` that falls back to an online build after a
   conflict (issue #18) keeps nothing of what its event triggers wrote in the
   transaction that failed.
+- **2027-01-01** — gh #90, acknowledged updates lost with hybrid clocks.  A
+  write is asked again when its first forward is given up (gh #41); the
+  first may run late, which is safe as long as the log refuses it: its
+  transaction's version is there at or above its timestamp.  The lease's
+  push (gh #37) raised an intent's timestamp before proposing it, so the
+  late copy passed that test, left an intent above the later versions, and
+  whoever met it resolved it as committed, by the record: the old value
+  was the newest again.  (An intent in place could be moved so too, gh
+  #47's fault.)  Now `Node::raises` looks first, exactly: the entry goes
+  right after the log, so what is applied decides, unless an entry of the
+  same transaction on the key is in between: then it is asked again.
+  *Not taken*: carrying the floor beside the intent in the command, as
+  `OnePhase` does (`above`): a new form of the command would wait for the
+  cluster's level, and nodes of both releases must apply one way.  *Why no
+  test saw it*: the simulator sent a command again under its own number
+  alone, which the sessions catch, and the Jepsen test ran on the oracle.
+  The simulator now runs copies late under numbers of their own (150 seeds:
+  6 not serializable before, 0 of 5,000 after), the Jepsen test both
+  sources and transfers a statement at a time.  The issue's own trial: 0
+  of 140 wrong (4 of 98 before).  *Found on the way*, a fault of the
+  simulator's (1 seed in 4,000, old): a one-phase commit taken by a leader,
+  its answer lost and its range then split, was told "moved", as if it had
+  not run, and ran again; a server answers that its outcome is unknown, and
+  so does the simulator now.  *Left*: a late copy of an *aborted*
+  transaction's write leaves an intent whose record may be gone: whoever
+  meets it waits out its expiry (2 s), once.

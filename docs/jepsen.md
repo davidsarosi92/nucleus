@@ -72,7 +72,9 @@ first.
 - **Real processes** (`editions/nucleus/tests/jepsen.rs`, §M23 B5): five
   servers, each node's way in through a proxy, a nemesis of kills,
   pauses, one-way cuts and slow links; the bank, Elle's list-append and
-  registers (Knossos's `cas-register`).  A minute in CI; 20 minutes
+  registers (Knossos's `cas-register`); with the oracle's timestamps
+  and with hybrid clocks (until 0.5.7 with the oracle's alone, which hid
+  gh #90).  A minute of each in CI; 20 minutes
   locally found no anomaly.  The checks' power: a mutant that skips the
   refresh of a transaction's reads is found by every one.
 

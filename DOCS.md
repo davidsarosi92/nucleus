@@ -3960,9 +3960,14 @@ with a floor above any read another node's lease could have served:
 its wall clock plus the clocks' bound plus 1 ms (reads above their
 server's wall go by the log for this).  A write the node cannot push —
 restarted, its clocks' bound not yet told by the driver — is refused,
-to be sent again; a write whose keys its range does not (yet) hold — a
-merge's or split's entry ahead of it in the log — is pushed above every
-floor on the node.  Reads with the oracle, and the stored marks the
+to be sent again; so is one whose keys its range does not (yet) hold — a
+merge's or split's entry ahead of it in the log.  Before an intent's
+timestamp is raised, the leader looks whether the log would answer the
+write without writing it: a write asked again and come late, whose
+intent stands or whose transaction ended and left its version (or whose
+first copy is still in the log: asked again then).  Such a one goes
+with its own timestamp, and is refused as too old; raised, it put an
+ended transaction's value back above those committed since (gh #90).  Reads with the oracle, and the stored marks the
 log's reads leave, are as before.  `tests/txn_bench.rs`: a transaction
 reading one key 0.48 → 0.022 ms (hybrid clocks).  Every wait is bounded: past its
 deadline (10 s) a transaction gives up, unavailable.  With hybrid
@@ -4307,7 +4312,7 @@ promises are checked directly since.
 `editions/nucleus/tests/jepsen.rs`).  What the simulator cannot reach —
 the real server, its sockets, its files, its threads — is tested as
 Jepsen tests a database: five `nucleus server` processes on 127.0.0.1
-(three voters a range, the oracle's timestamps, SQL on the ranges at
+(three voters a range, the oracle's timestamps or hybrid clocks', SQL on the ranges at
 every node), each node's way in through a proxy of the test's (its
 `--advertise` address), and a nemesis doing one fault at a time, held
 1–4 s: a node killed (`SIGKILL`) and started again, paused (`SIGSTOP`,
@@ -4315,11 +4320,13 @@ every node), each node's way in through a proxy of the test's (its
 partition) or slow to reach (20–200 ms a chunk).  Clients of every
 server run three workloads all along, each checked as Jepsen checks it:
 
-- **bank** — transfers between eight accounts, and reads of the total:
+- **bank** — transfers between eight accounts (half the clients send
+  one a statement at a time), and reads of the total:
   every total read, and the end's through every server, is the whole;
 - **list-append** — Elle's workload (a list a row, six at a time, 24
   appends each): with `ELLE_JAR`, elle-cli checks the history for
-  strict serializability; without, the reads are prefixes of one
+  strict serializability (hybrid clocks: serializability); without, the
+  reads are prefixes of one
   another, every element read was appended (by a transaction that may
   have committed), none twice, and every committed one is there at the
   end;

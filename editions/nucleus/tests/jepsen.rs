@@ -3,7 +3,7 @@
 
 //! Jepsen-style tests on real processes (PLAN.md §M23 B5): five `nucleus
 //! server` processes on 127.0.0.1, nodes of one cluster (three voters a
-//! range, timestamps from the oracle), each serving SQL on the ranges —
+//! range, timestamps from the oracle or hybrid clocks), each serving SQL on the ranges —
 //! and every node's way in through a proxy of the test's, so its traffic
 //! can be cut and delayed.  Clients work all along while a nemesis, at
 //! random, one fault at a time:
@@ -18,15 +18,19 @@
 //! Two workloads, checked as Jepsen checks them:
 //!
 //! - **bank**: transfers between accounts, and reads of the total — which
-//!   never changes, through any server, at any time;
+//!   never changes, through any server, at any time; half the clients
+//!   send a transfer as one string, half a statement at a time (as a
+//!   driver does: longer between its read and its commit, gh #90);
 //! - **list-append** (Elle's): transactions of appends to and reads of
 //!   lists, their history kept in Elle's format; the checks here need no
 //!   Java (each list's reads prefixes of one another, every element read
 //!   appended by a transaction that may have committed, none twice, every
 //!   committed append in the end), and with `ELLE_JAR` (elle-cli's jar;
 //!   `ELLE_JAVA` a Java 21) Elle checks it for strict serializability —
-//!   in real time's order, which the oracle's timestamps promise.
+//!   in real time's order, which the oracle's timestamps promise — or,
+//!   with hybrid clocks, for serializability.
 //!
+//! `NUCLEUS_JEPSEN_TIMESTAMPS` is `oracle` or `hlc` (else the seed says);
 //! `NUCLEUS_JEPSEN_SECS` sets how long the faults go on (20 s by default,
 //! for CI; hours locally); `NUCLEUS_JEPSEN_SEED` repeats a run's choices;
 //! `ELLE_OUT` keeps the history.  Unix only (signals).
@@ -328,16 +332,18 @@ fn banker(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, wrong: Arc<Mutex<Vec<S
             let from = rng.below(ACCOUNTS as u64) as i64;
             let to = (from + 1 + rng.below(ACCOUNTS as u64 - 1) as i64) % ACCOUNTS;
             let amount = 1 + rng.below(10) as i64;
-            c.execute(
-                &format!(
-                    "BEGIN; \
-                     UPDATE accounts SET balance = balance - {amount} WHERE id = {from}; \
-                     UPDATE accounts SET balance = balance + {amount} WHERE id = {to}; \
-                     COMMIT"
-                ),
-                &[],
-            )
-            .map(|_| done += 1)
+            let steps = [
+                "BEGIN".to_string(),
+                format!("UPDATE accounts SET balance = balance - {amount} WHERE id = {from}"),
+                format!("UPDATE accounts SET balance = balance + {amount} WHERE id = {to}"),
+                "COMMIT".to_string(),
+            ];
+            let sent = if w.is_multiple_of(2) {
+                c.execute(&steps.join("; "), &[]).map(|_| ())
+            } else {
+                steps.iter().try_for_each(|s| c.execute(s, &[]).map(|_| ()))
+            };
+            sent.map(|()| done += 1)
         };
         if r.is_ok() {
             succeeded();
@@ -589,17 +595,12 @@ fn self_check(h: &History, last: &HashMap<u64, Vec<u64>>) -> Result<usize, Strin
 }
 
 /// Elle's verdict on the history at `path` (`None` without `ELLE_JAR`).
-fn elle(path: &Path) -> Option<(bool, String)> {
+fn elle(path: &Path, model: &str) -> Option<(bool, String)> {
     let jar = std::env::var("ELLE_JAR").ok()?;
     let java = std::env::var("ELLE_JAVA").unwrap_or_else(|_| "java".into());
     let out = Command::new(java)
         .args(["-Xmx2g", "-jar", &jar, "--model", "list-append"])
-        .args([
-            "--consistency-models",
-            "strict-serializable",
-            "--output",
-            "json",
-        ])
+        .args(["--consistency-models", model, "--output", "json"])
         .arg(path)
         .output()
         .expect("run elle-cli");
@@ -945,7 +946,15 @@ fn a_cluster_through_a_nemesis() {
                 .unwrap()
                 .as_secs()
         });
-    eprintln!("NUCLEUS_JEPSEN_SEED={seed}, {secs} s of faults");
+    let source = std::env::var("NUCLEUS_JEPSEN_TIMESTAMPS")
+        .unwrap_or_else(|_| ["oracle", "hlc"][(seed % 2) as usize].into());
+    // (Hybrid clocks promise real time's order of transactions on one key
+    // alone.)
+    let model = match source.as_str() {
+        "oracle" => "strict-serializable",
+        _ => "serializable",
+    };
+    eprintln!("NUCLEUS_JEPSEN_SEED={seed}, timestamps from {source}, {secs} s of faults");
     let root = std::env::temp_dir().join(format!("nucleus-jepsen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -970,7 +979,7 @@ fn a_cluster_through_a_nemesis() {
             "--locality",
             "zone=a",
             "--timestamps",
-            "oracle",
+            &source,
         ])
         .output()
         .unwrap();
@@ -1291,12 +1300,12 @@ fn a_cluster_through_a_nemesis() {
             failures.push(format!("Knossos finds registers not linearizable: {bad:?}"));
         }
     }
-    if let Some((valid, report)) = elle(&path) {
-        eprintln!("Elle (strict-serializable): {valid}");
+    if let Some((valid, report)) = elle(&path, model) {
+        eprintln!("Elle ({model}): {valid}");
         if !valid {
             let at = report.find("\"anomaly-types\"").unwrap_or(0);
             failures.push(format!(
-                "Elle finds the history not strict-serializable ({}): {}",
+                "Elle finds the history not {model} ({}): {}",
                 path.display(),
                 report[at..(at + 400).min(report.len())]
                     .split_whitespace()

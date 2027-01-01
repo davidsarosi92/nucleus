@@ -928,6 +928,17 @@ fn stands(old: Option<&Intent>, i: &Intent) -> Option<Hybrid> {
         .map(|o| o.ts)
 }
 
+/// Whether intent `i`, written on `k` at its own timestamp, is answered
+/// without being written: it stands already ([`stands`]), or a version at
+/// or above it is there, or the range is collected up to there (`gone`).
+/// So is every copy of a write that runs after its transaction's end: a
+/// leader looks before it raises the timestamp, which would hide it.
+pub fn answered(t: &dyn KvTxn, k: &[u8], i: &Intent, gone: Hybrid) -> Result<bool> {
+    Ok(i.ts <= gone
+        || stands(intent(t, k)?.as_ref(), i).is_some()
+        || newest(t, k)?.is_some_and(|n| n >= i.ts))
+}
+
 /// What a transaction came to, for its intents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {

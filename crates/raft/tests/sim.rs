@@ -741,6 +741,7 @@ fn transactions_under_faults() {
     let (mut committed, mut failed, mut oracle_seeds) = (0, 0, 0);
     let mut collections = 0;
     let mut records = 0;
+    let mut late = 0;
     let mut summaries = Vec::new();
     for seed in seeds {
         let r = SplitMix64::new(seed ^ 0x7478_6e73);
@@ -761,6 +762,9 @@ fn transactions_under_faults() {
         let keys = 1 + r.below(10);
         // Coordinators dying in their parallel commits (§M21 T6).
         c.txn_coordinators_die([0, 16][r.below(2) as usize]);
+        // Commands run again, late (gh #90): two seeds in three.
+        let strays = [0, 4, 30][SplitMix64::new(seed ^ 0x7374_7261).below(3) as usize];
+        c.txn_strays(strays);
         // Old versions and ended transactions' records collected under
         // them (gh #61, #64): half the seeds.
         c.collecting = r.below(2) == 0;
@@ -804,19 +808,20 @@ fn transactions_under_faults() {
                 }
                 oracle_seeds += u64::from(source == Source::Oracle);
                 collections += c.stats.collections;
+                late += c.stats.txn_strays;
                 records += c.stats.records;
                 summaries.push(summary);
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, {faults_per_second} faults and {changes} range changes a second, {clients} clients on {keys} keys, timestamps from {source:?}"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, {faults_per_second} faults and {changes} range changes a second, one command in {strays} again late, {clients} clients on {keys} keys, timestamps from {source:?}"
                 );
                 std::panic::resume_unwind(e);
             }
         }
     }
     eprintln!(
-        "{committed} transactions committed, {failed} given up ({oracle_seeds} seeds from the oracle), {collections} collections, {records} records removed; serializable; e.g. {:?}",
+        "{committed} transactions committed, {failed} given up ({oracle_seeds} seeds from the oracle), {collections} collections, {records} records removed, {late} commands run again late; serializable; e.g. {:?}",
         summaries.last()
     );
 }

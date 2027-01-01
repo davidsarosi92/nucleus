@@ -664,6 +664,8 @@ struct Out {
     /// Its key's group, as routed.
     group: GroupId,
     sent_to: Vec<NodeId>,
+    /// A leader took it into its log: it may run, whoever refuses it after.
+    taken: bool,
     retry_at: Micros,
 }
 
@@ -710,7 +712,20 @@ pub(super) struct Work {
     pub(super) draining: bool,
     /// One in this many parallel commits' coordinators dies (0: none).
     die: u64,
+    /// One in this many commands that may run twice does, late (0: none).
+    stray: u64,
+    /// The copies on their way, and when each arrives.
+    strays: Vec<(Micros, TxnOp)>,
+    /// The last copy's number.
+    stray_seq: u64,
+    /// One-phase commits whose outcome their coordinators were not told
+    /// ([`Cluster::cut`]), and their timestamps.
+    lost: BTreeMap<TxnId, Hybrid>,
 }
+
+/// The client the late copies come from: a node's forward of its own,
+/// numbered anew.
+const STRAYS: u64 = 999;
 
 impl Cluster {
     /// `clients` clients running transactions on keys `0..keys`, a pause
@@ -796,9 +811,60 @@ impl Cluster {
         self.txns.clients.iter().position(|c| c.id == client % LANE)
     }
 
+    /// One in `n` of the commands that may run twice ([`Op::repeatable`])
+    /// runs again up to some seconds later, under another number: a
+    /// forward given up on and asked elsewhere, which its node sent on all
+    /// the same once it heard the others again (gh #90).  0: none.
+    pub fn txn_strays(&mut self, n: u64) {
+        self.txns.stray = n;
+    }
+
+    /// The late copies due, each run by its range's leader now.
+    fn send_strays(&mut self) {
+        let now = self.now;
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.txns.strays)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.txns.strays = wait;
+        for (_, op) in due {
+            let (g, _) = self.txn_group(op.key());
+            let leads = |n: &super::SimNode| {
+                n.node
+                    .raft(g)
+                    .is_some_and(|r| r.role() == crate::Role::Leader)
+            };
+            let Some(id) = self
+                .live()
+                .into_iter()
+                .find(|id| self.nodes.get(id).is_some_and(|n| !n.paused && leads(n)))
+            else {
+                continue;
+            };
+            let t = now as i64;
+            let n = self.nodes.get_mut(&id).expect("a node");
+            n.node
+                .set_wall((EPOCH as i64 + t + n.wall_offset + t / 1_000_000 * n.wall_drift) as u64);
+            let Ok(crate::node::Leased::Propose(op)) = n.node.lease_txn(g, op) else {
+                continue;
+            };
+            self.txns.stray_seq += 1;
+            let cmd = Command {
+                client: STRAYS,
+                seq: self.txns.stray_seq,
+                op: Op::Txn(op),
+            };
+            let taken = n.node.raft_mut(g).expect("a group").propose(cmd.encode());
+            if taken.is_ok() {
+                self.stats.txn_strays += 1;
+                self.drain(id);
+            }
+        }
+    }
+
     /// The clients' turn: answers due delivered, the tasks polled, what
     /// they ask sent.
     pub(super) fn txn_tick(&mut self) {
+        self.send_strays();
         let starts: Vec<Vec<u8>> = self.meta.keys().skip(1).cloned().collect();
         for i in 0..self.txns.clients.len() {
             let now = self.now;
@@ -872,15 +938,28 @@ impl Cluster {
                     c.outs = Vec::with_capacity(n);
                     c.results = vec![None; n];
                     for (lane, op) in ops.into_iter().enumerate() {
+                        let op = Op::Txn(op);
+                        if self.txns.stray > 0
+                            && !self.txns.draining
+                            && op.repeatable()
+                            && self.rng.below(self.txns.stray) == 0
+                            && let Op::Txn(t) = &op
+                        {
+                            // (Half while the first may still be in the log.)
+                            let within = [20_000, 5_000_000][self.rng.below(2) as usize];
+                            let at = now + self.rng.below(within);
+                            self.txns.strays.push((at, t.clone()));
+                        }
                         c.seqs[lane] += 1;
                         c.outs.push(Some(Out {
                             cmd: Command {
                                 client: c.id + lane as u64 * LANE,
                                 seq: c.seqs[lane],
-                                op: Op::Txn(op),
+                                op,
                             },
                             group: 0,
                             sent_to: Vec::new(),
+                            taken: false,
                             retry_at: 0,
                         }));
                     }
@@ -975,6 +1054,21 @@ impl Cluster {
         }
     }
 
+    /// What client `i` is told of its lane `lane`'s command, its keys no
+    /// longer one range's: to send it anew, in pieces — but a one-phase
+    /// commit that a node took and did not answer may have run before the
+    /// range was cut: its outcome is not known, as a server answers.
+    fn cut(&mut self, i: usize, lane: usize) -> Fault {
+        let out = self.txns.clients[i].outs[lane].as_ref();
+        if let Some(Op::Txn(TxnOp::OnePhase { txn, ts, .. })) =
+            out.filter(|o| o.taken).map(|o| &o.cmd.op)
+        {
+            self.txns.lost.insert(*txn, *ts);
+            return Fault::Ambiguous;
+        }
+        Fault::Moved
+    }
+
     /// Client `i`'s lane `lane`'s command sent where it thinks its
     /// range's leader is.
     fn send_txn(&mut self, i: usize, lane: usize) {
@@ -991,7 +1085,8 @@ impl Cluster {
             return;
         };
         if !self.txn_fits(&op) {
-            self.txn_result(i, lane, Err(Fault::Moved));
+            let f = self.cut(i, lane);
+            self.txn_result(i, lane, Err(f));
             return;
         }
         let (g, _) = self.txn_group(op.key());
@@ -1102,7 +1197,12 @@ impl Cluster {
                     o.retry_at = self.now + TICK;
                 }
             }
-            None => self.drain(target),
+            None => {
+                if let Some(o) = c.outs[lane].as_mut() {
+                    o.taken = true;
+                }
+                self.drain(target);
+            }
         }
     }
 
@@ -1158,7 +1258,8 @@ impl Cluster {
         o.retry_at = self.now + TICK;
         c.target.remove(&o.group);
         if !fits {
-            self.txn_result(i, lane, Err(Fault::Moved));
+            let f = self.cut(i, lane);
+            self.txn_result(i, lane, Err(f));
         }
     }
 
@@ -1207,6 +1308,22 @@ impl Cluster {
         // never committed — else what it wrote is found by the replay as
         // nobody's.)
         let ended = &self.sweep.borrow().ended;
+        // One whose one-phase commit's answer was lost: committed if what
+        // it appended was read (nowhere read, nothing tells them apart).
+        let read: BTreeSet<u64> = self
+            .txns
+            .history
+            .iter()
+            .filter(|d| matches!(d.ended, Ended::Committed(_)))
+            .flat_map(|d| d.mops.iter())
+            .flat_map(|m| match m {
+                Mop::Append(..) => Vec::new(),
+                Mop::Read(_, l) => l.clone(),
+                Mop::Scan(_, _, got) | Mop::ScanWhere(_, _, got) => {
+                    got.iter().flat_map(|(_, l)| l.iter().copied()).collect()
+                }
+            })
+            .collect();
         let mut unknown = 0;
         let history: Vec<Done> = self
             .txns
@@ -1214,6 +1331,20 @@ impl Cluster {
             .iter()
             .cloned()
             .map(|mut d| {
+                if d.ended == Ended::Unknown
+                    && let Some(ts) = self.txns.lost.get(&d.txn)
+                {
+                    unknown += 1;
+                    let seen = d
+                        .mops
+                        .iter()
+                        .any(|m| matches!(m, Mop::Append(_, x) if read.contains(x)));
+                    d.ended = if seen {
+                        Ended::Committed(*ts)
+                    } else {
+                        Ended::Failed("its answer lost, its appends nowhere read".into())
+                    };
+                }
                 if d.ended == Ended::Unknown && self.collecting {
                     unknown += 1;
                     d.ended = match ended.get(&d.txn) {

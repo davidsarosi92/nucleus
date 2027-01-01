@@ -576,6 +576,8 @@ pub struct Stats {
     pub timestamps: u64,
     /// Transactional commands answered (§M21).
     pub txn_commands: u64,
+    /// Late copies of transactions' commands taken by a leader (gh #90).
+    pub txn_strays: u64,
     /// Collections of a range's old versions proposed (gh #61).
     pub collections: u64,
     /// Records of ended transactions settled and proposed for removal

@@ -268,7 +268,8 @@ pub enum Leased {
     Propose(crate::mvcc::TxnOp),
     /// Not taken: a write this node cannot yet push above the reads its
     /// leases may have served (restarted, its marks lost, its clocks'
-    /// bound not yet told) — to be asked again.
+    /// bound not yet told; or its first copy still in the log) — to be
+    /// asked again.
     Later,
 }
 
@@ -1306,7 +1307,8 @@ impl Node {
     /// clocks — its marks kept here, in memory; a write pushed above
     /// those marks and above the lease's floor (a one-phase commit told
     /// it is pushed; an intent's timestamp raised, as its apply would
-    /// raise it for a stored mark).  Anything else proposed as it is.
+    /// raise it for a stored mark — unless the log answers it without
+    /// writing it, [`raises`](Self::raises)).  Anything else proposed as it is.
     /// The log's apply still pushes writes above the stored marks.
     pub fn lease_txn(&mut self, g: GroupId, op: crate::mvcc::TxnOp) -> Fallible<Leased> {
         use crate::mvcc::TxnOp;
@@ -1399,8 +1401,14 @@ impl Node {
             TxnOp::Write { key, mut intent } => {
                 let at = self.read_cache.push(g, &key, intent.ts, intent.txn, lease);
                 if at > intent.ts {
-                    intent.ts = at;
-                    self.counts.lease_pushes += 1;
+                    match self.raises(g, served, &key, &intent)? {
+                        Some(true) => {
+                            intent.ts = at;
+                            self.counts.lease_pushes += 1;
+                        }
+                        Some(false) => {}
+                        None => return Ok(Leased::Later),
+                    }
                 }
                 Leased::Propose(TxnOp::Write { key, intent })
             }
@@ -1430,6 +1438,63 @@ impl Node {
             }
             op => Leased::Propose(op),
         })
+    }
+
+    /// Whether the write of `intent` on `key` may be proposed above its
+    /// own timestamp: not one the log answers without writing it — a copy
+    /// of a write that ran before (a forward given up on and asked
+    /// elsewhere, come late), whose intent stands, or whose transaction
+    /// ended and left its version there.  Raised, such a copy passed for a
+    /// new write: an ended transaction's value came back above those
+    /// committed since (gh #90), or an intent its commit counts on moved
+    /// (as gh #47).  Exact, for the entry goes right after the log as it
+    /// is here: what is applied is looked at, and nothing of the
+    /// transaction's on the key may be in between — then `None`, asked
+    /// again in a moment; as where the range does not serve the key here
+    /// (`served` not) while entries are left to apply.  (Not led here:
+    /// refused by the group, whatever its timestamp.)
+    fn raises(
+        &self,
+        g: GroupId,
+        served: bool,
+        key: &[u8],
+        intent: &crate::mvcc::Intent,
+    ) -> Fallible<Option<bool>> {
+        use crate::kv::{Command, Op};
+        use crate::mvcc::TxnOp;
+        let (Some(r), Some(app)) = (self.groups.raft(g), self.apps.get(&g)) else {
+            return Ok(Some(false));
+        };
+        if r.role() != Role::Leader {
+            return Ok(Some(false));
+        }
+        let (applied, last) = (app.index, r.log().last_index());
+        if !served {
+            // (All applied, the log answers that the key moved.)
+            return Ok((app.ready && applied >= last).then_some(false));
+        }
+        // Its own, or the commit that ended it.
+        let own = |e: &Entry| {
+            let Kind::Command(c) = &e.kind else {
+                return false;
+            };
+            match Command::decode(c).map(|c| c.op) {
+                Some(Op::Txn(TxnOp::Write { key: k, intent: i })) => {
+                    i.txn == intent.txn && k == key
+                }
+                Some(Op::Txn(TxnOp::Resolve { key: k, txn, .. })) => txn == intent.txn && k == key,
+                Some(Op::Txn(TxnOp::OnePhase { txn, .. })) => txn == intent.txn,
+                _ => false,
+            }
+        };
+        if r.log().slice(applied + 1, last).iter().any(own) {
+            return Ok(None);
+        }
+        let gone = app.range().gone;
+        let answered = self
+            .db
+            .read(|t| crate::mvcc::answered(t, key, intent, gone))?;
+        Ok(Some(!answered))
     }
 
     /// Read `op` answered by this node's member of `g`, leading it or not
@@ -2782,6 +2847,104 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::TooOld { why: w } if *w == why))
         );
+    }
+
+    /// A write is raised above the reads its leader served the first time
+    /// alone: a copy of it goes at its own timestamp, where the log
+    /// refuses it or finds it standing — and waits while the first is in
+    /// the log, not applied (gh #90).
+    #[test]
+    fn a_writes_late_copy_is_not_raised() {
+        use crate::kv::{Command, Op};
+        use crate::mvcc::{Intent, Outcome, TxnOp};
+        let fs = SimFs::new(1);
+        let store =
+            LogStore::open(Arc::new(fs.clone()), Path::new("/raft"), 1 << 20).expect("opens");
+        let platform = Arc::new(SimPlatform::with_fs(1, fs.clone()));
+        let db = Database::open_on(platform, Path::new("/db"), nucleus_kv::Options::default())
+            .expect("opens");
+        let cfg = Config::new(1, &[1]);
+        let groups = MultiNode::new(1, store, cfg.election_ticks, false);
+        let setup = Setup {
+            config: cfg,
+            initial: vec![crate::range::desc(4, 0, None, 1)],
+            compact_every: u64::MAX,
+            quiescence: false,
+            keep_history: false,
+            system_records: Vec::new(),
+            timing: Timing::default(),
+            address: Vec::new(),
+            locality: Vec::new(),
+            shape: Shape::OFF,
+            slow_sync: 0,
+            build: crate::driver::NodeBuild::default(),
+        };
+        let mut n = Node::open(groups, Engine::new(db), &setup).expect("opens");
+        n.source = Some(Source::Hlc {
+            max_offset: 250_000,
+        });
+        n.set_wall(1_000_000_000);
+        let settle = |n: &mut Node| {
+            while let Some(round) = n.persist().expect("a round") {
+                n.take(&round).expect("taken");
+                n.apply(4, usize::MAX).expect("applied");
+            }
+        };
+        for _ in 0..30 {
+            n.tick();
+            settle(&mut n);
+        }
+        assert_eq!(n.raft(4).expect("held").role(), Role::Leader);
+        let key = crate::range::key(1);
+        let own = Hybrid::at(5);
+        let write = TxnOp::Write {
+            key: key.clone(),
+            intent: Intent {
+                txn: 7,
+                ts: own,
+                anchor: key.clone(),
+                value: Some(b"v".to_vec()),
+            },
+        };
+        // Where the leader proposes the write (`None`: not now).
+        let goes = |n: &mut Node| match n.lease_txn(4, write.clone()).expect("looked at") {
+            Leased::Propose(TxnOp::Write { intent, .. }) => Some(intent.ts),
+            Leased::Later => None,
+            l => panic!("{l:?}"),
+        };
+        let mut seq = 0;
+        let mut propose = |n: &mut Node, op: TxnOp| {
+            seq += 1;
+            let c = Command {
+                client: 1,
+                seq,
+                op: Op::Txn(op),
+            };
+            n.raft_mut(4)
+                .expect("held")
+                .propose(c.encode())
+                .expect("leads");
+        };
+        // New: above its lease's floor.
+        assert!(goes(&mut n) > Some(own));
+        // Its first copy in the log: not before that is applied.
+        propose(&mut n, write.clone());
+        assert_eq!(goes(&mut n), None);
+        settle(&mut n);
+        // Standing: left where it stands.
+        assert_eq!(goes(&mut n), Some(own));
+        // Its transaction ended, in the log and then applied.
+        propose(
+            &mut n,
+            TxnOp::Resolve {
+                key: key.clone(),
+                txn: 7,
+                outcome: Outcome::Commit(own),
+            },
+        );
+        assert_eq!(goes(&mut n), None);
+        settle(&mut n);
+        assert_eq!(goes(&mut n), Some(own));
     }
 
     /// A node without a member of the system range goes on asking the
