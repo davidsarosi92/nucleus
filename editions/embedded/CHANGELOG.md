@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.5.6 — 2027-01-01 (preview)
+
+- A `SYNC` whose connection breaks, or that is cancelled, no longer refuses
+  the device's writes (gh #89): an error that is not the write's own
+  (cancelled, out of time, memory or disk, a lock, I/O) ends the request
+  with nothing recorded, and the device sends them again.  It was kept as a
+  refusal, and the write was taken back on the device.
+
 ## 0.5.5 — 2026-12-31 (preview)
 
 - A database under a key: `Database::open_with(path, options)` with

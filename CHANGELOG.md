@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.6 — 2027-01-01 (preview)
+
+- A `SYNC` whose connection breaks, or that is cancelled, no longer refuses
+  the device's writes (gh #89): an error that is not the write's own
+  (cancelled, out of time, memory or disk, a lock, I/O) ends the request
+  with nothing recorded, and the device sends them again.  It was kept as a
+  refusal, and the write was taken back on the device.
+
 ## 0.5.5 — 2026-12-31 (preview)
 
 - `= ANY ($1)`, `<> ALL ($1)` and `IN` of a long list no longer compare each

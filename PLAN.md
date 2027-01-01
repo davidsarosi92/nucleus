@@ -26193,3 +26193,12 @@ has the feature), DOCS, changelog.
   duplicates are dropped by hash in the planner too); the join with
   `unnest` 75–100 as before.  *Not taken*: leaving the condition out of the
   filter where the key range applies it: looked up, it costs too little.
+- **2027-01-01** — gh #89: a device whose connection broke while its `SYNC`
+  ran had its writes recorded as refused (`57014`), and took them back.
+  `push` kept every error but `40001` as the write's own.  Now one of the
+  moment (`sync::of_the_write`: cancelled, another transaction's, what the
+  server lacks) ends the request, and nothing is recorded.  *Accepted*: a
+  write that meets such an error every time, as one always out of time,
+  holds the device's later writes back: nobody can tell it from a loaded
+  server's, a wrong refusal takes a user's change away, and a stopped queue
+  says its error each round.

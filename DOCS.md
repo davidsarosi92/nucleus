@@ -12120,6 +12120,16 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
     in the writes' own transaction (keys `00 20`). A write sent again is
     not applied again, and its answer is the same. A serialization
     failure runs the request's writes again, up to 20 times.
+  - **Refused is the write's own.** Only an error of the write itself
+    refuses it: a constraint, a right, a type, the rule. An error of the
+    moment ends the whole `SYNC` with that error and records nothing, so
+    the device keeps its writes and sends them again: the request
+    cancelled, timed out or its client gone (class `57`), another
+    transaction (`40`, `55P03`, `55006`, `72000`), what the server or one
+    it reaches lacks (`53`, `58`, `08`), a database that takes no writes
+    (`25006`), damage (`XX001`, `XX002`). A write that meets such an error
+    every time, as one always past its `statement_timeout`, holds the
+    device's later writes back until the server's side is put right.
   - **The answer's `results`**, one per write, in the same snapshot as
     the shapes' changes: `seq`, `table`, `key`, `outcome` (`applied`, or
     `refused` with `code` and `message`), and `row`. `row` is the row as
@@ -12169,6 +12179,8 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
   - A generated column is never written from a device: the server makes
     it of the others. A key `GENERATED ALWAYS AS IDENTITY` is kept as the
     device made it.
+
+> **Changed in 0.5.6.** An error of the moment, as `57014` when the device's connection breaks, ends the `SYNC` and the device sends its writes again; before, it was recorded as a refusal and the write was taken back on the device.
 
 > **New in 0.5.1.** `sync_conflict = 'merge:f'` with a stored function.
 

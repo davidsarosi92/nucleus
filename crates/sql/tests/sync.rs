@@ -1569,3 +1569,70 @@ fn a_large_shape_needs_the_history() {
     assert_eq!(e.code, "54000");
     assert!(e.hint.as_ref().unwrap().contains("--history"), "{e:?}");
 }
+
+/// What an error says of the moment and not of the write ends the whole
+/// request with nothing recorded (gh #89): sent again, its writes apply.
+/// The write's own errors refuse it, and the next goes on.
+#[test]
+fn only_a_writes_own_error_refuses_it() {
+    let kv = db(1_000_000);
+    let mut s = Session::new(kv);
+    run(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY, v int); \
+         CREATE TABLE trouble (code text PRIMARY KEY); \
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         DECLARE c text; BEGIN \
+           SELECT code INTO c FROM trouble; \
+           IF c IS NOT NULL AND NEW.v = 2 THEN RAISE EXCEPTION 'now' USING ERRCODE = c; END IF; \
+           RETURN NEW; END $$; \
+         CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+    );
+    let q = "SELECT id, v FROM t";
+    let three = |from: u64| -> Vec<String> {
+        (0..3)
+            .map(|i| {
+                let id = from + i;
+                let row = format!(r#"{{"id": {id}, "v": {}}}"#, i + 1);
+                write(id, "insert", &format!(r#"{{"id": {id}}}"#), &row, "")
+            })
+            .collect()
+    };
+    let mut from = 1;
+    for code in [
+        "57014", "57P01", "53000", "53100", "53200", "53300", "53400", "58000", "58030", "08006",
+        "40P01", "40001", "55P03", "55006", "72000", "25006", "XX001",
+    ] {
+        run(&mut s, &format!("INSERT INTO trouble VALUES ('{code}')"));
+        let req = format!(
+            r#"{{"device": "d", "acked": 0, "clock": 1, "shapes": [{{"name": "s", "query": "{q}"}}], "writes": [{}]}}"#,
+            three(from).join(", ")
+        );
+        let stmt = parse("SYNC $1").unwrap().remove(0);
+        let e = s.run(&stmt, &[Value::Text(req)]).unwrap_err();
+        assert_eq!(e.code, code);
+        run(&mut s, "DELETE FROM trouble");
+        let a = push(&mut s, "d", q, &three(from), 0);
+        let got = results(&mut s, &a);
+        assert!(
+            got.iter().all(|r| r.contains(" applied ")),
+            "{code}: {got:?}"
+        );
+        from += 3;
+    }
+    for code in [
+        "23505", "23514", "42501", "22003", "P0001", "40002", "54000",
+    ] {
+        run(&mut s, &format!("INSERT INTO trouble VALUES ('{code}')"));
+        for _ in 0..2 {
+            // (Sent again, it is answered as it was.)
+            let a = push(&mut s, "d", q, &three(from), 0);
+            let got = results(&mut s, &a);
+            assert!(got[0].contains(" applied "), "{got:?}");
+            assert!(got[1].contains(&format!(" refused {code}")), "{got:?}");
+            assert!(got[2].contains(" applied "), "{got:?}");
+            run(&mut s, "DELETE FROM trouble");
+        }
+        from += 3;
+    }
+}

@@ -153,6 +153,54 @@ fn requests_sent_after_it_do_not_run() {
     cut_off(&[], &next);
 }
 
+/// A device whose connection breaks while its `SYNC` runs: nothing is
+/// recorded of it, and its writes apply when it sends them again (gh #89).
+#[test]
+fn a_devices_writes_are_not_refused_when_it_is_gone() {
+    let addr = start(Some(EVERY));
+    let mut watching = connect(addr);
+    for sql in [
+        "CREATE TABLE slow (id INT PRIMARY KEY)",
+        "INSERT INTO slow VALUES (1)",
+        "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.id = 2 AND EXISTS (SELECT 1 FROM slow) THEN \
+         PERFORM count(*) FROM generate_series(1, 100000000000); END IF; \
+         RETURN NEW; END $$",
+        "CREATE TRIGGER w BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION wait()",
+    ] {
+        watching.execute(sql, &[]).unwrap();
+    }
+    let writes: Vec<String> = (1..=3)
+        .map(|n| {
+            format!(
+                r#"{{"seq": {n}, "table": "t", "op": "insert", "key": {{"id": {n}}}, "after": {{"id": {n}}}}}"#
+            )
+        })
+        .collect();
+    let request = [Value::Text(format!(
+        r#"{{"device": "d", "acked": 0, "clock": 1, "shapes": [{{"name": "t", "query": "SELECT id FROM t"}}], "writes": [{}]}}"#,
+        writes.join(", ")
+    ))];
+    let (at, cut) = through(addr);
+    let mut c = connect(at);
+    let again = request.clone();
+    let running = std::thread::spawn(move || c.execute("SYNC $1", &request).map(|_| ()));
+    std::thread::sleep(EVERY * 5);
+    cut.send(Vec::new()).unwrap();
+    assert!(running.join().unwrap().is_err());
+    assert!(alone_within(&mut watching, Duration::from_secs(20)));
+    assert_eq!(int(&mut watching, "SELECT count(*) FROM t"), 0);
+    watching.execute("DELETE FROM slow", &[]).unwrap();
+    match &connect(addr).execute("SYNC $1", &again).unwrap().rows[0][0] {
+        Value::Json(a) => {
+            assert!(!a.contains("refused"), "{a}");
+            assert_eq!(a.matches(r#""outcome": "applied""#).count(), 3, "{a}");
+        }
+        v => panic!("{v:?}"),
+    }
+    assert_eq!(int(&mut watching, "SELECT count(*) FROM t"), 3);
+}
+
 #[test]
 fn a_client_that_stays_is_left_alone() {
     let addr = start(Some(Duration::from_millis(5)));
