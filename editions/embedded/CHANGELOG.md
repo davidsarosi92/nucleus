@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.8 — 2027-01-01 (preview)
+
+- As 0.5.7: the fault fixed in the server's 0.5.8 is its clusters' alone.
+
 ## 0.5.7 — 2027-01-01 (preview)
 
 - **Security** (GHSA-32v3-m4qv-h6hg): where an application runs statements

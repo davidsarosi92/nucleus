@@ -10,6 +10,17 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.5.8 — 2027-01-01 (preview)
+
+- **Data loss fixed** in clusters made with `--timestamps hlc` (gh #90): a
+  transaction's write sent again while a node was cut off, paused or slow,
+  and arriving after the transaction had ended, could put its value back
+  above those committed since: acknowledged updates of that row were lost.
+  Every release before has the fault.  **Upgrade every node of such a
+  cluster**, one after another; the fix holds for the ranges an upgraded
+  node leads.  Clusters with the oracle's timestamps (the default) and
+  single servers do not have it.
+
 ## 0.5.7 — 2027-01-01 (preview)
 
 - **Security** (GHSA-32v3-m4qv-h6hg): statements that run in transactions of
